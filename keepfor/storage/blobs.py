@@ -84,7 +84,7 @@ class BlobStore:
         if self.bucket is None:
             return 0
 
-        full_prefix = f"{self.prefix}{rel}"
+        full_prefix = f"{self.prefix}{rel.rstrip('/')}/" if rel else self.prefix
         cursor = None
         total_deleted = 0
 
