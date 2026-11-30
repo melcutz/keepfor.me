@@ -1092,3 +1092,372 @@ await import({json.dumps(sidepanel_url)} + "?no_events=1");
     assert res.returncode == 0, (
         f"Sidepanel Node test failed:\n{res.stderr}\n{res.stdout}"
     )
+
+
+def test_popup_offline_queue_mocked():
+    popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
+    script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const popupCode = fs.readFileSync({popup_js_path}, "utf8");
+
+function makeHarness(opts = {{}}) {{
+  const elements = new Map();
+  const listeners = {{}};
+  const docListeners = {{}};
+  const winListeners = {{}};
+  const store = {{ ...(opts.storage || {{}}) }};
+  const localStore = {{ ...(opts.localStorage || {{}}) }};
+  const permCalls = [];
+  const fetchCalls = [];
+  let closed = false;
+
+  function makeEl(id) {{
+    const classes = new Set();
+    const el = {{
+      id,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      disabled: false,
+      style: {{ display: "" }},
+      dataset: {{}},
+      children: [],
+      get innerHTML() {{ return this._innerHTML || ""; }},
+      set innerHTML(val) {{
+        this._innerHTML = val;
+        if (!val) this.children = [];
+      }},
+      classList: {{
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      }},
+      addEventListener: (ev, fn) => {{
+        (listeners[`${{id}}:${{ev}}`] ||= []).push(fn);
+      }},
+      dispatch: async (ev, extra = {{}}) => {{
+        for (const fn of listeners[`${{id}}:${{ev}}`] || []) {{
+          await fn({{ preventDefault: () => {{}}, target: el, ...extra }});
+        }}
+      }},
+      querySelectorAll: (sel) => [],
+      querySelector: (sel) => null,
+      appendChild: (child) => {{ el.children.push(child); }},
+    }};
+    elements.set(id, el);
+    return el;
+  }}
+
+  for (const id of [
+    "main-view",
+    "config-view",
+    "url-input",
+    "title-input",
+    "tags-input",
+    "save-btn",
+    "status",
+    "worker-url",
+    "pat-token",
+    "save-config-btn",
+    "config-status",
+    "toggle-config",
+    "close-config",
+    "open-library",
+    "open-panel",
+    "dupe",
+    "pending-queue",
+    "pending-list",
+    "pending-count",
+    "retry-queue-btn",
+  ]) {{
+    makeEl(id);
+  }}
+
+  const tabUrl = opts.tabUrl ?? "https://example.com/article";
+  const tabTitle = opts.tabTitle ?? "Example Article";
+  const fetchImpl =
+    opts.fetchImpl ??
+    (async () => ({{ ok: true, status: 200, json: async () => ({{ is_new: true }}) }}));
+
+  const sandbox = {{
+    console,
+    Date,
+    URL,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: () => {{}},
+    document: {{
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: (tag) => {{
+        const item = {{
+          tagName: tag,
+          className: "",
+          textContent: "",
+          innerHTML: "",
+          style: {{}},
+          dataset: {{}},
+          children: [],
+          addEventListener: (ev, fn) => {{
+            (listeners[`dynamic:${{ev}}`] ||= []).push(fn);
+          }},
+          dispatch: async (ev, extra = {{}}) => {{
+            for (const fn of listeners[`dynamic:${{ev}}`] || []) {{
+              await fn({{ preventDefault: () => {{}}, ...extra }});
+            }}
+          }},
+          appendChild: (c) => {{ item.children.push(c); }},
+          querySelector: (sel) => {{
+            if (sel === "button") {{
+              return item.children.find((c) => c.tagName === "button") || null;
+            }}
+            return null;
+          }},
+        }};
+        return item;
+      }},
+      addEventListener: (ev, fn) => {{
+        (docListeners[ev] ||= []).push(fn);
+      }},
+    }},
+    window: {{
+      close: () => {{ closed = true; }},
+      addEventListener: (ev, fn) => {{
+        (winListeners[ev] ||= []).push(fn);
+      }},
+      dispatchEvent: async (ev) => {{
+        for (const fn of winListeners[ev.type] || []) await fn(ev);
+      }},
+    }},
+    navigator: {{
+      onLine: opts.onLine ?? true,
+    }},
+    fetch: async (url, init) => {{
+      fetchCalls.push({{
+        url: String(url),
+        method: init?.method || "GET",
+        body: init?.body,
+      }});
+      return fetchImpl(String(url), init);
+    }},
+    chrome: {{
+      tabs: {{
+        query: (_q, cb) => cb([{{ url: tabUrl, title: tabTitle }}]),
+        create: () => {{}},
+      }},
+      permissions: {{
+        request: async (req) => {{ permCalls.push(req); return true; }},
+      }},
+      storage: {{
+        sync: {{
+          get: (keys, cb) => {{
+            const out = {{}};
+            for (const k of keys) out[k] = store[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(store, obj); if (cb) cb(); }},
+        }},
+        local: {{
+          get: (keys, cb) => {{
+            const out = {{}};
+            const arr = Array.isArray(keys)
+              ? keys
+              : typeof keys === "string"
+              ? [keys]
+              : Object.keys(localStore);
+            for (const k of arr) out[k] = localStore[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(localStore, obj); if (cb) cb(); }},
+        }},
+      }},
+      windows: {{ WINDOW_ID_CURRENT: -2 }},
+      sidePanel: {{ open: async () => {{}} }},
+      runtime: {{ sendMessage: () => {{}} }},
+    }},
+  }};
+
+  vm.runInNewContext(popupCode, sandbox);
+  return {{
+    elements,
+    fetchCalls,
+    store,
+    localStore,
+    winListeners,
+    sandbox,
+    wasClosed: () => closed,
+    ready: async () => {{
+      for (const fn of docListeners["DOMContentLoaded"] || []) await fn();
+    }},
+  }};
+}}
+
+// 1. Offline save queues item and shows queued feedback instead of hard error
+{{
+  let networkFails = true;
+  const h = makeHarness({{
+    tabUrl: "https://example.com/offline-page",
+    tabTitle: "Offline Page",
+    storage: {{ workerUrl: "https://app.keepfor.me", patToken: "kfm_live_rw" }},
+    fetchImpl: async () => {{
+      if (networkFails) throw new TypeError("Failed to fetch");
+      return {{ ok: true, status: 200, json: async () => ({{ is_new: true }}) }};
+    }},
+  }});
+  await h.ready();
+  await h.elements.get("save-btn").dispatch("click");
+  await new Promise((r) => setImmediate(r));
+
+  assert.notEqual(h.elements.get("status").className, "status error");
+  assert.match(h.elements.get("status").textContent, /queued/i);
+  assert.ok(Array.isArray(h.localStore.kfmOfflineQueue));
+  assert.equal(h.localStore.kfmOfflineQueue.length, 1);
+  assert.equal(h.localStore.kfmOfflineQueue[0].url, "https://example.com/offline-page");
+
+  // 2. When device goes back online, queue retries and clears
+  networkFails = false;
+  for (const fn of h.winListeners["online"] || []) await fn();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.localStore.kfmOfflineQueue.length, 0);
+  assert.equal(h.fetchCalls.filter((c) => c.method === "POST").length, 2);
+}}
+
+// 3. User can cancel pending save from the queue
+{{
+  const h = makeHarness({{
+    tabUrl: "https://example.com/cancel-me",
+    tabTitle: "Cancel Me",
+    storage: {{ workerUrl: "https://app.keepfor.me", patToken: "kfm_live_rw" }},
+    localStorage: {{
+      kfmOfflineQueue: [
+        {{
+          id: "q1",
+          url: "https://example.com/cancel-me",
+          title: "Cancel Me",
+          tags: [],
+          at: Date.now(),
+        }},
+      ],
+    }},
+    fetchImpl: async () => {{ throw new TypeError("Failed to fetch"); }},
+  }});
+  await h.ready();
+  assert.equal(h.localStore.kfmOfflineQueue.length, 1);
+
+  // Trigger cancel
+  assert.equal(h.elements.get("pending-list").children.length, 1);
+  const listEl = h.elements.get("pending-list");
+  const cancelBtn = listEl.children[0].querySelector?.("button");
+  assert.ok(cancelBtn);
+  await cancelBtn.dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.localStore.kfmOfflineQueue.length, 0);
+}}
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Popup offline queue test failed:\n{res.stderr}\n{res.stdout}"
+    )
+
+
+def test_background_js_offline_queue_mocked():
+    bg_js_path = json.dumps(str(EXT_DIR / "background.js"))
+    script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const bgCode = fs.readFileSync({bg_js_path}, "utf8");
+const createdMenus = [];
+const badgeTexts = [];
+const badgeColors = [];
+const localStore = {{}};
+let onClickedFn = null;
+let onInstalledFn = null;
+const winListeners = {{}};
+let networkFails = true;
+let postCalls = [];
+
+const sandbox = {{
+  console,
+  Date,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  addEventListener: (ev, fn) => {{ (winListeners[ev] ||= []).push(fn); }},
+  fetch: async (url, init) => {{
+    postCalls.push({{ url: String(url), init }});
+    if (networkFails) throw new TypeError("Failed to fetch");
+    return {{
+      ok: true,
+      status: 200,
+      json: async () => ({{ is_new: true }}),
+    }};
+  }},
+  chrome: {{
+    runtime: {{
+      onInstalled: {{ addListener: (fn) => {{ onInstalledFn = fn; }} }},
+      onStartup: {{ addListener: () => {{}} }},
+      onMessage: {{ addListener: () => {{}} }},
+    }},
+    contextMenus: {{
+      create: (opts) => createdMenus.push(opts),
+      onClicked: {{ addListener: (fn) => {{ onClickedFn = fn; }} }},
+    }},
+    action: {{
+      setBadgeText: (v) => badgeTexts.push(v.text),
+      setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
+    }},
+    storage: {{
+      sync: {{
+        get: async () => ({{
+          workerUrl: "https://app.keepfor.me",
+          patToken: "kfm_live_rw",
+        }}),
+      }},
+      local: {{
+        get: async (keys) => {{
+          const out = {{}};
+          const arr = Array.isArray(keys)
+            ? keys
+            : typeof keys === "string"
+              ? [keys]
+              : Object.keys(localStore);
+          for (const k of arr) out[k] = localStore[k];
+          return out;
+        }},
+        set: async (obj) => Object.assign(localStore, obj),
+      }},
+    }},
+  }},
+}};
+
+vm.runInNewContext(bgCode, sandbox);
+onInstalledFn();
+
+// 1. Offline context-menu save does NOT set error badge "!"
+await onClickedFn(
+  {{ menuItemId: "kfm-save-page" }},
+  {{ url: "https://example.com/bg-offline" }}
+);
+assert.notEqual(badgeTexts.at(-1), "!");
+assert.notEqual(badgeColors.at(-1), "#dc2626");
+assert.equal(localStore.kfmLast.ok, true);
+assert.equal(localStore.kfmLast.queued, true);
+assert.ok(Array.isArray(localStore.kfmOfflineQueue));
+assert.equal(localStore.kfmOfflineQueue.length, 1);
+assert.equal(localStore.kfmOfflineQueue[0].url, "https://example.com/bg-offline");
+
+// 2. Online trigger drains the queue
+networkFails = false;
+for (const fn of winListeners["online"] || []) await fn();
+await new Promise((r) => setImmediate(r));
+assert.equal(localStore.kfmOfflineQueue.length, 0);
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Background offline queue test failed:\n{res.stderr}\n{res.stdout}"
+    )
