@@ -18,7 +18,11 @@ from keepfor.app import app
 from keepfor.auth.service import login_user, register_user
 from keepfor.mcp.server import MCP_TOOLS, process_mcp_request
 from keepfor.models.cleanup import find_cleanup
-from keepfor.models.collections import add_items_to_collection, list_collections
+from keepfor.models.collections import (
+    add_items_to_collection,
+    delete_collection,
+    list_collections,
+)
 from keepfor.models.highlights import create_highlight, list_highlights
 from keepfor.models.items import (
     add_tags_to_item,
@@ -1275,3 +1279,68 @@ async def test_trash_items_and_hybrid_search_stay_under_d1_100_param_limit(
 
     trashed = await trash_items(db, user["id"], item_ids)
     assert len(trashed) == 120
+
+
+@pytest.mark.asyncio
+async def test_delete_item_and_collection_no_id_prefix_collision(db, fake_env, user):
+    """Deleting item or collection with id 1 does not affect id 12 (#155)."""
+    # 1. Test item deletion with overlapping ID prefixes
+    await db.execute(
+        "INSERT INTO items (id, user_id, url, canonical_url, status) "
+        "VALUES ('1', ?, 'https://example.com/1', 'https://example.com/1', 'ok');",
+        (user["id"],),
+    )
+    await db.execute(
+        "INSERT INTO items (id, user_id, url, canonical_url, status) "
+        "VALUES ('12', ?, 'https://example.com/12', 'https://example.com/12', 'ok');",
+        (user["id"],),
+    )
+    await fake_env.BUCKET.put("items/1/clean.html", "item 1 clean")
+    await fake_env.BUCKET.put("items/1/raw.html", "item 1 raw")
+    await fake_env.BUCKET.put("items/12/clean.html", "item 12 clean")
+    await fake_env.BUCKET.put("items/12/raw.html", "item 12 raw")
+
+    # Delete item 1
+    deleted_1 = await delete_item(db, fake_env, user["id"], "1")
+    assert deleted_1 is True
+    assert await get_item(db, user["id"], "1") is None
+    assert await fake_env.BUCKET.get("items/1/clean.html") is None
+    assert await fake_env.BUCKET.get("items/1/raw.html") is None
+
+    # Item 12 must remain completely intact
+    item_12 = await get_item(db, user["id"], "12")
+    assert item_12 is not None
+    assert await fake_env.BUCKET.get("items/12/clean.html") is not None
+    assert await fake_env.BUCKET.get("items/12/raw.html") is not None
+
+    # Delete item 12
+    deleted_12 = await delete_item(db, fake_env, user["id"], "12")
+    assert deleted_12 is True
+    assert await get_item(db, user["id"], "12") is None
+    assert await fake_env.BUCKET.get("items/12/clean.html") is None
+    assert await fake_env.BUCKET.get("items/12/raw.html") is None
+
+    # 2. Test collection deletion with overlapping ID prefixes
+    await db.execute(
+        "INSERT INTO collections (id, user_id, name) VALUES ('1', ?, 'Coll 1');",
+        (user["id"],),
+    )
+    await db.execute(
+        "INSERT INTO collections (id, user_id, name) VALUES ('12', ?, 'Coll 12');",
+        (user["id"],),
+    )
+
+    # Delete collection 1
+    res_1 = await delete_collection(db, user["id"], "1")
+    assert res_1 is not None and res_1["deleted"] is True
+    colls_after_1 = await list_collections(db, user["id"])
+    coll_ids_after_1 = [c["id"] for c in colls_after_1]
+    assert "1" not in coll_ids_after_1
+    assert "12" in coll_ids_after_1
+
+    # Delete collection 12
+    res_12 = await delete_collection(db, user["id"], "12")
+    assert res_12 is not None and res_12["deleted"] is True
+    colls_after_12 = await list_collections(db, user["id"])
+    coll_ids_after_12 = [c["id"] for c in colls_after_12]
+    assert "12" not in coll_ids_after_12

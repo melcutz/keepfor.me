@@ -179,6 +179,57 @@ async def test_blob_store_delete_prefix_keeps_scoped_prefixes():
 
 
 @pytest.mark.asyncio
+async def test_blob_store_delete_prefix_no_id_prefix_collision():
+    """Deleting prefix with id 1 does not delete prefix with id 12 (#155)."""
+    bucket = FakeR2Bucket()
+    bucket.store["items/1/clean.html"] = b"item 1 clean"
+    bucket.store["items/1/raw.html"] = b"item 1 raw"
+    bucket.store["items/12/clean.html"] = b"item 12 clean"
+    bucket.store["items/12/raw.html"] = b"item 12 raw"
+    bucket.store["items/123/clean.html"] = b"item 123 clean"
+
+    store = BlobStore(bucket, prefix="")
+
+    # Deleting prefix for id 1 must only delete objects under items/1/
+    deleted = await store.delete_prefix("items/1")
+    assert deleted == 2
+    assert "items/1/clean.html" not in bucket.store
+    assert "items/1/raw.html" not in bucket.store
+    assert "items/12/clean.html" in bucket.store
+    assert "items/12/raw.html" in bucket.store
+    assert "items/123/clean.html" in bucket.store
+
+    # Deleting prefix for id 12 must only delete objects under items/12/
+    deleted_12 = await store.delete_prefix("items/12")
+    assert deleted_12 == 2
+    assert "items/12/clean.html" not in bucket.store
+    assert "items/12/raw.html" not in bucket.store
+    assert "items/123/clean.html" in bucket.store
+
+
+@pytest.mark.asyncio
+async def test_blob_store_tenant_prefix_no_id_collision():
+    """Tenant prefix t/1 does not delete tenant prefix t/12 (#155)."""
+    bucket = FakeR2Bucket()
+    bucket.store["t/1/items/1/clean.html"] = b"t1 clean"
+    bucket.store["t/12/items/12/clean.html"] = b"t12 clean"
+    bucket.store["t/123/items/123/clean.html"] = b"t123 clean"
+
+    store_1 = BlobStore(bucket, prefix="t/1")
+    deleted = await store_1.delete_prefix("")
+    assert deleted == 1
+    assert "t/1/items/1/clean.html" not in bucket.store
+    assert "t/12/items/12/clean.html" in bucket.store
+    assert "t/123/items/123/clean.html" in bucket.store
+
+    store_12 = BlobStore(bucket, prefix="t/12")
+    deleted_12 = await store_12.delete_prefix("")
+    assert deleted_12 == 1
+    assert "t/12/items/12/clean.html" not in bucket.store
+    assert "t/123/items/123/clean.html" in bucket.store
+
+
+@pytest.mark.asyncio
 async def test_queue_mismatched_user_id_defense(db: Database):
     user_victim = await register_user(db, "victim@example.com", "password123")
     user_attacker = await register_user(
