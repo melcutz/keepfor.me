@@ -44,7 +44,77 @@ chrome.runtime.onInstalled.addListener(() => {
     contexts: ["link"],
     targetUrlPatterns: HTTP_PATTERNS,
   });
+  drainOfflineQueue();
 });
+
+function isNetworkError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("network request failed") ||
+    msg.includes("load failed") ||
+    msg.includes("err_connection") ||
+    msg.includes("err_name_not_resolved") ||
+    msg.includes("err_internet_disconnected") ||
+    (typeof navigator !== "undefined" && !navigator.onLine)
+  );
+}
+
+async function getOfflineQueue() {
+  if (!chrome.storage?.local?.get) return [];
+  try {
+    const res = await chrome.storage.local.get(["kfmOfflineQueue"]);
+    return Array.isArray(res?.kfmOfflineQueue) ? res.kfmOfflineQueue : [];
+  } catch {
+    return [];
+  }
+}
+
+async function enqueueOffline(item) {
+  if (!chrome.storage?.local?.set) return;
+  const queue = await getOfflineQueue();
+  const idx = queue.findIndex((x) => x.url === item.url);
+  if (idx >= 0) {
+    queue[idx] = { ...queue[idx], ...item, at: Date.now() };
+  } else {
+    queue.push({
+      id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ...item,
+      at: Date.now(),
+    });
+  }
+  await chrome.storage.local.set({ kfmOfflineQueue: queue });
+}
+
+let isDraining = false;
+async function drainOfflineQueue() {
+  if (isDraining || !chrome.storage?.local?.get) return;
+  isDraining = true;
+  try {
+    const queue = await getOfflineQueue();
+    if (!queue.length) return;
+    const remaining = [];
+    for (const item of queue) {
+      try {
+        await saveViaConfig(item.url);
+      } catch (err) {
+        if (isNetworkError(err)) {
+          remaining.push(item);
+        } else {
+          console.warn("Dropping failed offline item:", item.url, err);
+        }
+      }
+    }
+    await chrome.storage.local.set({ kfmOfflineQueue: remaining });
+    if (queue.length > remaining.length) {
+      setBadge(true);
+    }
+  } finally {
+    isDraining = false;
+  }
+}
 
 async function saveViaConfig(url) {
   const { workerUrl, patToken } = await chrome.storage.sync.get(["workerUrl", "patToken"]);
@@ -59,11 +129,14 @@ async function saveViaConfig(url) {
   return res.json();
 }
 
-function setBadge(ok) {
+function setBadge(state) {
   try {
     if (badgeTimer) clearTimeout(badgeTimer);
-    chrome.action.setBadgeText({ text: ok ? "✓" : "!" });
-    chrome.action.setBadgeBackgroundColor({ color: ok ? "#2563eb" : "#dc2626" });
+    const ok = state === true || state === "ok";
+    const text = state === "queued" ? "Q" : ok ? "✓" : "!";
+    const color = state === "queued" ? "#d97706" : ok ? "#2563eb" : "#dc2626";
+    chrome.action.setBadgeText({ text });
+    chrome.action.setBadgeBackgroundColor({ color });
     badgeTimer = setTimeout(() => {
       badgeTimer = null;
       chrome.action.setBadgeText({ text: "" });
@@ -78,10 +151,27 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await chrome.storage.local.set({ kfmLast: { ok: true, url, is_new: data.is_new, at: Date.now() } });
     setBadge(true);
   } catch (e) {
-    await chrome.storage.local.set({ kfmLast: { ok: false, url, error: String(e.message || e), at: Date.now() } });
-    setBadge(false);
+    if (isNetworkError(e)) {
+      await enqueueOffline({ url, title: tab?.title || url, tags: [] });
+      await chrome.storage.local.set({ kfmLast: { ok: true, queued: true, url, at: Date.now() } });
+      setBadge("queued");
+    } else {
+      await chrome.storage.local.set({ kfmLast: { ok: false, url, error: String(e.message || e), at: Date.now() } });
+      setBadge(false);
+    }
   }
 });
+
+if (typeof addEventListener === "function") {
+  addEventListener("online", () => {
+    drainOfflineQueue();
+  });
+}
+if (chrome.runtime?.onStartup?.addListener) {
+  chrome.runtime.onStartup.addListener(() => {
+    drainOfflineQueue();
+  });
+}
 
 // Allow popup/panel "open side panel" button.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

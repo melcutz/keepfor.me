@@ -568,6 +568,46 @@
         navigator.serviceWorker.register('/sw.js').catch(() => {});
       });
     }
+
+    // Offline queue sync: retry pending saves when back online
+    async function syncOfflineQueue() {
+      if (!navigator.onLine) return;
+      try {
+        const raw = localStorage.getItem('kfm_offline_queue');
+        if (!raw) return;
+        const queue = JSON.parse(raw);
+        if (!Array.isArray(queue) || !queue.length) return;
+        const remaining = [];
+        for (const item of queue) {
+          try {
+            const body = new URLSearchParams();
+            if (item.url) body.set('url', item.url);
+            if (item.title) body.set('title', item.title);
+            if (item.tags) body.set('tags', item.tags);
+            if (item.content) body.set('content', item.content);
+            if (item.mode) body.set('mode', item.mode);
+            if (item.source) body.set('source', item.source);
+            const res = await fetch('/save-popup', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: body.toString()
+            });
+            if (!res.ok && res.status >= 500) {
+              remaining.push(item);
+            }
+          } catch (e) {
+            remaining.push(item);
+          }
+        }
+        if (remaining.length) {
+          localStorage.setItem('kfm_offline_queue', JSON.stringify(remaining));
+        } else {
+          localStorage.removeItem('kfm_offline_queue');
+        }
+      } catch (_) {}
+    }
+    window.addEventListener('online', syncOfflineQueue);
+    document.addEventListener('DOMContentLoaded', syncOfflineQueue);
   </script>
   {% block footer_extra %}{% endblock %}
 </body>
