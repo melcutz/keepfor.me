@@ -76,6 +76,19 @@ _LARGE_HTML_THRESHOLD = 512_000
 _HEAD_SCAN_LIMIT = 65_536
 _HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
 
+_SPA_PLACEHOLDER_TITLES = frozenset(
+    {
+        "loading...",
+        "loading",
+        "react app",
+        "vite app",
+        "vite + react",
+        "vite + vue",
+        "vite + svelte",
+        "please wait...",
+    }
+)
+
 _ALLOWED_TAGS = frozenset(
     {
         "p",
@@ -224,11 +237,15 @@ class _StreamingHTMLSanitizer(HTMLParser):
             return
         prop = (attr_map.get("property") or "").lower()
         name = (attr_map.get("name") or "").lower()
-        if prop == "og:title" and not self.og_title:
+        if (
+            prop in ("og:title", "twitter:title")
+            or name in ("og:title", "twitter:title")
+        ) and not self.og_title:
             self.og_title = content
-        elif prop == "og:description" and not self.excerpt:
-            self.excerpt = content
-        elif name == "description" and not self.excerpt:
+        elif (
+            prop in ("og:description", "twitter:description")
+            or name in ("description", "twitter:description")
+        ) and not self.excerpt:
             self.excerpt = content
         elif prop == "og:site_name" and not self.site_name:
             self.site_name = content
@@ -1444,14 +1461,25 @@ def extract_article(
         is_fallback = True
 
         if not title:
-            og_title = soup.find("meta", property="og:title")
+            og_title = (
+                soup.find("meta", property="og:title")
+                or soup.find("meta", attrs={"name": "og:title"})
+                or soup.find("meta", property="twitter:title")
+                or soup.find("meta", attrs={"name": "twitter:title"})
+            )
             title = (
                 og_title["content"].strip()
                 if og_title and og_title.get("content")
                 else None
             )
         if not title and soup.title:
-            title = soup.title.string.strip() if soup.title.string else None
+            raw_title = soup.title.string.strip() if soup.title.string else None
+            if raw_title and raw_title.lower() in _SPA_PLACEHOLDER_TITLES:
+                h1 = soup.find("h1")
+                h1_text = h1.get_text().strip() if h1 else None
+                title = h1_text or raw_title
+            else:
+                title = raw_title
         if not title:
             title = url
 
