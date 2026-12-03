@@ -485,4 +485,95 @@ def test_no_csv_export_claim_site_wide():
     assert not offenses, "Found CSV export claims site-wide:\n" + "\n".join(offenses)
 
 
+def test_pricing_page_item_caps_and_no_unlimited_bookmarks():
+    html = _read_page("pricing/index.html")
+    assert not re.search(r"unlimited\s+bookmarks", html, re.I), (
+        "pricing/index.html must not contain 'unlimited bookmarks'"
+    )
+
+    soup = BeautifulSoup(html, "html.parser")
+    page_text = soup.get_text(" ", strip=True)
+    assert "5,000" in page_text, "pricing/index.html missing 5,000 item cap"
+    assert "20,000" in page_text, "pricing/index.html missing 20,000 item cap"
+
+    # Comparison table must show 5,000 items for Personal and 20,000 items for Pro
+    table = soup.select_one("table.comparison-table")
+    assert table is not None, "pricing/index.html missing table.comparison-table"
+    table_text = table.get_text(" ", strip=True)
+    assert "5,000" in table_text, "comparison table missing 5,000 items for Personal"
+    assert "20,000" in table_text, "comparison table missing 20,000 items for Pro"
+
+    # Trial card must include 200 items, 50 summaries, 20 Ask
+    trial_card = None
+    for card in soup.select(".pricing-card"):
+        name = card.select_one(".pricing-tier-name")
+        if name and "trial" in name.get_text(" ", strip=True).lower():
+            trial_card = card
+            break
+    assert trial_card is not None, "pricing/index.html missing trial card"
+    trial_text = trial_card.get_text(" ", strip=True)
+    assert re.search(r"\b200\b", trial_text), "trial card missing 200 items"
+    assert re.search(r"\b50\b", trial_text), "trial card missing 50 summaries"
+    assert re.search(r"\b20\b", trial_text), "trial card missing 20 Ask"
+
+    def card_named(label):
+        for card in soup.select(".pricing-card"):
+            name = card.select_one(".pricing-tier-name")
+            if name and name.get_text(" ", strip=True).lower() == label:
+                return card
+        return None
+
+    personal = card_named("personal")
+    pro = card_named("pro")
+    assert personal is not None, "missing Personal card"
+    assert pro is not None, "missing Pro card"
+
+    p_text = personal.get_text(" ", strip=True)
+    r_text = pro.get_text(" ", strip=True)
+
+    assert "5,000" in p_text, "Personal card missing 5,000 items"
+    assert re.search(r"\b150\b", p_text), "Personal card missing 150 summaries"
+    assert re.search(r"\b50\b", p_text), "Personal card missing 50 Ask"
+
+    assert "20,000" in r_text, "Pro card missing 20,000 items"
+    assert re.search(r"1,000|\b1000\b", r_text), "Pro card missing 1,000 summaries"
+    assert re.search(r"\b500\b", r_text), "Pro card missing 500 Ask"
+
+    def has_one_line_summary(card):
+        chunks = []
+        for sel in [
+            ".pricing-quota-badge",
+            ".pricing-tier-desc",
+            ".pricing-plan-summary",
+            ".plan-summary",
+            "p.plan-diff",
+            ".pricing-diff",
+        ]:
+            el = card.select_one(sel)
+            if el:
+                chunks.append(el.get_text(" ", strip=True))
+        for c in chunks:
+            if re.search(r"5,000|20,000", c) and len(c) <= 280:
+                return True
+        return False
+
+    assert has_one_line_summary(personal), (
+        "Personal card missing one-line summary stating 5,000 item cap"
+    )
+    assert has_one_line_summary(pro), (
+        "Pro card missing one-line summary stating 20,000 item cap"
+    )
+
+
+def test_karakeep_alternative_personal_cap():
+    html = _read_page("alternatives/karakeep/index.html")
+    assert not re.search(r"Personal[\s\S]{0,400}unlimited\s+bookmarks", html, re.I), (
+        "alternatives/karakeep/index.html must not describe Personal as having unlimited bookmarks"
+    )
+    assert re.search(r"Personal[\s\S]{0,400}5,000", html), (
+        "alternatives/karakeep/index.html should mention 5,000 item cap for Personal"
+    )
+
+
+
 
