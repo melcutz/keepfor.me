@@ -485,4 +485,113 @@ def test_no_csv_export_claim_site_wide():
     assert not offenses, "Found CSV export claims site-wide:\n" + "\n".join(offenses)
 
 
+def test_terms_of_service_plan_and_trial_copy():
+    terms_html = _read_page("terms/index.html")
+    soup = BeautifulSoup(terms_html, "html.parser")
+
+    sec4_heading = soup.find(lambda t: t.name in ("h2", "h3") and "Subscriptions, Trials, and Billing" in t.get_text())
+    assert sec4_heading is not None, "Missing Section 4: Subscriptions, Trials, and Billing"
+    sec4_ol = sec4_heading.find_next_sibling("ol")
+    assert sec4_ol is not None, "Missing ol in Section 4"
+
+    personal_li = sec4_ol.find(
+        lambda t: t.name == "li"
+        and t.find("strong", recursive=False)
+        and "Personal" in t.find("strong", recursive=False).get_text()
+    )
+    assert personal_li is not None, "Missing Personal plan bullet in terms"
+    personal_text = personal_li.get_text(" ", strip=True)
+
+    assert "about two months free" not in personal_text.lower(), (
+        "Personal plan bullet must no longer say 'about two months free'"
+    )
+    assert "about one month free" in personal_text.lower(), (
+        "Personal plan bullet missing 'about one month free'"
+    )
+    assert "$55 vs $60" in personal_text, (
+        "Personal plan bullet missing '$55 vs $60' comparison"
+    )
+    assert "$5 per month" in personal_text, "Personal plan bullet missing '$5 per month'"
+    assert "$55 per year" in personal_text, "Personal plan bullet missing '$55 per year'"
+    assert "5,000 items" in personal_text, "Personal plan bullet missing '5,000 items' cap"
+    assert re.search(r"1,000\s+saves\s+per\s+month", personal_text, re.IGNORECASE), (
+        "Personal plan bullet missing '1,000 saves per month' cap"
+    )
+    assert re.search(r"150\s+AI\s+summaries", personal_text), (
+        "Personal plan bullet missing '150 AI summaries'"
+    )
+    assert re.search(r"50\s+ask-your-library\s+queries", personal_text), (
+        "Personal plan bullet missing '50 ask-your-library queries'"
+    )
+    assert re.search(r"saves\s+are\s+blocked", personal_text, re.IGNORECASE) or re.search(
+        r"further\s+saves\s+are\s+blocked", personal_text, re.IGNORECASE
+    ) or re.search(r"blocks?\s+further\s+saves?", personal_text, re.IGNORECASE), (
+        "Personal plan bullet must state saves are blocked at caps"
+    )
+
+    pro_li = sec4_ol.find(
+        lambda t: t.name == "li"
+        and t.find("strong", recursive=False)
+        and "Pro" in t.find("strong", recursive=False).get_text()
+    )
+    assert pro_li is not None, "Missing Pro plan bullet in terms"
+    pro_text = pro_li.get_text(" ", strip=True)
+
+    assert "about two months free" in pro_text.lower(), (
+        "Pro plan bullet missing 'about two months free'"
+    )
+    assert "$90 vs $108" in pro_text, (
+        "Pro plan bullet missing '$90 vs $108' comparison"
+    )
+    assert "$9 per month" in pro_text, "Pro plan bullet missing '$9 per month'"
+    assert "$90 per year" in pro_text, "Pro plan bullet missing '$90 per year'"
+    assert "20,000 items" in pro_text, "Pro plan bullet missing '20,000 items' cap"
+    assert re.search(r"5,000\s+saves\s+per\s+month", pro_text, re.IGNORECASE), (
+        "Pro plan bullet missing '5,000 saves per month' cap"
+    )
+    assert re.search(r"1,000\s+AI\s+summaries", pro_text), (
+        "Pro plan bullet missing '1,000 AI summaries'"
+    )
+    assert re.search(r"500\s+ask-your-library\s+queries", pro_text), (
+        "Pro plan bullet missing '500 ask-your-library queries'"
+    )
+    assert re.search(r"saves\s+are\s+blocked", pro_text, re.IGNORECASE) or re.search(
+        r"further\s+saves\s+are\s+blocked", pro_text, re.IGNORECASE
+    ) or re.search(r"blocks?\s+further\s+saves?", pro_text, re.IGNORECASE), (
+        "Pro plan bullet must state saves are blocked at caps"
+    )
+
+    trial_li = sec4_ol.find(
+        lambda t: t.name == "li"
+        and t.find("strong", recursive=False)
+        and "Free Trial" in t.find("strong", recursive=False).get_text()
+    )
+    assert trial_li is not None, "Missing Free Trial Terms item in terms"
+    trial_text = trial_li.get_text(" ", strip=True)
+
+    assert "ends on that date only, not when usage reaches a limit" not in trial_text, (
+        "Free trial text must not contain 'ends on that date only, not when usage reaches a limit'"
+    )
+    assert "200" in trial_text and "items" in trial_text, (
+        "Free trial text missing 200 items cap"
+    )
+    assert re.search(r"200[- ]item[^\n.]*total", trial_text, re.IGNORECASE) or re.search(
+        r"total[^\n.]*200[- ]item", trial_text, re.IGNORECASE
+    ) or re.search(r"total\s+library\s+cap\s+of\s+200\s+items", trial_text, re.IGNORECASE), (
+        "Free trial text must describe 200 items as a total library cap, not monthly"
+    )
+    assert not re.search(r"monthly\s+usage\s+caps\s+of\s+200", trial_text, re.IGNORECASE), (
+        "Free trial text must not list 200 items under monthly usage caps"
+    )
+    assert not re.search(r"200\s+items?[^\n.]*per\s+month", trial_text, re.IGNORECASE), (
+        "Free trial text must not describe 200 items as per month"
+    )
+    assert re.search(r"blocks?\s+further\s+saves?", trial_text, re.IGNORECASE) or re.search(
+        r"saves?\s+are\s+blocked", trial_text, re.IGNORECASE
+    ), "Free trial text must state that reaching 200 items blocks further saves"
+    assert "50 AI summaries" in trial_text, "Free trial text missing 50 AI summaries"
+    assert "20 ask-your-library queries" in trial_text, "Free trial text missing 20 ask queries"
+
+
+
 
