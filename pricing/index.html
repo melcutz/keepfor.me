@@ -55,7 +55,7 @@
         "name": "14-Day Free Trial",
         "price": "0",
         "priceCurrency": "USD",
-        "description": "14-day free trial, no credit card required. Usage caps of 50 AI summaries and 20 ask-your-library queries per month apply."
+        "description": "14-day free trial, no credit card required. Up to 200 items total, plus 50 AI summaries and 20 ask-your-library queries during the trial."
       },
       {
         "@type": "Offer",
@@ -63,7 +63,7 @@
         "price": "5.00",
         "priceCurrency": "USD",
         "billingDuration": "P1M",
-        "description": "150 AI summaries and 50 ask-your-library queries per month."
+        "description": "5,000 items, 150 AI summaries, and 50 ask-your-library queries per month."
       },
       {
         "@type": "Offer",
@@ -71,7 +71,7 @@
         "price": "55.00",
         "priceCurrency": "USD",
         "billingDuration": "P1Y",
-        "description": "150 AI summaries and 50 ask-your-library queries per month. About two months free."
+        "description": "5,000 items, 150 AI summaries, and 50 ask-your-library queries per month. About one month free."
       },
       {
         "@type": "Offer",
@@ -79,7 +79,7 @@
         "price": "9.00",
         "priceCurrency": "USD",
         "billingDuration": "P1M",
-        "description": "1,000 AI summaries and 500 ask-your-library queries per month."
+        "description": "20,000 items, 1,000 AI summaries, 500 ask-your-library queries per month, and weekly digest."
       },
       {
         "@type": "Offer",
@@ -87,7 +87,7 @@
         "price": "90.00",
         "priceCurrency": "USD",
         "billingDuration": "P1Y",
-        "description": "1,000 AI summaries and 500 ask-your-library queries per month. About two months free."
+        "description": "20,000 items, 1,000 AI summaries, 500 ask-your-library queries per month, and weekly digest. About two months free."
       }
     ]
   }
@@ -170,7 +170,7 @@
         </label>
         <span class="billing-toggle-label" onclick="document.getElementById('billing-toggle').click()">
           Annual Billing
-          <span class="save-pill-badge">Save ~2 months free</span>
+          <span class="save-pill-badge">Save up to 2 months on Pro</span>
         </span>
       </div>
 
@@ -235,10 +235,14 @@
 
           <div class="pricing-quota-badge">
             <strong>Trial Limits</strong>
-            14 days, ends on the date only. No credit card required. Limited signup. Usage caps: 50 AI summaries and 20 ask-your-library queries per month.
+            14 days, ends on the date only. No credit card required. Limited signup. Up to 200 items total, plus 50 AI summaries and 20 ask-your-library queries during the trial.
           </div>
 
           <ul class="pricing-features-list">
+            <li class="pricing-feature-item">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>200 library items total and permanent snapshots</span>
+            </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
               <span>50 AI article summaries</span>
@@ -276,15 +280,19 @@
               <span class="pricing-currency">$</span><span class="price-monthly" style="display: none;">5</span><span class="price-annual" style="display: inline;">55</span>
               <span class="pricing-interval"><span class="price-monthly" style="display: none;">/month</span><span class="price-annual" style="display: inline;">/year</span></span>
             </div>
-            <span class="billing-period-note" data-annual-note="Billed annually ($4.58/mo). About two months free." data-monthly-note="Billed monthly. Switch to annual to save about two months.">Billed annually ($4.58/mo). About two months free.</span>
+            <span class="billing-period-note" data-annual-note="Billed annually ($4.58/mo). About one month free." data-monthly-note="Billed monthly. Switch to annual to save about one month.">Billed annually ($4.58/mo). About one month free.</span>
           </div>
 
           <div class="pricing-quota-badge">
-            <strong>Monthly AI Quota</strong>
-            150 AI summaries and 50 ask-your-library queries per month.
+            <strong>Personal Plan Quotas</strong>
+            <p class="pricing-plan-summary" style="margin: 0;">Includes 5,000 items, 150 AI summaries, and 50 Ask queries per month; Pro raises this to 20,000 items, 1,000 summaries, 500 Ask, and weekly digest.</p>
           </div>
 
           <ul class="pricing-features-list">
+            <li class="pricing-feature-item">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>5,000 items and permanent snapshots</span>
+            </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
               <span>150 AI article summaries per month</span>
@@ -292,10 +300,6 @@
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
               <span>50 ask-your-library queries per month</span>
-            </li>
-            <li class="pricing-feature-item">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-              <span>Unlimited bookmarks and permanent snapshots</span>
             </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
@@ -331,11 +335,15 @@
           </div>
 
           <div class="pricing-quota-badge" style="background: #ede9fe; color: #4338ca;">
-            <strong>High-Volume AI Quota</strong>
-            1,000 AI summaries and 500 ask-your-library queries per month.
+            <strong>Pro Plan Quotas</strong>
+            <p class="pricing-plan-summary" style="margin: 0;">Includes 20,000 items, 1,000 AI summaries, 500 Ask queries per month, and weekly digest (versus 5,000 items, 150 summaries, 50 Ask, no digest on Personal).</p>
           </div>
 
           <ul class="pricing-features-list">
+            <li class="pricing-feature-item">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>20,000 items and permanent snapshots</span>
+            </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
               <span>1,000 AI article summaries per month</span>
@@ -346,15 +354,11 @@
             </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-              <span>Priority asynchronous extraction queue</span>
+              <span>Weekly AI email digest included</span>
             </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
               <span>High-frequency MCP agent queries</span>
-            </li>
-            <li class="pricing-feature-item">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-              <span>Everything in Personal tier</span>
             </li>
             <li class="pricing-feature-item">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
@@ -377,7 +381,7 @@
         <span class="section-eyebrow">Detailed Breakdown</span>
         <h2 class="section-title">Compare plans side by side</h2>
         <p class="section-desc">
-          Compare the self-hosted open-source version with our managed Personal and Pro hosted tiers. The 14-day free trial (no credit card required) provides full Personal features, with monthly usage caps.
+          Compare the self-hosted open-source version with our managed Personal and Pro hosted tiers. The 14-day free trial (no credit card required) provides full Personal features, up to 200 items total, plus 50 AI summaries and 20 ask-your-library queries during the trial.
         </p>
       </div>
 
@@ -397,6 +401,30 @@
             <!-- Core Library -->
             <tr class="category-row">
               <td colspan="4">Core Library and Reading</td>
+            </tr>
+            <tr>
+              <td>Total library item capacity</td>
+              <td class="col-tier"><span class="dash-muted">Self-managed storage</span></td>
+              <td class="col-tier"><strong>5,000 items</strong></td>
+              <td class="col-tier"><strong>20,000 items</strong></td>
+            </tr>
+            <tr>
+              <td>Monthly saves</td>
+              <td class="col-tier"><span class="dash-muted">Self-managed</span></td>
+              <td class="col-tier"><strong>1,000 / mo</strong></td>
+              <td class="col-tier"><strong>5,000 / mo</strong></td>
+            </tr>
+            <tr>
+              <td>Monthly article imports</td>
+              <td class="col-tier"><span class="dash-muted">Self-managed</span></td>
+              <td class="col-tier"><strong>1,000 / mo</strong></td>
+              <td class="col-tier"><strong>5,000 / mo</strong></td>
+            </tr>
+            <tr>
+              <td>Monthly fetch bandwidth</td>
+              <td class="col-tier"><span class="dash-muted">Self-managed</span></td>
+              <td class="col-tier"><strong>2 GB / mo</strong></td>
+              <td class="col-tier"><strong>5 GB / mo</strong></td>
             </tr>
             <tr>
               <td>Universal 1-tap capture (Web, iOS, Android, Extensions)</td>
@@ -463,6 +491,12 @@
               <td class="col-tier"><span class="check-green">✓</span> Included</td>
               <td class="col-tier"><span class="check-green">✓</span> Included</td>
             </tr>
+            <tr>
+              <td>Weekly AI email digest</td>
+              <td class="col-tier"><span class="dash-muted">Not included</span></td>
+              <td class="col-tier"><span class="dash-muted">Not included</span></td>
+              <td class="col-tier"><span class="check-green">✓</span> Included</td>
+            </tr>
 
             <!-- MCP & Integrations -->
             <tr class="category-row">
@@ -475,6 +509,12 @@
               <td class="col-tier"><span class="check-green">✓</span> Fully hosted</td>
             </tr>
             <tr>
+              <td>Daily MCP calls</td>
+              <td class="col-tier"><span class="dash-muted">Self-managed</span></td>
+              <td class="col-tier"><strong>500 / day</strong></td>
+              <td class="col-tier"><strong>2,000 / day</strong></td>
+            </tr>
+            <tr>
               <td>Works with Claude Desktop, Cursor, and Windsurf</td>
               <td class="col-tier"><span class="check-green">✓</span></td>
               <td class="col-tier"><span class="check-green">✓</span></td>
@@ -485,12 +525,6 @@
               <td class="col-tier"><span class="check-green">✓</span></td>
               <td class="col-tier"><span class="check-green">✓</span></td>
               <td class="col-tier"><span class="check-green">✓</span></td>
-            </tr>
-            <tr>
-              <td>Background extraction queue priority</td>
-              <td class="col-tier">Standard</td>
-              <td class="col-tier">Standard</td>
-              <td class="col-tier"><strong>Priority Queue</strong></td>
             </tr>
 
             <!-- Management & Support -->
@@ -574,7 +608,7 @@
           </button>
           <div id="faq-ans-4" class="faq-accordion-panel" hidden>
             <p class="faq-a-text">
-              When you reach your monthly limit, your library continues working normally: you can save articles, read them in reader mode, search using keyword FTS5, and export data. Only new AI summaries and ask queries pause until your next monthly billing cycle resets, or until you upgrade to Pro.
+              Saving pauses if you reach your total item cap (5,000 items on Personal, 20,000 on Pro) or your monthly save cap (1,000 saves per month on Personal, 5,000 on Pro). Similarly, AI summaries and ask queries pause once their monthly allowances are reached. Even when saving pauses, reading, search, and export keep working without restriction. Saving and AI quotas resume at your next monthly billing cycle, or immediately if you upgrade to Pro.
             </p>
           </div>
         </div>
@@ -587,7 +621,7 @@
           </button>
           <div id="faq-ans-5" class="faq-accordion-panel" hidden>
             <p class="faq-a-text">
-              The free trial lasts 14 days and ends on that date only, not when you reach a usage cap. No credit card required. Monthly usage caps of 50 AI summaries and 20 ask-your-library queries apply. This gives you plenty of headroom to test reader mode, mobile saving, and Claude or Cursor MCP integrations before committing.
+              The free trial lasts 14 days and ends on that date only, not when you reach a usage cap. No credit card required. Up to 200 items total, plus 50 AI summaries and 20 ask-your-library queries during the trial. This gives you plenty of headroom to test reader mode, mobile saving, and Claude or Cursor MCP integrations before committing.
             </p>
           </div>
         </div>
