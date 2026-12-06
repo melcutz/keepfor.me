@@ -73,9 +73,13 @@ describe('keepfor-donate worker', () => {
     expect(res.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
     expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
-    expect(res.headers.get('Content-Security-Policy')).toBe(
-      "default-src 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline'; frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    const csp = res.headers.get('Content-Security-Policy');
+    expect(csp).toBe(
+      "default-src 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline'; frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com; base-uri 'none'; frame-ancestors 'none'"
     );
+    expect(csp).not.toContain('form-action');
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain('https://challenges.cloudflare.com');
 
     const text = await res.text();
     expect(text).toContain('Support Keepfor');

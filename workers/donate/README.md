@@ -20,8 +20,8 @@ Cloudflare Worker that gates access to the donation URL using Cloudflare Turnsti
 ## Content Security Policy (CSP)
 
 - The Worker applies strict security headers on all responses, including:
-  `default-src 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline'; frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
-- CSP `form-action` reasoning: `form-action` is set to `'self'` because the client HTML form submits directly via POST to `/donate` on the same origin. The server then responds with an HTTP 302 Found redirect to the destination URL. Standard browser navigation handles the 302 redirect to the external URL, which is not restricted by `form-action` for the redirect target.
+  `default-src 'none'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'unsafe-inline'; frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com; base-uri 'none'; frame-ancestors 'none'`
+- CSP `form-action` reasoning: `form-action` is intentionally omitted because browsers enforce it against the post-submit redirect. When the client submits the form to `/donate` and the server responds with a 302 redirect to the external donation URL, browsers apply the origin page's `form-action` directive to the redirect target. Restricting `form-action` would block the redirect to the external donation page, so `form-action` is intentionally omitted to keep the redirect target unconstrained.
 
 ## Secrets and Configuration
 
