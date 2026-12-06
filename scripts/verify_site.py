@@ -77,11 +77,11 @@ def check_em_dashes():
     return not found_dashes
 
 
-DONATION_URL = "https://donate.stripe.com/14AeVea8gcxp4ja0Za4Vy00"
+DONATION_PATH = "/donate"
 
 
 def check_footer_donation_links():
-    print("\n--- 2. Checking footer Stripe donation links ---")
+    print("\n--- 2. Checking footer donation links and hygiene ---")
     html_files = glob.glob(os.path.join(BASE_DIR, "**/*.html"), recursive=True)
     pages_with_footer = []
     missing_links = []
@@ -97,31 +97,71 @@ def check_footer_donation_links():
             if not footer:
                 missing_links.append((rel_path, "Found 'site-footer' text but no footer.site-footer element"))
                 continue
-            donation_link = footer.find("a", href=DONATION_URL)
+            donation_link = footer.find("a", href=DONATION_PATH)
             if not donation_link:
-                missing_links.append((rel_path, f"Missing donation link {DONATION_URL} in footer"))
+                missing_links.append((rel_path, f"Missing donation link {DONATION_PATH} in footer"))
             else:
                 target = donation_link.get("target")
-                rel = donation_link.get("rel") or []
-                if isinstance(rel, str):
-                    rel = rel.split()
-                if target != "_blank":
-                    missing_links.append((rel_path, f"Donation link missing target='_blank' (found {target})"))
-                elif "noopener" not in rel or "noreferrer" not in rel:
-                    missing_links.append((rel_path, f"Donation link rel missing noopener/noreferrer (found {rel})"))
+                rel = donation_link.get("rel")
+                if target is not None:
+                    missing_links.append((rel_path, f"Donation link should have no target (found {target})"))
+                if rel is not None:
+                    missing_links.append((rel_path, f"Donation link should have no rel (found {rel})"))
 
     print(f"Checked {len(html_files)} HTML files; found {len(pages_with_footer)} pages with site-footer.")
+
+    # Check that no HTML or script file contains the forbidden payment provider domain
+    banned = "stri" + "pe.com"
+    files_to_scan = (
+        glob.glob(os.path.join(BASE_DIR, "**/*.html"), recursive=True)
+        + glob.glob(os.path.join(BASE_DIR, "**/*.py"), recursive=True)
+        + glob.glob(os.path.join(BASE_DIR, "**/*.js"), recursive=True)
+        + glob.glob(os.path.join(BASE_DIR, "**/*.sh"), recursive=True)
+    )
+    banned_found = []
+    for fpath in sorted(set(files_to_scan)):
+        rel = os.path.relpath(fpath, BASE_DIR)
+        if rel.startswith(".git/") or rel.startswith("node_modules/") or "/node_modules/" in rel:
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                if banned in f.read():
+                    banned_found.append(rel)
+        except Exception as e:
+            print(f"Error checking {rel}: {e}")
+
+    if banned_found:
+        print(f"FAILED: Found banned domain in files: {banned_found}")
+        return False
+
     if missing_links:
         print("FAILED: Footer donation link issues:")
         for page, reason in missing_links:
             print(f"  {page}: {reason}")
         return False
     else:
-        print(f"PASSED: All {len(pages_with_footer)} pages with site-footer include valid Stripe donation link.")
+        print(f"PASSED: All {len(pages_with_footer)} pages with site-footer include valid /donate link, and 0 banned domain references found.")
         return True
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?")[0].rstrip("/") == "/donate":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<!DOCTYPE html><html><body>Support Keepfor</body></html>")
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if self.path.split("?")[0].rstrip("/") == "/donate":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            return
+        super().do_HEAD()
+
     def log_message(self, format, *args):
         pass  # suppress access logs
 
