@@ -191,6 +191,9 @@ def test_internal_links_resolve_locally():
             elif href.startswith(("http://", "https://")):
                 continue
             clean = href.split("#")[0].split("?")[0]
+            if clean in ("/donate", "/donate/"):
+                # Handled by Cloudflare Worker route (workers/donate)
+                continue
             if not clean or clean == "/":
                 target = os.path.join(BASE_DIR, "index.html")
             elif clean.endswith("/"):
