@@ -1,0 +1,22 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:03.000
+Title: a real, unedited MCP client session on production. Waits are shortened. The client is opencode 2.2.5 with a DeepSeek model.
+
+00:00:03.000 --> 00:00:11.500
+The client config points at the Keepfor MCP server. The access token comes from an environment variable and is never shown.
+
+00:00:11.500 --> 00:00:27.000
+Save: the assistant calls the save_url tool to add a Wikipedia article on the testing effect to the library.
+
+00:00:27.000 --> 00:00:42.000
+Search: it calls search_library for retrieval practice. Four saved articles match, with the new one ranked first.
+
+00:00:42.000 --> 00:00:58.500
+Ask: it reads the saved articles and answers in three bullets that cite them by title.
+
+00:00:58.500 --> 00:01:00.500
+Result in the Keepfor app.
+
+00:01:00.500 --> 00:01:17.100
+In the web app the same library shows the saved article, a search for retrieval practice, and the article reader with suggested tags. The account name is hidden.
