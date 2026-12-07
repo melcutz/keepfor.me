@@ -84,6 +84,9 @@ def test_update_item_is_a_write_tool():
     assert set(properties) == {
         "item_id",
         "title",
+        "content_text",
+        "content",
+        "body",
         "user_notes",
         "notes_mode",
         "read_state",
@@ -461,3 +464,442 @@ def test_bulk_update_offers_the_read_state_actions():
     properties = MCP_TOOLS_BY_NAME["bulk_update"]["inputSchema"]["properties"]
     assert properties["action"]["enum"] == ["mark_read", "mark_unread", "archive"]
     assert "read_state" in properties
+
+
+@pytest.mark.asyncio
+async def test_update_item_replaces_content_text_and_reindexes_search(
+    db, fake_env, user
+):
+    """Updating content_text replaces the item body and updates FTS search."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Quokka Manual",
+        url="https://example.com/q",
+        content="original alpha content",
+    )
+
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": "Brand new platypus guide and care instructions.",
+        },
+    )
+    payload = _payload(res)
+    assert payload["id"] == item_id
+    assert payload["content_text"] == "Brand new platypus guide and care instructions."
+
+    row = await db.query_first(
+        "SELECT content_text, word_count FROM items WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == "Brand new platypus guide and care instructions."
+    assert row["word_count"] == 7
+
+    # FTS index was refreshed: new text is found, old text is not.
+    res = await _call(db, fake_env, user, "search_library", {"query": "platypus"})
+    assert item_id in [it["id"] for it in _payload(res)["items"]]
+    res = await _call(db, fake_env, user, "search_library", {"query": "alpha"})
+    assert item_id not in [it["id"] for it in _payload(res)["items"]]
+
+
+@pytest.mark.asyncio
+async def test_update_item_replaces_note_content_and_supports_aliases(
+    db, fake_env, user
+):
+    """A note item body can be updated using content_text, content, or body."""
+    from keepfor.models.items import save_note
+
+    note = await save_note(
+        db,
+        fake_env,
+        user["id"],
+        title="Meeting Notes",
+        content_text="Initial note text discussing budget.",
+    )
+    note_id = note["id"]
+
+    # Use 'content' alias
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": note_id,
+            "content": "Updated note text discussing quarterly roadmap.",
+        },
+    )
+    payload = _payload(res)
+    assert payload["id"] == note_id
+    assert payload["content_text"] == "Updated note text discussing quarterly roadmap."
+
+    row = await db.query_first(
+        "SELECT content_text, word_count, item_type FROM items "
+        "WHERE id = ? AND user_id = ?;",
+        (note_id, user["id"]),
+    )
+    assert row["item_type"] == "note"
+    assert row["content_text"] == "Updated note text discussing quarterly roadmap."
+    assert row["word_count"] == 6
+
+    # Search finds the updated note content
+    res = await _call(db, fake_env, user, "search_library", {"query": "quarterly"})
+    assert note_id in [it["id"] for it in _payload(res)["items"]]
+
+    # Use 'body' alias
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": note_id,
+            "body": "Third revision discussing product launch.",
+        },
+    )
+    assert _payload(res)["content_text"] == "Third revision discussing product launch."
+
+
+@pytest.mark.asyncio
+async def test_update_item_reindexes_content_vectors_when_available(db, fake_env, user):
+    """Vectorize re-indexes content chunks when content_text changes."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Marsupial Guide",
+        url="https://example.com/m",
+        content="Short text",
+    )
+    embedded_texts: list[str] = []
+
+    def _script(model, inputs):
+        embedded_texts.extend(inputs["text"])
+        return {"data": [[0.2] * 768 for _ in inputs["text"]]}
+
+    FakeAI.script(_script)
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": (
+                "Detailed information about pouch anatomy and marsupial ecology."
+            ),
+        },
+    )
+    _payload(res)
+
+    assert any("pouch anatomy" in t for t in embedded_texts), (
+        "content_text was not embedded into vectors"
+    )
+    vector_ids = {vid for (_ns, vid) in fake_env.VECTORIZE.store}
+    assert f"item_{item_id}_chunk_0" in vector_ids
+
+
+@pytest.mark.asyncio
+async def test_update_item_rejects_non_string_content_text(db, fake_env, user):
+    """Passing a non-string content_text raises invalid_arguments."""
+    item_id = await _make_item(
+        db, fake_env, user["id"], title="Quokka Manual", url="https://example.com/q"
+    )
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {"item_id": item_id, "content_text": 12345},
+    )
+    assert _error(res)["data"]["type"] == "invalid_arguments"
+
+
+@pytest.mark.asyncio
+async def test_update_item_content_aliases_deterministic_precedence(db, fake_env, user):
+    """When multiple aliases are passed, content_text wins over content and body."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Precedence Guide",
+        url="https://example.com/p",
+        content="Initial content",
+    )
+
+    # content_text wins over content
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": "Winner content_text",
+            "content": "Loser content",
+        },
+    )
+    assert _payload(res)["content_text"] == "Winner content_text"
+    row = await db.query_first(
+        "SELECT content_text FROM items WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == "Winner content_text"
+
+    # content wins over body
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content": "Winner content",
+            "body": "Loser body",
+        },
+    )
+    assert _payload(res)["content_text"] == "Winner content"
+    row = await db.query_first(
+        "SELECT content_text FROM items WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == "Winner content"
+
+    # content_text wins over body
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": "Top content_text",
+            "body": "Lower body",
+        },
+    )
+    assert _payload(res)["content_text"] == "Top content_text"
+    row = await db.query_first(
+        "SELECT content_text FROM items WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == "Top content_text"
+
+
+@pytest.mark.asyncio
+async def test_update_item_clears_body_with_empty_or_blank_string(db, fake_env, user):
+    """An empty or blank body string clears the content and deletes stale vectors."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Empty Body Item",
+        url="https://example.com/empty",
+        content="Original body text that will be cleared.",
+    )
+    chunk_id = f"item_{item_id}_chunk_0"
+    await db.execute(
+        "INSERT INTO chunks (id, item_id, user_id, chunk_index, token_count) "
+        "VALUES (?, ?, ?, ?, ?);",
+        (chunk_id, item_id, user["id"], 0, 10),
+    )
+    fake_env.VECTORIZE.store[(None, chunk_id)] = {
+        "id": chunk_id,
+        "values": [0.1] * 768,
+    }
+
+    # Clear body using empty string ""
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {"item_id": item_id, "content_text": ""},
+    )
+    payload = _payload(res)
+    assert payload["content_text"] == ""
+
+    row = await db.query_first(
+        "SELECT content_text, word_count, excerpt FROM items "
+        "WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == ""
+    assert row["word_count"] == 0
+    assert row["excerpt"] is None
+
+    # Stale content vectors and chunk records must be deleted
+    vector_ids = {vid for (_ns, vid) in fake_env.VECTORIZE.store}
+    assert chunk_id not in vector_ids
+    chunks = await db.query_all(
+        "SELECT id FROM chunks WHERE item_id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert len(chunks) == 0
+
+    # Blank whitespace string also clears
+    await db.execute(
+        "UPDATE items SET content_text = 'temporary', word_count = 1 "
+        "WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {"item_id": item_id, "body": "   "},
+    )
+    assert _payload(res)["content_text"] == ""
+    row = await db.query_first(
+        "SELECT content_text, word_count, excerpt FROM items "
+        "WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == ""
+    assert row["word_count"] == 0
+    assert row["excerpt"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_item_deletes_stale_vectors_when_embed_denied_or_fails(
+    db, fake_env, user
+):
+    """When re-embed cannot run (denied or failed), stale vectors are deleted."""
+    from keepfor.runtime import get_providers, set_providers
+    from keepfor.spi import Decision, Entitlements, Providers
+
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Denied Embed Item",
+        url="https://example.com/denied",
+        content="Previous marsupial article text.",
+    )
+    chunk_id = f"item_{item_id}_chunk_0"
+    await db.execute(
+        "INSERT INTO chunks (id, item_id, user_id, chunk_index, token_count) "
+        "VALUES (?, ?, ?, ?, ?);",
+        (chunk_id, item_id, user["id"], 0, 10),
+    )
+    fake_env.VECTORIZE.store[(None, chunk_id)] = {
+        "id": chunk_id,
+        "values": [0.1] * 768,
+    }
+
+    class DenyEmbedEntitlements(Entitlements):
+        async def check(self, tenant_id: str, action: str, qty: int = 1) -> Decision:
+            if action == "embed":
+                return Decision(allowed=False, reason="embed quota denied")
+            return Decision(allowed=True)
+
+    orig_providers = get_providers()
+    set_providers(
+        Providers(
+            auth=orig_providers.auth,
+            scope=orig_providers.scope,
+            entitlements=DenyEmbedEntitlements(),
+            ai=orig_providers.ai,
+        )
+    )
+    try:
+        res = await _call(
+            db,
+            fake_env,
+            user,
+            "update_item",
+            {
+                "item_id": item_id,
+                "content_text": "Updated platypus habitat and ecology notes.",
+            },
+        )
+        assert _payload(res)["content_text"] == (
+            "Updated platypus habitat and ecology notes."
+        )
+
+        # Stale content vector deleted from Vectorize and chunks table
+        vector_ids = {vid for (_ns, vid) in fake_env.VECTORIZE.store}
+        assert chunk_id not in vector_ids
+        chunks = await db.query_all(
+            "SELECT id FROM chunks WHERE item_id = ? AND user_id = ?;",
+            (item_id, user["id"]),
+        )
+        assert len(chunks) == 0
+
+        # Item row and FTS still reflect the new body
+        row = await db.query_first(
+            "SELECT content_text FROM items WHERE id = ? AND user_id = ?;",
+            (item_id, user["id"]),
+        )
+        assert row["content_text"] == "Updated platypus habitat and ecology notes."
+        search_res = await _call(
+            db, fake_env, user, "search_library", {"query": "platypus"}
+        )
+        assert item_id in [it["id"] for it in _payload(search_res)["items"]]
+    finally:
+        set_providers(orig_providers)
+
+    # Now test when embed/upsert fails before upsert
+    item_id_2 = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Failed Embed Item",
+        url="https://example.com/fail",
+        content="Old echidna article text.",
+    )
+    chunk_id_2 = f"item_{item_id_2}_chunk_0"
+    await db.execute(
+        "INSERT INTO chunks (id, item_id, user_id, chunk_index, token_count) "
+        "VALUES (?, ?, ?, ?, ?);",
+        (chunk_id_2, item_id_2, user["id"], 0, 10),
+    )
+    fake_env.VECTORIZE.store[(None, chunk_id_2)] = {
+        "id": chunk_id_2,
+        "values": [0.1] * 768,
+    }
+
+    def _fail_script(model, inputs):
+        raise RuntimeError("Embedding model inference failed")
+
+    FakeAI.script(_fail_script)
+    try:
+        res2 = await _call(
+            db,
+            fake_env,
+            user,
+            "update_item",
+            {
+                "item_id": item_id_2,
+                "content_text": "New bandicoot research findings.",
+            },
+        )
+        assert _payload(res2)["content_text"] == "New bandicoot research findings."
+
+        # Stale vector deleted
+        vector_ids2 = {vid for (_ns, vid) in fake_env.VECTORIZE.store}
+        assert chunk_id_2 not in vector_ids2
+        chunks2 = await db.query_all(
+            "SELECT id FROM chunks WHERE item_id = ? AND user_id = ?;",
+            (item_id_2, user["id"]),
+        )
+        assert len(chunks2) == 0
+
+        # Item row and FTS reflect new body
+        row2 = await db.query_first(
+            "SELECT content_text FROM items WHERE id = ? AND user_id = ?;",
+            (item_id_2, user["id"]),
+        )
+        assert row2["content_text"] == "New bandicoot research findings."
+        search_res2 = await _call(
+            db, fake_env, user, "search_library", {"query": "bandicoot"}
+        )
+        assert item_id_2 in [it["id"] for it in _payload(search_res2)["items"]]
+    finally:
+        FakeAI.script(None)

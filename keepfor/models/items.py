@@ -1791,12 +1791,18 @@ async def update_user_notes(
 
 
 async def _reindex_item_vectors(
-    db: Database, env: Any, user_id: str, item_id: str, *, scope: TenantScope
+    db: Database,
+    env: Any,
+    user_id: str,
+    item_id: str,
+    *,
+    scope: TenantScope,
+    reindex_content: bool = False,
 ) -> None:
     """Re-embeds the title and the notes of an item into the vector index.
 
-    The content chunks stay as they are: only the metadata changed. The
-    vector id is stable, so an edit replaces the vector instead of piling
+    When reindex_content is True, also re-chunks and re-embeds the item body.
+    The vector id is stable, so an edit replaces the vector instead of piling
     one up per edit.
 
     Best-effort: a missing AI binding or a failing Vectorize must never
@@ -1806,7 +1812,8 @@ async def _reindex_item_vectors(
     if vectors.index is None:
         return
     row = await db.query_first(
-        "SELECT title, user_notes FROM items WHERE id = ? AND user_id = ?;",
+        "SELECT title, user_notes, content_text FROM items "
+        "WHERE id = ? AND user_id = ?;",
         (item_id, user_id),
     )
     if not row:
@@ -1839,6 +1846,129 @@ async def _reindex_item_vectors(
     except Exception as exc:
         logger.warning("Failed to re-index the vectors of item %s: %s", item_id, exc)
 
+    if reindex_content:
+        try:
+            body = (row["content_text"] or "").strip()
+            chunk_rows = await db.query_all(
+                "SELECT id FROM chunks WHERE item_id = ? AND user_id = ?;",
+                (item_id, user_id),
+            )
+            old_chunk_ids = [r["id"] for r in chunk_rows]
+            upserted = False
+            if body:
+                from keepfor.runtime import get_providers
+                from keepfor.utils.chunker import recursive_character_split
+
+                chunks = recursive_character_split(
+                    body, target_tokens=400, overlap_tokens=50
+                )
+                providers = get_providers()
+                can_embed = False
+                if chunks:
+                    try:
+                        decision = await providers.entitlements.check(
+                            scope.tenant_id, "embed", qty=len(chunks)
+                        )
+                        can_embed = decision.allowed
+                    except Exception as exc:
+                        logger.warning("Entitlement check for embed failed: %s", exc)
+                if can_embed:
+                    try:
+                        vectors_to_upsert = []
+                        chunk_records = []
+                        for i in range(0, len(chunks), 10):
+                            batch_chunks = chunks[i : i + 10]
+                            texts = [c.text for c in batch_chunks]
+                            embeddings = await providers.ai.embed(env, texts)
+                            if not embeddings:
+                                break
+                            for chunk, vector in zip(batch_chunks, embeddings):
+                                cid = f"item_{item_id}_chunk_{chunk.index}"
+                                vectors_to_upsert.append(
+                                    {
+                                        "id": cid,
+                                        "values": vector,
+                                        "metadata": {
+                                            "item_id": item_id,
+                                            "user_id": user_id,
+                                            "chunk_index": chunk.index,
+                                        },
+                                    }
+                                )
+                                chunk_records.append(
+                                    (
+                                        cid,
+                                        item_id,
+                                        user_id,
+                                        chunk.index,
+                                        chunk.token_count,
+                                    )
+                                )
+                        if vectors_to_upsert and len(vectors_to_upsert) == len(chunks):
+                            await vectors.upsert(vectors_to_upsert)
+                            upserted = True
+                            try:
+                                await providers.entitlements.record(
+                                    scope.tenant_id, "embed", qty=len(vectors_to_upsert)
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Entitlement record for embed failed: %s", exc
+                                )
+
+                            new_ids = {rec[0] for rec in chunk_records}
+                            stale_ids = [
+                                oid for oid in old_chunk_ids if oid not in new_ids
+                            ]
+                            if stale_ids:
+                                try:
+                                    await vectors.delete(stale_ids)
+                                except Exception:
+                                    pass
+
+                            await db.execute_batch(
+                                [
+                                    (
+                                        "DELETE FROM chunks WHERE item_id = ? "
+                                        "AND user_id = ?;",
+                                        (item_id, user_id),
+                                    ),
+                                    *[
+                                        (
+                                            "INSERT INTO chunks (id, item_id, "
+                                            "user_id, chunk_index, token_count) "
+                                            "VALUES (?, ?, ?, ?, ?);",
+                                            rec,
+                                        )
+                                        for rec in chunk_records
+                                    ],
+                                ]
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to re-index content vectors for item %s: %s",
+                            item_id,
+                            exc,
+                        )
+
+            if not upserted and old_chunk_ids:
+                try:
+                    await vectors.delete(old_chunk_ids)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to delete stale vector embeddings for item %s: %s",
+                        item_id,
+                        exc,
+                    )
+                await db.execute(
+                    "DELETE FROM chunks WHERE item_id = ? AND user_id = ?;",
+                    (item_id, user_id),
+                )
+        except Exception as exc:
+            logger.warning(
+                "Failed to re-index content vectors for item %s: %s", item_id, exc
+            )
+
 
 async def update_item_fields(
     db: Database,
@@ -1851,11 +1981,13 @@ async def update_item_fields(
     notes_mode: str = "replace",
     read_state: str | None = None,
     is_pinned: bool | None = None,
+    content_text: str | None = None,
+    content: str | None = None,
     scope: TenantScope | None = None,
 ) -> dict[str, Any] | None:
-    """Updates the metadata of one owned item (GitHub issue #91).
+    """Updates the metadata and optional content of one owned item (GitHub issue #91).
 
-    Only the fields that are passed are changed. A title or a notes change
+    Only the fields that are passed are changed. A title, notes, or content change
     re-indexes the item (FTS, and the vectors when a vector index is
     configured), so the new text shows up in the search.
 
@@ -1881,6 +2013,9 @@ async def update_item_fields(
     )
     if not row:
         return None
+
+    if content_text is None and content is not None:
+        content_text = content
 
     sets: list[str] = []
     params: list[Any] = []
@@ -1924,6 +2059,14 @@ async def update_item_fields(
         sets.append("is_pinned = ?")
         params.append(1 if is_pinned else 0)
 
+    if content_text is not None:
+        clean_content = content_text.strip()
+        word_count = len(clean_content.split()) if clean_content else 0
+        excerpt = clean_content[:300] if clean_content else None
+        sets.append("content_text = ?, word_count = ?, excerpt = ?")
+        params.extend([clean_content, word_count, excerpt])
+        reindex = True
+
     if sets:
         sets.append("updated_at = CURRENT_TIMESTAMP")
         await db.execute(
@@ -1933,20 +2076,30 @@ async def update_item_fields(
 
     if reindex:
         await _refresh_fts_for_item(db, user_id, item_id)
-        await _reindex_item_vectors(db, env, user_id, item_id, scope=scope)
+        await _reindex_item_vectors(
+            db,
+            env,
+            user_id,
+            item_id,
+            scope=scope,
+            reindex_content=(content_text is not None),
+        )
 
     updated = await db.query_first(
-        "SELECT title, user_notes, read_state, is_pinned FROM items"
+        "SELECT title, user_notes, read_state, is_pinned, content_text FROM items"
         " WHERE id = ? AND user_id = ?;",
         (item_id, user_id),
     )
-    return {
+    res = {
         "id": item_id,
         "title": (updated or row)["title"],
         "user_notes": (updated or row)["user_notes"],
         "read_state": (updated or row)["read_state"],
         "is_pinned": bool((updated or row)["is_pinned"]),
     }
+    if content_text is not None:
+        res["content_text"] = (updated or row)["content_text"]
+    return res
 
 
 async def save_note(
