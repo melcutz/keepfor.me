@@ -48,6 +48,17 @@ def test_claude_mcp_page_has_video_with_required_attributes():
 
     video = soup.find("video")
     assert video is not None, "claude-mcp page lacks a <video> element"
+    assert video.get("id") == "demo-video", (
+        f"Video id attribute must be 'demo-video', got '{video.get('id')}'"
+    )
+
+    # Section must have id="demo" and must be the only element with id="demo"
+    demo_section = soup.find("section", id="demo")
+    assert demo_section is not None, "claude-mcp page lacks <section id=\"demo\">"
+    demo_id_elements = soup.find_all(id="demo")
+    assert len(demo_id_elements) == 1, (
+        f"Expected exactly 1 element with id='demo', got {len(demo_id_elements)}"
+    )
 
     # Must have controls
     assert video.has_attr("controls"), "Video element lacks controls attribute"
