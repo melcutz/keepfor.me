@@ -2553,4 +2553,135 @@ button {
   }
 }
 
+/* ==========================================================================
+   MCP Demo Section Styles
+   ========================================================================== */
+
+.demo-section {
+  padding: 8px 0 36px;
+}
+
+.demo-wrapper {
+  max-width: 860px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.demo-heading {
+  font-size: 1.6rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 20px;
+}
+
+.demo-video-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px;
+  box-shadow: var(--shadow-md);
+  margin-bottom: 16px;
+  overflow: hidden;
+}
+
+.demo-video-card video {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  display: block;
+  border-radius: var(--radius-md);
+  background: #000;
+}
+
+.demo-caption {
+  font-size: 0.95rem;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+  margin-bottom: 12px;
+}
+
+.demo-transcript-download-wrap {
+  margin-bottom: 14px;
+}
+
+.demo-transcript-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--brand-indigo);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 0.15s ease;
+}
+
+.demo-transcript-link:hover {
+  color: var(--brand-blue);
+}
+
+.demo-transcript-details {
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 18px;
+  margin-top: 10px;
+}
+
+.demo-transcript-summary {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.demo-transcript-summary:hover {
+  color: var(--brand-indigo);
+}
+
+.demo-transcript-content {
+  margin-top: 14px;
+}
+
+.demo-transcript-pre {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.82rem;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--canvas-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  margin: 0;
+  overflow-x: auto;
+}
+
+.hero-demo-link-container {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+}
+
+.hero-demo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--brand-indigo);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.hero-demo-link:hover {
+  color: var(--brand-blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+
 

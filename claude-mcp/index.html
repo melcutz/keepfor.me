@@ -116,6 +116,61 @@
       </div>
     </section>
 
+    <!-- Demo Video Section -->
+    <section id="demo" class="demo-section">
+      <div class="container">
+        <div class="demo-wrapper">
+          <h2 class="demo-heading">See it work: save, search, ask</h2>
+          <div class="demo-video-card">
+            <video id="demo-video" controls playsinline preload="none" poster="/assets/demo/poster.jpg" aria-label="Keepfor MCP demo showing URL saving, library search, and asking questions in terminal">
+              <source src="/assets/demo/keepfor-mcp-demo.mp4" type="video/mp4">
+              <track kind="captions" src="/assets/demo/keepfor-mcp-demo.vtt" srclang="en" label="English" default>
+              Your browser does not support HTML5 video.
+            </video>
+          </div>
+          <p class="demo-caption">
+            Recorded with opencode 2.2.5 and a DeepSeek model. Claude Desktop, Claude Code and Cursor connect the same way.
+          </p>
+          <div class="demo-transcript-download-wrap">
+            <a href="/assets/demo/keepfor-mcp-demo-transcript.txt" download class="demo-transcript-link">Download transcript (.txt)</a>
+          </div>
+          <details class="demo-transcript-details">
+            <summary class="demo-transcript-summary">Read full transcript</summary>
+            <div class="demo-transcript-content">
+              <pre class="demo-transcript-pre">Keepfor over MCP: save, search, ask (transcript)
+
+This is the text of a real session recorded in a terminal against the production Keepfor MCP server, using a throwaway QA account and a short-lived access token that was revoked after recording. Long pauses were shortened in the video. Nothing was scripted or replayed.
+
+MCP client: opencode 2.2.5 using a DeepSeek model, talking to the Keepfor MCP server. It is not Claude Desktop or Claude Code. Any MCP client works the same way, and the answer text comes from the client's own model.
+
+Setup: the client config lists one remote MCP server, the Keepfor endpoint, and passes the access token from an environment variable, so the token is never on screen. The library already held three saved articles (Spaced repetition, Zettelkasten, Forgetting curve).
+
+1. Save
+You: Using only the keepfor MCP tools: save https://en.wikipedia.org/wiki/Testing_effect to my library.
+Tool calls: save_url
+Assistant (abridged): Saved to your library. The item is queued for content extraction and indexing.
+
+2. Search
+You: Using only the keepfor MCP tools: search my library for retrieval practice and list what matches.
+Tool calls: search_library
+Assistant (abridged): Found 4 matching items in your library, ranked by relevance. The best match is &quot;Testing effect - Wikipedia&quot;, the article you just saved. Spaced repetition and Forgetting curve match more weakly. Zettelkasten is not related.
+
+3. Ask
+You: Using only my saved articles, how should I study to remember what I read? Answer in 3 bullets and cite titles.
+Tool calls: reads the saved items through the Keepfor MCP server
+Assistant (abridged):
+- Test yourself instead of re-reading. Actively recalling information strengthens long-term memory more than passive review. (Testing effect - Wikipedia)
+- Space out your reviews and let intervals grow. Review difficult material more often and easy material less often. (Spaced repetition)
+- Schedule reviews before you forget, and check your answers. Periodic recall with feedback flattens the forgetting curve. (Forgetting curve, Testing effect - Wikipedia)
+
+4. Result in the app
+In the Keepfor web app the same library shows the new article, a search for &quot;retrieval practice&quot; returns the saved articles, and the article opens in the reader with suggested tags. The account name is hidden in the video.</pre>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
     <!-- Article Content -->
     <section class="legal-section">
       <div class="container">
