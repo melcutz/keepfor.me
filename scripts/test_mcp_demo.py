@@ -146,6 +146,11 @@ def test_home_page_has_mcp_demo_link():
         if a["href"] == "/claude-mcp/#demo" or a["href"].endswith("/claude-mcp/#demo")
     ]
     assert len(demo_links) >= 1, "Home page lacks a link to /claude-mcp/#demo"
+    link_text = demo_links[0].get_text()
+    assert "Watch the 77-second MCP demo" in link_text, (
+        f"Expected link text to contain 'Watch the 77-second MCP demo', got: '{link_text}'"
+    )
+    assert "75-second" not in link_text, "Link text still contains old '75-second' text"
 
 
 def test_no_em_or_en_dashes_in_mcp_files():
