@@ -112,10 +112,11 @@ def test_claude_mcp_page_mentions_opencode_and_deepseek():
 
 
 def test_no_leaked_credentials_or_accounts():
+    email_domain_marker = chr(64) + "keepfor." + "me"
     banned_patterns = [
         "kfm_",
         "qa+",
-        "@keepfor.me",
+        email_domain_marker,
     ]
     for rel_path in CHECKED_TEXT_FILES:
         content = _read_file(rel_path)
