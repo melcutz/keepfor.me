@@ -300,7 +300,7 @@ The MCP server exposes 46 tools. The tools that change many items at once take a
 41. **`list_trash`** — List items in the Trash: items that were deleted but are still restorable for 30 days. Read-only: changes nothing.
 42. **`restore_item`** — Restore items from the Trash back into the library (at most 50 per call), restoring original metadata, highlights and collection links.
 43. **`pin_item`** — Pin or unpin an item to/from the top shelf of the library.
-44. **`update_item`** — Edit a saved item in place: fix its title, write notes, mark it read or archived, pin or unpin it.
+44. **`update_item`** - Edit a saved item in place: fix its title, replace its content or body, write notes, mark it read or archived, pin or unpin it.
 45. **`library_digest`** — Read-only recap of the library for a period: saves, opens, top tags and unread highlights. Takes optional `since`, `until` and `tag`; every list in the response is capped.
 46. **`get_account`** — Read-only report of your account: the plan, `trial_ends_at` and the quota of every metered action (`limit`, `used`, `remaining`, `resets_at`). The call is free — it costs no quota unit, so it still answers when the quota is exhausted.
 

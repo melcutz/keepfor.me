@@ -1812,7 +1812,8 @@ async def _reindex_item_vectors(
     if vectors.index is None:
         return
     row = await db.query_first(
-        "SELECT title, user_notes, content_text FROM items WHERE id = ? AND user_id = ?;",
+        "SELECT title, user_notes, content_text FROM items "
+        "WHERE id = ? AND user_id = ?;",
         (item_id, user_id),
     )
     if not row:
@@ -1853,21 +1854,8 @@ async def _reindex_item_vectors(
                 (item_id, user_id),
             )
             old_chunk_ids = [r["id"] for r in chunk_rows]
-            if not body:
-                if old_chunk_ids:
-                    try:
-                        await vectors.delete(old_chunk_ids)
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to delete stale vector embeddings for item %s: %s",
-                            item_id,
-                            exc,
-                        )
-                    await db.execute(
-                        "DELETE FROM chunks WHERE item_id = ? AND user_id = ?;",
-                        (item_id, user_id),
-                    )
-            else:
+            upserted = False
+            if body:
                 from keepfor.runtime import get_providers
                 from keepfor.utils.chunker import recursive_character_split
 
@@ -1885,68 +1873,97 @@ async def _reindex_item_vectors(
                     except Exception as exc:
                         logger.warning("Entitlement check for embed failed: %s", exc)
                 if can_embed:
-                    vectors_to_upsert = []
-                    chunk_records = []
-                    for i in range(0, len(chunks), 10):
-                        batch_chunks = chunks[i : i + 10]
-                        texts = [c.text for c in batch_chunks]
-                        embeddings = await providers.ai.embed(env, texts)
-                        for chunk, vector in zip(batch_chunks, embeddings or []):
-                            cid = f"item_{item_id}_chunk_{chunk.index}"
-                            vectors_to_upsert.append(
-                                {
-                                    "id": cid,
-                                    "values": vector,
-                                    "metadata": {
-                                        "item_id": item_id,
-                                        "user_id": user_id,
-                                        "chunk_index": chunk.index,
-                                    },
-                                }
-                            )
-                            chunk_records.append(
-                                (
-                                    cid,
-                                    item_id,
-                                    user_id,
-                                    chunk.index,
-                                    chunk.token_count,
+                    try:
+                        vectors_to_upsert = []
+                        chunk_records = []
+                        for i in range(0, len(chunks), 10):
+                            batch_chunks = chunks[i : i + 10]
+                            texts = [c.text for c in batch_chunks]
+                            embeddings = await providers.ai.embed(env, texts)
+                            if not embeddings:
+                                break
+                            for chunk, vector in zip(batch_chunks, embeddings):
+                                cid = f"item_{item_id}_chunk_{chunk.index}"
+                                vectors_to_upsert.append(
+                                    {
+                                        "id": cid,
+                                        "values": vector,
+                                        "metadata": {
+                                            "item_id": item_id,
+                                            "user_id": user_id,
+                                            "chunk_index": chunk.index,
+                                        },
+                                    }
                                 )
-                            )
-                    if vectors_to_upsert:
-                        await vectors.upsert(vectors_to_upsert)
-                        try:
-                            await providers.entitlements.record(
-                                scope.tenant_id, "embed", qty=len(vectors_to_upsert)
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "Entitlement record for embed failed: %s", exc
-                            )
-
-                        new_ids = {rec[0] for rec in chunk_records}
-                        stale_ids = [oid for oid in old_chunk_ids if oid not in new_ids]
-                        if stale_ids:
-                            try:
-                                await vectors.delete(stale_ids)
-                            except Exception:
-                                pass
-
-                        await db.execute_batch(
-                            [
-                                (
-                                    "DELETE FROM chunks WHERE item_id = ? AND user_id = ?;",
-                                    (item_id, user_id),
-                                ),
-                                *[
+                                chunk_records.append(
                                     (
-                                        "INSERT INTO chunks (id, item_id, user_id, chunk_index, token_count) VALUES (?, ?, ?, ?, ?);",
-                                        rec,
+                                        cid,
+                                        item_id,
+                                        user_id,
+                                        chunk.index,
+                                        chunk.token_count,
                                     )
-                                    for rec in chunk_records
-                                ],
+                                )
+                        if vectors_to_upsert and len(vectors_to_upsert) == len(chunks):
+                            await vectors.upsert(vectors_to_upsert)
+                            upserted = True
+                            try:
+                                await providers.entitlements.record(
+                                    scope.tenant_id, "embed", qty=len(vectors_to_upsert)
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Entitlement record for embed failed: %s", exc
+                                )
+
+                            new_ids = {rec[0] for rec in chunk_records}
+                            stale_ids = [
+                                oid for oid in old_chunk_ids if oid not in new_ids
                             ]
+                            if stale_ids:
+                                try:
+                                    await vectors.delete(stale_ids)
+                                except Exception:
+                                    pass
+
+                            await db.execute_batch(
+                                [
+                                    (
+                                        "DELETE FROM chunks WHERE item_id = ? "
+                                        "AND user_id = ?;",
+                                        (item_id, user_id),
+                                    ),
+                                    *[
+                                        (
+                                            "INSERT INTO chunks (id, item_id, "
+                                            "user_id, chunk_index, token_count) "
+                                            "VALUES (?, ?, ?, ?, ?);",
+                                            rec,
+                                        )
+                                        for rec in chunk_records
+                                    ],
+                                ]
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to re-index content vectors for item %s: %s",
+                            item_id,
+                            exc,
                         )
+
+            if not upserted and old_chunk_ids:
+                try:
+                    await vectors.delete(old_chunk_ids)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to delete stale vector embeddings for item %s: %s",
+                        item_id,
+                        exc,
+                    )
+                await db.execute(
+                    "DELETE FROM chunks WHERE item_id = ? AND user_id = ?;",
+                    (item_id, user_id),
+                )
         except Exception as exc:
             logger.warning(
                 "Failed to re-index content vectors for item %s: %s", item_id, exc

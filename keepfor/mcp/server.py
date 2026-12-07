@@ -1960,11 +1960,26 @@ MCP_TOOLS = [
                 },
                 "content_text": {
                     "type": "string",
-                    "description": "The full content or body of the item (replaces the stored text).",
+                    "description": (
+                        "The full content or body of the item (replaces the stored "
+                        'text). An empty string "" clears the body. If multiple '
+                        "aliases are passed, content_text wins, then content, then "
+                        "body."
+                    ),
                 },
                 "content": {
                     "type": "string",
-                    "description": "Alias for content_text.",
+                    "description": (
+                        "Alias for content_text. If multiple aliases are passed, "
+                        "content_text wins, then content, then body."
+                    ),
+                },
+                "body": {
+                    "type": "string",
+                    "description": (
+                        'Alias for content_text. An empty string "" clears the '
+                        "body. Precedence: content_text, then content, then body."
+                    ),
                 },
                 "user_notes": {
                     "type": "string",
