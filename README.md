@@ -12,6 +12,8 @@
 A thin, fast read-it-later and personal library application running entirely on Cloudflare Python Workers, D1 SQLite with FTS5, Vectorize, R2, and the Model Context Protocol (MCP).
 
 > Visual assets and walkthrough guide: see [docs/images/README.md](docs/images/README.md).
+>
+> See a 77-second MCP demo (save, search, ask) at https://keepfor.me/claude-mcp/#demo.
 
 ---
 
@@ -186,6 +188,8 @@ working.
 ---
 
 ## Connecting AI Agents (Remote MCP)
+
+See a 77-second MCP demo (save, search, ask) at https://keepfor.me/claude-mcp/#demo.
 
 Keepfor.me hosts a remote Streamable HTTP MCP server at `https://app.keepfor.me/api/mcp`,
 exposing 46 tools for capturing, finding, reading and tagging your library:
