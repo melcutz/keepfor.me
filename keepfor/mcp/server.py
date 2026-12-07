@@ -1942,11 +1942,11 @@ MCP_TOOLS = [
     {
         "name": "update_item",
         "title": "Update Item",
-        "description": "Edits a saved item in place: fix its title, write notes, "
-        "mark it read or archived, pin or unpin it. Only the fields you pass "
-        "are changed. A title or a notes change re-indexes the item, so it "
-        "shows up in search_library. Use tag_item to change the tags of an "
-        "item and bulk_update to change the read state of many items.",
+        "description": "Edits a saved item in place: fix its title, edit its content "
+        "or body, write notes, mark it read or archived, pin or unpin it. Only the "
+        "fields you pass are changed. A title, notes, or content change re-indexes "
+        "the item, so it shows up in search_library. Use tag_item to change the "
+        "tags of an item and bulk_update to change the read state of many items.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1957,6 +1957,14 @@ MCP_TOOLS = [
                 "title": {
                     "type": "string",
                     "description": "The new title (replaces the old one).",
+                },
+                "content_text": {
+                    "type": "string",
+                    "description": "The full content or body of the item (replaces the stored text).",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Alias for content_text.",
                 },
                 "user_notes": {
                     "type": "string",
@@ -3042,6 +3050,13 @@ async def handle_tool_call(
         title = arguments.get("title")
         if title is not None and not isinstance(title, str):
             raise _invalid("title must be a string")
+        content_text = arguments.get("content_text")
+        if content_text is None:
+            content_text = arguments.get("content")
+        if content_text is None:
+            content_text = arguments.get("body")
+        if content_text is not None and not isinstance(content_text, str):
+            raise _invalid("content_text must be a string")
         user_notes = arguments.get("user_notes")
         if user_notes is not None and not isinstance(user_notes, str):
             raise _invalid("user_notes must be a string")
@@ -3051,13 +3066,14 @@ async def handle_tool_call(
         read_state = arguments.get("read_state")
         if (
             title is None
+            and content_text is None
             and user_notes is None
             and read_state is None
             and pinned_val is None
         ):
             raise _invalid(
-                "update_item requires a change: title, user_notes, read_state "
-                "or is_pinned."
+                "update_item requires a change: title, content_text, user_notes, "
+                "read_state or is_pinned."
             )
         try:
             item_data = await update_item_fields(
@@ -3066,6 +3082,7 @@ async def handle_tool_call(
                 user_id,
                 item_id,
                 title=title,
+                content_text=content_text,
                 user_notes=user_notes,
                 notes_mode=arguments.get("notes_mode") or "replace",
                 read_state=read_state,

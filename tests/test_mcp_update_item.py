@@ -84,6 +84,8 @@ def test_update_item_is_a_write_tool():
     assert set(properties) == {
         "item_id",
         "title",
+        "content_text",
+        "content",
         "user_notes",
         "notes_mode",
         "read_state",
@@ -461,3 +463,155 @@ def test_bulk_update_offers_the_read_state_actions():
     properties = MCP_TOOLS_BY_NAME["bulk_update"]["inputSchema"]["properties"]
     assert properties["action"]["enum"] == ["mark_read", "mark_unread", "archive"]
     assert "read_state" in properties
+
+
+@pytest.mark.asyncio
+async def test_update_item_replaces_content_text_and_reindexes_search(
+    db, fake_env, user
+):
+    """Updating content_text replaces the item body and updates FTS search."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Quokka Manual",
+        url="https://example.com/q",
+        content="original alpha content",
+    )
+
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": "Brand new platypus guide and care instructions.",
+        },
+    )
+    payload = _payload(res)
+    assert payload["id"] == item_id
+    assert payload["content_text"] == "Brand new platypus guide and care instructions."
+
+    row = await db.query_first(
+        "SELECT content_text, word_count FROM items WHERE id = ? AND user_id = ?;",
+        (item_id, user["id"]),
+    )
+    assert row["content_text"] == "Brand new platypus guide and care instructions."
+    assert row["word_count"] == 7
+
+    # FTS index was refreshed: new text is found, old text is not.
+    res = await _call(db, fake_env, user, "search_library", {"query": "platypus"})
+    assert item_id in [it["id"] for it in _payload(res)["items"]]
+    res = await _call(db, fake_env, user, "search_library", {"query": "alpha"})
+    assert item_id not in [it["id"] for it in _payload(res)["items"]]
+
+
+@pytest.mark.asyncio
+async def test_update_item_replaces_note_content_and_supports_aliases(
+    db, fake_env, user
+):
+    """A note item body can be updated using content_text, content, or body."""
+    from keepfor.models.items import save_note
+
+    note = await save_note(
+        db,
+        fake_env,
+        user["id"],
+        title="Meeting Notes",
+        content_text="Initial note text discussing budget.",
+    )
+    note_id = note["id"]
+
+    # Use 'content' alias
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": note_id,
+            "content": "Updated note text discussing quarterly roadmap.",
+        },
+    )
+    payload = _payload(res)
+    assert payload["id"] == note_id
+    assert payload["content_text"] == "Updated note text discussing quarterly roadmap."
+
+    row = await db.query_first(
+        "SELECT content_text, word_count, item_type FROM items WHERE id = ? AND user_id = ?;",
+        (note_id, user["id"]),
+    )
+    assert row["item_type"] == "note"
+    assert row["content_text"] == "Updated note text discussing quarterly roadmap."
+    assert row["word_count"] == 6
+
+    # Search finds the updated note content
+    res = await _call(db, fake_env, user, "search_library", {"query": "quarterly"})
+    assert note_id in [it["id"] for it in _payload(res)["items"]]
+
+    # Use 'body' alias
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": note_id,
+            "body": "Third revision discussing product launch.",
+        },
+    )
+    assert _payload(res)["content_text"] == "Third revision discussing product launch."
+
+
+@pytest.mark.asyncio
+async def test_update_item_reindexes_content_vectors_when_available(db, fake_env, user):
+    """Vectorize re-indexes content chunks when content_text changes."""
+    item_id = await _make_item(
+        db,
+        fake_env,
+        user["id"],
+        title="Marsupial Guide",
+        url="https://example.com/m",
+        content="Short text",
+    )
+    embedded_texts: list[str] = []
+
+    def _script(model, inputs):
+        embedded_texts.extend(inputs["text"])
+        return {"data": [[0.2] * 768 for _ in inputs["text"]]}
+
+    FakeAI.script(_script)
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {
+            "item_id": item_id,
+            "content_text": "Detailed information about pouch anatomy and marsupial ecology.",
+        },
+    )
+    _payload(res)
+
+    assert any("pouch anatomy" in t for t in embedded_texts), (
+        "content_text was not embedded into vectors"
+    )
+    vector_ids = {vid for (_ns, vid) in fake_env.VECTORIZE.store}
+    assert f"item_{item_id}_chunk_0" in vector_ids
+
+
+@pytest.mark.asyncio
+async def test_update_item_rejects_non_string_content_text(db, fake_env, user):
+    """Passing a non-string content_text raises invalid_arguments."""
+    item_id = await _make_item(
+        db, fake_env, user["id"], title="Quokka Manual", url="https://example.com/q"
+    )
+    res = await _call(
+        db,
+        fake_env,
+        user,
+        "update_item",
+        {"item_id": item_id, "content_text": 12345},
+    )
+    assert _error(res)["data"]["type"] == "invalid_arguments"
