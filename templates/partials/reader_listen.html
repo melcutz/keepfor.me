@@ -1,0 +1,110 @@
+{% from "partials/icons.html" import icon %}
+
+<button type="button"
+        id="reader-listen-btn"
+        class="reader-control-bg reader-control-btn inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg font-medium hover:bg-white text-slate-700"
+        title="Listen (l)"
+        aria-label="Listen to article"
+        aria-pressed="false">
+  {{ icon("headphones", class="w-3.5 h-3.5") }}
+  <span>Listen</span>
+</button>
+
+<div id="reader-listen-player"
+     class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 z-40 w-[95vw] max-w-xl bg-white border border-slate-200 rounded-2xl shadow-xl p-3 sm:p-4 text-slate-800"
+     role="region"
+     aria-label="Audio player"
+     data-item-id="{{ item.id }}">
+  <div class="flex items-center justify-between gap-2 mb-2 pb-2 border-b border-slate-100">
+    <div class="flex items-center gap-2">
+      <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-slate-100 text-slate-600">
+        {{ icon("headphones", class="w-3.5 h-3.5") }}
+      </span>
+      <span id="listen-progress" class="text-xs font-medium text-slate-500">Paragraph 0 of 0</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <select id="listen-speed"
+              class="text-xs bg-slate-100 border border-slate-200 rounded px-2 py-1 text-slate-700 font-medium"
+              aria-label="Playback speed">
+        <option value="0.8">0.8x</option>
+        <option value="1.0" selected>1.0x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="1.75">1.75x</option>
+        <option value="2.0">2.0x</option>
+      </select>
+      <select id="listen-voice"
+              class="text-xs bg-slate-100 border border-slate-200 rounded px-2 py-1 text-slate-700 max-w-[140px] truncate"
+              aria-label="Voice select">
+      </select>
+      <button type="button"
+              id="listen-dismiss-btn"
+              class="p-1 text-slate-400 hover:text-slate-600 rounded"
+              title="Close player"
+              aria-label="Close player">
+        {{ icon("x", class="w-4 h-4") }}
+      </button>
+    </div>
+  </div>
+
+  <div class="flex items-center justify-center gap-4 my-2">
+    <button type="button"
+            id="listen-prev-btn"
+            class="p-2 text-slate-600 hover:text-slate-900 rounded-full hover:bg-slate-100"
+            title="Previous paragraph"
+            aria-label="Previous paragraph">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+    </button>
+
+    <button type="button"
+            id="listen-play-pause-btn"
+            class="p-3 bg-[var(--brand-600,#2563eb)] hover:bg-[var(--brand-700,#1d4ed8)] text-white rounded-full shadow"
+            title="Play / Pause (Space)"
+            aria-label="Play">
+      <svg id="listen-play-icon" class="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      <svg id="listen-pause-icon" class="hidden w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+    </button>
+
+    <button type="button"
+            id="listen-next-btn"
+            class="p-2 text-slate-600 hover:text-slate-900 rounded-full hover:bg-slate-100"
+            title="Next paragraph"
+            aria-label="Next paragraph">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+    </button>
+  </div>
+
+  <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-600">
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-follow-along" class="rounded text-[var(--brand-600)]" checked>
+      <span>Follow along</span>
+    </label>
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-auto-play-next" class="rounded text-[var(--brand-600)]">
+      <span>Auto-play next unread</span>
+    </label>
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-mark-read" class="rounded text-[var(--brand-600)]">
+      <span>Mark read when finished</span>
+    </label>
+  </div>
+</div>
+
+<div id="listen-feedback"
+     role="status"
+     aria-live="polite"
+     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg"></div>
+
+<style>
+.listen-highlight {
+  background-color: rgba(254, 240, 138, 0.55);
+  border-radius: 0.25rem;
+  transition: background-color 0.2s ease;
+}
+.theme-sepia .listen-highlight {
+  background-color: rgba(217, 180, 130, 0.45);
+}
+.theme-dark .listen-highlight {
+  background-color: rgba(161, 98, 7, 0.35);
+}
+</style>
