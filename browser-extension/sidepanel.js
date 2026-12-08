@@ -2,6 +2,41 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
+
+function isNetworkError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("network request failed") ||
+    msg.includes("load failed") ||
+    msg.includes("err_connection") ||
+    msg.includes("err_name_not_resolved") ||
+    msg.includes("err_internet_disconnected") ||
+    (typeof navigator !== "undefined" && !navigator.onLine)
+  );
+}
+
+async function enqueueOfflineItems(items) {
+  if (!chrome.storage?.local?.set) return;
+  const res = chrome.storage.local.get ? await chrome.storage.local.get(["kfmOfflineQueue"]) : {};
+  const queue = Array.isArray(res?.kfmOfflineQueue) ? res.kfmOfflineQueue : [];
+  for (const item of items) {
+    const idx = queue.findIndex((x) => x.url === item.url);
+    if (idx >= 0) {
+      queue[idx] = { ...queue[idx], ...item, at: Date.now() };
+    } else {
+      queue.push({
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ...item,
+        at: Date.now(),
+      });
+    }
+  }
+  await chrome.storage.local.set({ kfmOfflineQueue: queue });
+}
+
 const $ = (id) => document.getElementById(id);
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
@@ -82,10 +117,28 @@ $("tabs-save").addEventListener("click", async () => {
     onProgress: (d, t) => { $("tabs-prog").textContent = `Saving ${d}/${t}…`; },
   });
   const fails = res.filter((r) => !r.ok);
+  const netFails = fails.filter((f) => isNetworkError(f.error));
+  const otherFails = fails.filter((f) => !isNetworkError(f.error));
+  if (netFails.length) {
+    await enqueueOfflineItems(netFails.map((f) => {
+      const match = checked.find((c) => c.url === f.url);
+      return { url: f.url, title: match?.title || f.url, tags };
+    }));
+  }
   const done = res.length - fails.length;
-  $("tabs-prog").textContent = done === res.length ? `Saved ${done}/${res.length} ✓` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-  $("tabs-prog").style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-  $("tabs-err").textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  let statusMsg = "";
+  if (netFails.length && !otherFails.length && done === 0) {
+    statusMsg = `Queued ${netFails.length} offline (will sync when online)`;
+  } else if (netFails.length) {
+    statusMsg = `Saved ${done}/${res.length}, queued ${netFails.length} offline${otherFails.length ? `, ${otherFails.length} failed` : ""}`;
+  } else if (done === res.length) {
+    statusMsg = `Saved ${done}/${res.length} ✓`;
+  } else {
+    statusMsg = `Saved ${done}/${res.length}, ${fails.length} failed`;
+  }
+  $("tabs-prog").textContent = statusMsg;
+  $("tabs-prog").style.color = otherFails.length ? "" : "var(--brand-accent, #2563eb)";
+  $("tabs-err").textContent = otherFails.map((f) => `${f.url}: ${f.error}`).join("\n");
   markSaved("tabs-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
 });
@@ -130,10 +183,28 @@ $("hist-save").addEventListener("click", async () => {
     onProgress: (d, t) => { $("hist-prog").textContent = `Saving ${d}/${t}…`; },
   });
   const fails = res.filter((r) => !r.ok);
+  const netFails = fails.filter((f) => isNetworkError(f.error));
+  const otherFails = fails.filter((f) => !isNetworkError(f.error));
+  if (netFails.length) {
+    await enqueueOfflineItems(netFails.map((f) => {
+      const match = checked.find((c) => c.url === f.url);
+      return { url: f.url, title: match?.title || f.url, tags };
+    }));
+  }
   const done = res.length - fails.length;
-  $("hist-prog").textContent = done === res.length ? `Saved ${done}/${res.length} ✓` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-  $("hist-prog").style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-  $("hist-err").textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  let statusMsg = "";
+  if (netFails.length && !otherFails.length && done === 0) {
+    statusMsg = `Queued ${netFails.length} offline (will sync when online)`;
+  } else if (netFails.length) {
+    statusMsg = `Saved ${done}/${res.length}, queued ${netFails.length} offline${otherFails.length ? `, ${otherFails.length} failed` : ""}`;
+  } else if (done === res.length) {
+    statusMsg = `Saved ${done}/${res.length} ✓`;
+  } else {
+    statusMsg = `Saved ${done}/${res.length}, ${fails.length} failed`;
+  }
+  $("hist-prog").textContent = statusMsg;
+  $("hist-prog").style.color = otherFails.length ? "" : "var(--brand-accent, #2563eb)";
+  $("hist-err").textContent = otherFails.map((f) => `${f.url}: ${f.error}`).join("\n");
   markSaved("hist-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
 });

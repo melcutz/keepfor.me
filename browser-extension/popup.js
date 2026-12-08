@@ -28,6 +28,164 @@ function parseApiError(status, text) {
   return detail ? `Error ${status}: ${detail}` : `Error ${status}`;
 }
 
+function isNetworkError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("network request failed") ||
+    msg.includes("load failed") ||
+    msg.includes("err_connection") ||
+    msg.includes("err_name_not_resolved") ||
+    msg.includes("err_internet_disconnected") ||
+    (typeof navigator !== "undefined" && !navigator.onLine)
+  );
+}
+
+function getOfflineQueue(cb) {
+  if (!chrome.storage?.local?.get) {
+    if (cb) cb([]);
+    return;
+  }
+  chrome.storage.local.get(["kfmOfflineQueue"], (res) => {
+    const list = Array.isArray(res?.kfmOfflineQueue) ? res.kfmOfflineQueue : [];
+    cb(list);
+  });
+}
+
+function setOfflineQueue(list, cb) {
+  if (!chrome.storage?.local?.set) {
+    if (cb) cb();
+    return;
+  }
+  chrome.storage.local.set({ kfmOfflineQueue: list }, () => {
+    if (cb) cb();
+  });
+}
+
+function enqueueOffline(item, cb) {
+  getOfflineQueue((list) => {
+    const idx = list.findIndex((x) => x.url === item.url);
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...item, at: Date.now() };
+    } else {
+      list.push({
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ...item,
+        at: Date.now(),
+      });
+    }
+    setOfflineQueue(list, cb);
+  });
+}
+
+function removeOfflineItem(id, cb) {
+  getOfflineQueue((list) => {
+    const updated = list.filter((x) => x.id !== id && x.url !== id);
+    setOfflineQueue(updated, () => {
+      renderPendingQueue();
+      if (cb) cb();
+    });
+  });
+}
+
+function renderPendingQueue() {
+  const container = document.getElementById("pending-queue");
+  const countEl = document.getElementById("pending-count");
+  const listEl = document.getElementById("pending-list");
+  if (!container || !listEl) return;
+
+  getOfflineQueue((list) => {
+    if (!list.length) {
+      container.style.display = "none";
+      if (countEl) countEl.textContent = "0";
+      listEl.innerHTML = "";
+      return;
+    }
+    container.style.display = "block";
+    if (countEl) countEl.textContent = String(list.length);
+    listEl.innerHTML = "";
+    list.forEach((item) => {
+      const itemEl = document.createElement("div");
+      itemEl.className = "pending-item";
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "pending-title";
+      titleSpan.textContent = item.title || item.url;
+      titleSpan.title = item.url;
+      itemEl.appendChild(titleSpan);
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.className = "pending-cancel";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.title = "Cancel pending save";
+      cancelBtn.addEventListener("click", () => {
+        removeOfflineItem(item.id || item.url);
+      });
+      itemEl.appendChild(cancelBtn);
+
+      listEl.appendChild(itemEl);
+    });
+  });
+}
+
+let isDraining = false;
+async function retryQueue() {
+  if (isDraining) return;
+  isDraining = true;
+  const retryBtn = document.getElementById("retry-queue-btn");
+  if (retryBtn) retryBtn.disabled = true;
+
+  chrome.storage.sync.get(["workerUrl", "patToken"], async (cfg) => {
+    if (!cfg.workerUrl || !cfg.patToken) {
+      isDraining = false;
+      if (retryBtn) retryBtn.disabled = false;
+      return;
+    }
+    const base = cfg.workerUrl.trim().replace(/\/+$/, "");
+    getOfflineQueue(async (list) => {
+      if (!list.length) {
+        isDraining = false;
+        if (retryBtn) retryBtn.disabled = false;
+        return;
+      }
+      const remaining = [];
+      for (const item of list) {
+        try {
+          const res = await fetch(`${base}/api/save`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${cfg.patToken}`,
+            },
+            body: JSON.stringify({
+              url: item.url,
+              title: item.title || undefined,
+              tags: item.tags || [],
+            }),
+          });
+          if (!res.ok) {
+            const err = new Error(parseApiError(res.status, await res.text()));
+            if (isNetworkError(err)) {
+              remaining.push(item);
+            }
+          }
+        } catch (err) {
+          if (isNetworkError(err)) {
+            remaining.push(item);
+          }
+        }
+      }
+      setOfflineQueue(remaining, () => {
+        isDraining = false;
+        if (retryBtn) retryBtn.disabled = false;
+        renderPendingQueue();
+      });
+    });
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const mainView = document.getElementById("main-view");
   const configView = document.getElementById("config-view");
@@ -195,12 +353,21 @@ document.addEventListener("DOMContentLoaded", async () => {
         statusDiv.className = "status success";
         if (!data.is_new) {
           const dupe = document.getElementById("dupe");
-          if (dupe) dupe.textContent = "Already in library — open it from the library link above.";
+          if (dupe) dupe.textContent = "Already in library: open it from the library link above.";
         }
         setTimeout(() => window.close(), 2500);
       } catch (err) {
-        statusDiv.textContent = err.message;
-        statusDiv.className = "status error";
+        if (isNetworkError(err)) {
+          enqueueOffline(payload, () => {
+            statusDiv.textContent = "Saved offline! Queued to sync when back online.";
+            statusDiv.className = "status queued";
+            renderPendingQueue();
+            setTimeout(() => window.close(), 3000);
+          });
+        } else {
+          statusDiv.textContent = err.message;
+          statusDiv.className = "status error";
+        }
       } finally {
         saveBtn.disabled = false;
       }
@@ -221,17 +388,39 @@ document.addEventListener("DOMContentLoaded", async () => {
     catch { chrome.runtime.sendMessage({ type: "kfm-open-panel" }); }
   });
 
+  renderPendingQueue();
+  retryQueue();
+
+  const retryBtn = document.getElementById("retry-queue-btn");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      retryQueue();
+    });
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("online", () => {
+      retryQueue();
+    });
+  }
+
   // Surface context-menu result stored by background.js.
-  chrome.storage.local.get(["kfmLast"], (r) => {
-    const last = r && r.kfmLast;
-    if (last && Date.now() - last.at < 60000) {
-      if (last.ok) {
-        statusDiv.textContent = last.is_new === false ? "Updated tags!" : "Saved & Queued!";
-        statusDiv.className = "status success";
-      } else {
-        statusDiv.textContent = last.error || "Save failed";
-        statusDiv.className = "status error";
+  if (chrome.storage?.local?.get) {
+    chrome.storage.local.get(["kfmLast"], (r) => {
+      const last = r && r.kfmLast;
+      if (last && Date.now() - last.at < 60000) {
+        if (last.queued) {
+          statusDiv.textContent = "Saved offline! Queued to sync when back online.";
+          statusDiv.className = "status queued";
+        } else if (last.ok) {
+          statusDiv.textContent = last.is_new === false ? "Updated tags!" : "Saved & Queued!";
+          statusDiv.className = "status success";
+        } else {
+          statusDiv.textContent = last.error || "Save failed";
+          statusDiv.className = "status error";
+        }
       }
-    }
-  });
+    });
+  }
 });
