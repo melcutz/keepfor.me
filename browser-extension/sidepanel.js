@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { saveViaMcp } from "./lib/auth.js";
+import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -46,13 +46,20 @@ async function storageGet(area, keys) {
 }
 
 async function getAuth() {
-  const local = await storageGet("local", ["kfmOAuth"]);
+  const local = await storageGet("local", ["kfmOAuth", "workerUrl", "patToken"]);
   if (local?.kfmOAuth?.accessToken) {
     return {
       mode: "oauth",
       server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
       token: local.kfmOAuth.accessToken,
       oauth: local.kfmOAuth,
+    };
+  }
+  if (local?.workerUrl && local?.patToken) {
+    return {
+      mode: "pat",
+      server: local.workerUrl.trim().replace(/\/+$/, ""),
+      token: local.patToken,
     };
   }
   const sync = await storageGet("sync", ["workerUrl", "patToken"]);
@@ -179,7 +186,10 @@ function renderTabs(f) {
   const listEl = $("tabs-list");
   if (listEl) {
     listEl.innerHTML = rows.map((r, i) =>
-      `<label class="item"><input type="checkbox" data-i="${i}" checked><img src="${esc(r.fav)}" onerror="this.remove()"><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(hostOf(r.url))}</span></span></label>`).join("");
+      `<label class="item"><input type="checkbox" data-i="${i}" checked><img src="${esc(r.fav)}"><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(hostOf(r.url))}</span></span></label>`).join("");
+    listEl.querySelectorAll("img").forEach((img) => {
+      img.addEventListener("error", () => img.remove());
+    });
     listEl.querySelectorAll("input").forEach((c) => c._row = rows[+c.dataset.i]);
   }
   updateSaveLabels();
@@ -375,18 +385,22 @@ async function runSearch() {
     return;
   }
   if (auth.mode === "none") {
-    if (listEl) listEl.innerHTML = `<div class="item err">Configure Worker URL + PAT first (extension popup -> Settings).</div>`;
-    return;
-  }
-  if (auth.mode === "oauth") {
-    if (listEl) listEl.innerHTML = `<div class="item err">Search requires a Personal Access Token (PAT). Configure in extension popup -> Settings.</div>`;
+    if (listEl) listEl.innerHTML = `<div class="item err">Sign in or configure settings in extension popup first.</div>`;
     return;
   }
 
   if (listEl) listEl.innerHTML = `<div class="item">Searching...</div>`;
   try {
-    const items = await searchLib(auth.server, auth.token, q, 20);
-    const arr = Array.isArray(items) ? items : items.items || [];
+    let arr = [];
+    if (auth.mode === "oauth") {
+      const storageArea = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+      const res = await searchViaMcp(auth.server, auth.oauth, q, 20, fetch, storageArea);
+      arr = Array.isArray(res) ? res : res?.items || [];
+    } else {
+      const items = await searchLib(auth.server, auth.token, q, 20);
+      arr = Array.isArray(items) ? items : items?.items || [];
+    }
+
     if (listEl) {
       listEl.innerHTML = arr.length ? arr.map((it) => {
         const isNote = it.item_type === "note" || (it.url || "").startsWith("urn:note:");

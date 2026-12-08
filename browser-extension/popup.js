@@ -110,6 +110,7 @@ async function refreshToken({ server, clientId, refreshToken: rToken }) {
       });
       const res = await fetch(`${base}/oauth/token`, {
         method: "POST",
+        credentials: "omit",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: params.toString(),
       });
@@ -130,6 +131,7 @@ async function refreshToken({ server, clientId, refreshToken: rToken }) {
 async function callMcpSaveUrl(base, token, url, tags) {
   const res = await fetch(`${base}/api/mcp`, {
     method: "POST",
+    credentials: "omit",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
@@ -324,43 +326,81 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Check storage synchronously via callback
-  chrome.storage?.local?.get?.(["kfmOAuth", "kfmPendingSave"], (localRes) => {
-    const draft = localRes?.kfmPendingSave;
-    if (draft) {
-      if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
-      if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
-      if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
-    }
-    const oauth = localRes?.kfmOAuth;
-    if (oauth?.accessToken) {
-      applyAuthState("oauth", oauth.user, oauth.server);
-      if (draft?.autoSave) {
-        chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
-          executeSave();
-        });
-      }
-      return;
-    }
-
-    chrome.storage?.sync?.get(["workerUrl", "patToken"], (syncRes) => {
-      if (syncRes?.workerUrl) {
-        if (workerUrlInput) workerUrlInput.value = syncRes.workerUrl;
-      }
-      if (syncRes?.patToken) {
-        if (patTokenInput) patTokenInput.value = syncRes.patToken;
-      }
-
-      if (syncRes?.workerUrl && syncRes?.patToken) {
-        applyAuthState("pat", "PAT", syncRes.workerUrl);
-      } else {
-        applyAuthState("none");
-        if (configStatus) {
-          configStatus.textContent = "Configure your self-hosted Worker URL and PAT.";
-          configStatus.className = "status";
+  chrome.storage?.local?.get?.(
+    ["kfmOAuth", "kfmPendingSave", "kfmSignInResult", "workerUrl", "patToken"],
+    (localRes) => {
+      // 1. Check for recent sign-in failure/cancel
+      const signInResult = localRes?.kfmSignInResult;
+      if (signInResult && !signInResult.ok) {
+        // Clear it immediately so it is shown once
+        chrome.storage?.local?.remove?.(["kfmSignInResult"]);
+        const ageMs = Date.now() - (signInResult.at || 0);
+        // Show if not older than 5 minutes (300,000ms)
+        if (ageMs < 300000) {
+          if (signinStatus) {
+            signinStatus.textContent = signInResult.error || "Sign in failed";
+            signinStatus.className = "status error";
+          }
         }
       }
-    });
-  });
+
+      const draft = localRes?.kfmPendingSave;
+      const isDraftFresh = draft && (!draft.createdAt || Date.now() - draft.createdAt < 300000);
+      if (draft && isDraftFresh) {
+        if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
+        if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
+        if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
+      } else if (draft && !isDraftFresh) {
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+      }
+
+      const oauth = localRes?.kfmOAuth;
+      if (oauth?.accessToken) {
+        applyAuthState("oauth", oauth.user, oauth.server);
+        if (draft?.autoSave && isDraftFresh) {
+          chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
+            executeSave();
+          });
+        }
+        return;
+      }
+
+      // Check local PAT configuration first, fallback to sync
+      const workerUrl = localRes?.workerUrl;
+      const patToken = localRes?.patToken;
+      if (workerUrl && patToken) {
+        if (workerUrlInput) workerUrlInput.value = workerUrl;
+        if (patTokenInput) patTokenInput.value = patToken;
+        applyAuthState("pat", "PAT", workerUrl);
+        return;
+      }
+
+      chrome.storage?.sync?.get(["workerUrl", "patToken"], (syncRes) => {
+        if (syncRes?.workerUrl) {
+          if (workerUrlInput) workerUrlInput.value = syncRes.workerUrl;
+        }
+        if (syncRes?.patToken) {
+          if (patTokenInput) patTokenInput.value = syncRes.patToken;
+        }
+
+        if (syncRes?.workerUrl && syncRes?.patToken) {
+          // Perform one-time migration to local
+          chrome.storage?.local?.set?.({
+            workerUrl: syncRes.workerUrl,
+            patToken: syncRes.patToken,
+          });
+          chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
+          applyAuthState("pat", "PAT", syncRes.workerUrl);
+        } else {
+          applyAuthState("none");
+          if (configStatus) {
+            configStatus.textContent = "Configure your self-hosted Worker URL and PAT.";
+            configStatus.className = "status";
+          }
+        }
+      });
+    }
+  );
 
   signinBtn?.addEventListener("click", async () => {
     signinBtn.disabled = true;
@@ -394,8 +434,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
+    const currentAttemptId = "att_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+
     chrome.storage?.local?.set?.({
       kfmPendingSave: {
+        attemptId: currentAttemptId,
+        createdAt: Date.now(),
         url: urlInput ? urlInput.value : "",
         title: titleInput ? titleInput.value : "",
         tags: tagsInput ? tagsInput.value : "",
@@ -404,18 +448,28 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     chrome.runtime?.sendMessage(
-      { type: "kfm-signin", server: targetServer },
+      { type: "kfm-signin", server: targetServer, attemptId: currentAttemptId },
       (resp) => {
         signinBtn.disabled = false;
         if (resp?.ok) {
           if (signinStatus) signinStatus.textContent = "";
           applyAuthState("oauth", resp.user, targetServer);
-          executeSave();
+          // Only auto-save if attempt matches
+          chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
+            const currentDraft = res?.kfmPendingSave;
+            if (currentDraft && (!currentDraft.attemptId || currentDraft.attemptId === currentAttemptId)) {
+              chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
+                executeSave();
+              });
+            }
+          });
         } else {
           if (signinStatus) {
             signinStatus.textContent = resp?.error || "Sign in failed";
             signinStatus.className = "status error";
           }
+          // Clear draft on failure
+          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
         }
       }
     );
@@ -431,7 +485,8 @@ document.addEventListener("DOMContentLoaded", () => {
   configOauthLink?.addEventListener("click", (e) => {
     e.preventDefault();
     if (patTokenInput) patTokenInput.value = "";
-    chrome.storage?.sync?.set?.({ patToken: "" });
+    chrome.storage?.local?.set?.({ patToken: "" });
+    chrome.storage?.sync?.remove?.(["patToken"]);
     showSignin();
   });
 
@@ -502,12 +557,14 @@ document.addEventListener("DOMContentLoaded", () => {
     let isReadOnly = false;
     try {
       const r = await fetch(`${workerUrl}/api/items?limit=1`, {
+        credentials: "omit",
         headers: { Authorization: `Bearer ${patToken}` },
       });
       if (!r.ok) throw new Error(parseApiError(r.status, await r.text()));
 
       const probe = await fetch(`${workerUrl}/api/save`, {
         method: "POST",
+        credentials: "omit",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${patToken}`,
@@ -525,7 +582,8 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    chrome.storage?.sync?.set({ workerUrl, patToken }, () => {
+    chrome.storage?.local?.set({ workerUrl, patToken }, () => {
+      chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
       if (isReadOnly) {
         if (configStatus) {
           configStatus.textContent =
@@ -614,7 +672,13 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      chrome.storage?.sync?.get(["workerUrl", "patToken"], async (res) => {
+      chrome.storage?.local?.get(["workerUrl", "patToken"], async (localPatRes) => {
+        let res = localPatRes;
+        if (!res?.workerUrl || !res?.patToken) {
+          res = await new Promise((resolve) => {
+            chrome.storage?.sync?.get(["workerUrl", "patToken"], (syncPatRes) => resolve(syncPatRes || {}));
+          });
+        }
         if (!res?.workerUrl || !res?.patToken) {
           if (statusDiv) {
             statusDiv.textContent = "Configure settings first!";
@@ -636,6 +700,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const base = res.workerUrl.trim().replace(/\/+$/, "");
           const response = await fetch(`${base}/api/save`, {
             method: "POST",
+            credentials: "omit",
             headers: {
               "Content-Type": "application/json",
               Authorization: `Bearer ${res.patToken}`,

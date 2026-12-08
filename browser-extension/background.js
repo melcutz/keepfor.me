@@ -47,7 +47,34 @@ export function parseApiError(status, text) {
   return detail ? `Error ${status}: ${detail}` : `Error ${status}`;
 }
 
+export async function migrateSyncToLocal() {
+  const extApi = globalThis.browser ?? globalThis.chrome;
+  if (!extApi?.storage) return;
+
+  try {
+    const syncStore = extApi.storage.sync;
+    const localStore = extApi.storage.local;
+    if (!syncStore?.get || !localStore?.get) return;
+
+    const [syncData, localData] = await Promise.all([
+      syncStore.get(["workerUrl", "patToken"]),
+      localStore.get(["workerUrl", "patToken"]),
+    ]);
+
+    if ((syncData?.workerUrl || syncData?.patToken) && !localData?.workerUrl && !localData?.patToken) {
+      const toSet = {};
+      if (syncData.workerUrl) toSet.workerUrl = syncData.workerUrl;
+      if (syncData.patToken) toSet.patToken = syncData.patToken;
+      await localStore.set(toSet);
+      await syncStore.remove(["workerUrl", "patToken"]);
+    }
+  } catch {
+    // Non-fatal migration error
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
+  migrateSyncToLocal();
   chrome.contextMenus.create({
     id: "kfm-save-page",
     title: "Save page to Keepfor.me",
@@ -107,8 +134,8 @@ export async function saveViaConfig(url) {
     }
   }
 
-  const syncStore = globalThis.chrome?.storage?.sync ?? globalThis.browser?.storage?.sync;
-  const { workerUrl, patToken } = (await syncStore?.get(["workerUrl", "patToken"])) || {};
+  const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+  const { workerUrl, patToken } = (await localStore?.get(["workerUrl", "patToken"])) || {};
   if (!workerUrl || !patToken) {
     throw new Error("Configure Worker URL + PAT first");
   }
@@ -116,6 +143,7 @@ export async function saveViaConfig(url) {
   const base = normBase(workerUrl);
   const res = await fetch(`${base}/api/save`, {
     method: "POST",
+    credentials: "omit",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${patToken}`,
@@ -161,6 +189,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "kfm-signin") {
     (async () => {
+      const attemptId = msg.attemptId || null;
       try {
         const extApi = globalThis.browser ?? globalThis.chrome;
         if (!extApi?.identity?.launchWebAuthFlow) {
@@ -191,10 +220,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           scope: "write offline_access",
         });
 
-        const responseUrl = await extApi.identity.launchWebAuthFlow({
-          url: authUrl,
-          interactive: true,
-        });
+        let responseUrl = null;
+        try {
+          responseUrl = await extApi.identity.launchWebAuthFlow({
+            url: authUrl,
+            interactive: true,
+          });
+        } catch (flowErr) {
+          throw new Error(flowErr?.message || "Authorization was cancelled or failed");
+        }
 
         if (!responseUrl) {
           throw new Error("Authorization was cancelled or failed");
@@ -234,9 +268,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           user,
         });
 
-        sendResponse({ ok: true, user });
+        // Clear any previous error result
+        await extApi.storage.local.remove(["kfmSignInResult"]).catch(() => {});
+
+        sendResponse({ ok: true, user, attemptId });
       } catch (err) {
-        sendResponse({ ok: false, error: String(err.message || err) });
+        const extApi = globalThis.browser ?? globalThis.chrome;
+        const errMsg = String(err.message || err);
+        if (extApi?.storage?.local) {
+          await extApi.storage.local.set({
+            kfmSignInResult: {
+              ok: false,
+              error: errMsg,
+              at: Date.now(),
+            },
+          }).catch(() => {});
+          // Clear pending save draft on failure or cancel
+          await extApi.storage.local.remove(["kfmPendingSave"]).catch(() => {});
+        }
+        sendResponse({ ok: false, error: errMsg, attemptId });
       }
     })();
     return true;
@@ -285,13 +335,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           return;
         }
-        const syncStore = globalThis.chrome?.storage?.sync ?? globalThis.browser?.storage?.sync;
-        const syncData = await syncStore?.get(["workerUrl", "patToken"]);
-        if (syncData?.workerUrl && syncData?.patToken) {
+        const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+        const localData = await localStore?.get(["workerUrl", "patToken"]);
+        if (localData?.workerUrl && localData?.patToken) {
           sendResponse({
             ok: true,
             mode: "pat",
-            server: syncData.workerUrl,
+            server: localData.workerUrl,
             user: "PAT",
           });
           return;

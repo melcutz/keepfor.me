@@ -28,6 +28,7 @@ export function parseApiError(status, text) {
 async function req(base, path, { method = "GET", body, pat } = {}) {
   const res = await fetch(`${base}${path}`, {
     method,
+    credentials: "omit",
     headers: {
       "Content-Type": "application/json",
       ...(pat ? { Authorization: `Bearer ${pat}` } : {}),

@@ -64,6 +64,7 @@ export async function registerClient(server, redirectUri, fetchFn = fetch) {
   const base = normBase(server || DEFAULT_SERVER);
   const res = await fetchFn(`${base}/oauth/register`, {
     method: "POST",
+    credentials: "omit",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       client_name: "Keepfor browser extension",
@@ -101,6 +102,7 @@ export async function exchangeCode({
 
   const res = await fetchFn(`${base}/oauth/token`, {
     method: "POST",
+    credentials: "omit",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params.toString(),
   });
@@ -148,6 +150,7 @@ export async function refreshToken({
 
       const res = await fetchFn(`${base}/oauth/token`, {
         method: "POST",
+        credentials: "omit",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: params.toString(),
       });
@@ -193,6 +196,7 @@ export async function revokeToken({
 
   const res = await fetchFn(`${base}/oauth/revoke`, {
     method: "POST",
+    credentials: "omit",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params.toString(),
   }).catch(() => null);
@@ -278,6 +282,7 @@ export function getExtApi() {
 async function callMcpSaveUrl(base, token, url, tags, fetchFn) {
   const res = await fetchFn(`${base}/api/mcp`, {
     method: "POST",
+    credentials: "omit",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
@@ -369,6 +374,160 @@ export async function saveViaMcp(
       }
       try {
         return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+      } catch (retryErr) {
+        if (retryErr.status === 401) {
+          await clearStoredAuth(storageArea);
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
+export async function callMcpSearch(base, token, query, limit = 20, fetchFn = fetch) {
+  const res = await fetchFn(`${base}/api/mcp`, {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "tools/call",
+      params: {
+        name: "search_library",
+        arguments: {
+          query,
+          limit,
+        },
+      },
+    }),
+  });
+
+  if (res.status === 401) {
+    const err = new Error("Signed out, sign in again");
+    err.status = 401;
+    throw err;
+  }
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    const err = new Error(`Error ${res.status}: ${raw || res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const text = await res.text();
+  return parseMcpSearchResult(text);
+}
+
+export function parseMcpSearchResult(payload) {
+  let data = payload;
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
+      const lines = trimmed.split("\n");
+      let dataLine = "";
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          dataLine = line.slice(5).trim();
+        }
+      }
+      data = JSON.parse(dataLine || trimmed);
+    } else {
+      data = JSON.parse(trimmed);
+    }
+  }
+
+  if (data?.error) {
+    const code = data.error.code;
+    const msg = data.error.message || `RPC Error ${code}`;
+    if (code === -32001 || code === 401) {
+      const err = new Error("Signed out, sign in again");
+      err.status = 401;
+      throw err;
+    }
+    const err = new Error(msg);
+    err.code = code;
+    throw err;
+  }
+
+  const result = data?.result ?? data;
+
+  if (Array.isArray(result?.content)) {
+    const textEntry = result.content.find((c) => c?.type === "text" && c?.text);
+    if (textEntry) {
+      try {
+        const parsed = JSON.parse(textEntry.text);
+        return Array.isArray(parsed) ? parsed : (parsed.items || []);
+      } catch {
+        return [];
+      }
+    }
+  }
+
+  return Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
+}
+
+export async function searchViaMcp(
+  server,
+  tokenOrAuth,
+  query,
+  limit = 20,
+  fetchFn = fetch,
+  storageArea = null
+) {
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  let authObj =
+    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
+  let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
+
+  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
+    try {
+      const refreshed = await refreshToken({
+        server: base,
+        clientId: authObj.clientId || "",
+        refreshToken: authObj.refreshToken,
+        fetchFn,
+      });
+      authObj.accessToken = refreshed.access_token;
+      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+      token = authObj.accessToken;
+      await setStoredAuth(authObj, storageArea);
+    } catch {
+      // Fall through and try with existing token
+    }
+  }
+
+  try {
+    return await callMcpSearch(base, token, query, limit, fetchFn);
+  } catch (err) {
+    if (err.status === 401 && authObj?.refreshToken) {
+      try {
+        const refreshed = await refreshToken({
+          server: base,
+          clientId: authObj.clientId || "",
+          refreshToken: authObj.refreshToken,
+          fetchFn,
+        });
+        authObj.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        token = authObj.accessToken;
+        await setStoredAuth(authObj, storageArea);
+      } catch {
+        await clearStoredAuth(storageArea);
+        const signinErr = new Error("Signed out, sign in again");
+        signinErr.status = 401;
+        throw signinErr;
+      }
+      try {
+        return await callMcpSearch(base, token, query, limit, fetchFn);
       } catch (retryErr) {
         if (retryErr.status === 401) {
           await clearStoredAuth(storageArea);

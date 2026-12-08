@@ -17,6 +17,9 @@ import {
   getStoredAuth,
   setStoredAuth,
   clearStoredAuth,
+  callMcpSearch,
+  parseMcpSearchResult,
+  searchViaMcp,
 } from "../lib/auth.js";
 
 test("PKCE code challenge matches RFC 7636 Appendix B test vector", async () => {
@@ -435,4 +438,139 @@ test("saveViaMcp refreshes token before expiry and on 401 once", async () => {
   assert.ok(calls2[1].url.endsWith("/oauth/token"));
   assert.strictEqual(calls2[2].headers["Authorization"], "Bearer fresh-token-after-401");
   assert.strictEqual(store.kfmOAuth.accessToken, "fresh-token-after-401");
+});
+
+test("all auth module fetch calls pass credentials: omit", async () => {
+  const fetchCalls = [];
+  const stubFetch = async (url, options = {}) => {
+    fetchCalls.push({ url, options });
+    if (url.endsWith("/oauth/register")) {
+      return {
+        ok: true,
+        status: 201,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ client_id: "c-1" }),
+      };
+    }
+    if (url.endsWith("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ access_token: "at-1", refresh_token: "rt-1", expires_in: 3600 }),
+      };
+    }
+    if (url.endsWith("/oauth/revoke")) {
+      return { ok: true, status: 200 };
+    }
+    if (url.endsWith("/api/mcp")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ is_new: true, items: [] }) }] },
+          }),
+      };
+    }
+    throw new Error("Unexpected url: " + url);
+  };
+
+  await registerClient("https://app.keepfor.me", "https://redirect", stubFetch);
+  await exchangeCode({
+    server: "https://app.keepfor.me",
+    clientId: "c-1",
+    redirectUri: "https://redirect",
+    code: "code-1",
+    codeVerifier: "ver-1",
+    fetchFn: stubFetch,
+  });
+  await refreshToken({
+    server: "https://app.keepfor.me",
+    clientId: "c-1",
+    refreshToken: "rt-1",
+    fetchFn: stubFetch,
+  });
+  await revokeToken({
+    server: "https://app.keepfor.me",
+    clientId: "c-1",
+    token: "rt-1",
+    fetchFn: stubFetch,
+  });
+  await saveViaMcp("https://app.keepfor.me", "at-1", "https://example.com", ["tag1"], stubFetch);
+  await searchViaMcp("https://app.keepfor.me", "at-1", "search query", 10, stubFetch);
+
+  assert.ok(fetchCalls.length >= 6);
+  for (const call of fetchCalls) {
+    assert.strictEqual(
+      call.options.credentials,
+      "omit",
+      `Call to ${call.url} missing credentials: 'omit'`
+    );
+  }
+});
+
+test("MCP search request shape and result parsing with stub fetch", async () => {
+  let capturedUrl = "";
+  let capturedOptions = null;
+  const mockFetch = async (url, options) => {
+    capturedUrl = url;
+    capturedOptions = options;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      text: async () =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12345,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  items: [
+                    {
+                      id: "item-1",
+                      title: "Test Item",
+                      url: "https://example.com/test",
+                      excerpt: "An excerpt",
+                      tags: ["tag1"],
+                    },
+                  ],
+                  total: 1,
+                }),
+              },
+            ],
+          },
+        }),
+    };
+  };
+
+  const results = await searchViaMcp(
+    "https://app.keepfor.me",
+    "token-search-123",
+    "hello world",
+    15,
+    mockFetch
+  );
+
+  assert.strictEqual(capturedUrl, "https://app.keepfor.me/api/mcp");
+  assert.strictEqual(capturedOptions.method, "POST");
+  assert.strictEqual(capturedOptions.credentials, "omit");
+  assert.strictEqual(capturedOptions.headers["Authorization"], "Bearer token-search-123");
+
+  const body = JSON.parse(capturedOptions.body);
+  assert.strictEqual(body.jsonrpc, "2.0");
+  assert.strictEqual(body.method, "tools/call");
+  assert.strictEqual(body.params.name, "search_library");
+  assert.strictEqual(body.params.arguments.query, "hello world");
+  assert.strictEqual(body.params.arguments.limit, 15);
+
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].id, "item-1");
+  assert.strictEqual(results[0].title, "Test Item");
+  assert.strictEqual(results[0].url, "https://example.com/test");
 });

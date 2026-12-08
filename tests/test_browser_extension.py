@@ -729,9 +729,16 @@ function makeHarness({{
             cb(out);
           }},
           set: (obj, cb) => {{ Object.assign(store, obj); if (cb) cb(); }},
+          remove: (_keys, cb) => {{ if (cb) cb(); }},
         }},
         local: {{
-          get: (_keys, cb) => cb({{}}),
+          get: (keys, cb) => {{
+            const out = {{}};
+            for (const k of keys) out[k] = store[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(store, obj); if (cb) cb(); }},
+          remove: (_keys, cb) => {{ if (cb) cb(); }},
         }},
       }},
       windows: {{ WINDOW_ID_CURRENT: -2 }},
@@ -888,7 +895,10 @@ globalThis.chrome = {{
       }}),
     }},
     local: {{
-      get: async () => ({{}}),
+      get: async () => ({{
+        workerUrl: "https://app.keepfor.me",
+        patToken: "kfm_live_ro",
+      }}),
       set: async (obj) => localWrites.push(obj),
       remove: async () => {{}},
     }},
@@ -994,8 +1004,8 @@ await new Promise((r) => setTimeout(r, 20));
 assert.equal(statusRes.mode, "none");
 
 // Status with PAT configured
-syncStore.workerUrl = "https://app.keepfor.me";
-syncStore.patToken = "kfm_live_test";
+localStore.workerUrl = "https://app.keepfor.me";
+localStore.patToken = "kfm_live_test";
 onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
 await new Promise((r) => setTimeout(r, 20));
 assert.equal(statusRes.mode, "pat");
@@ -1282,11 +1292,29 @@ globalThis.chrome = {{
 }};
 
 globalThis.fetch = async (url, init) => {{
-  mcpCalls.push({{ url: String(url), body: JSON.parse(init?.body || "{{}}") }});
+  const parsedBody = JSON.parse(init?.body || "{{}}");
+  mcpCalls.push({{ url: String(url), body: parsedBody }});
+  const isSearch = parsedBody?.params?.name === "search_library";
+  const contentText = isSearch
+    ? JSON.stringify({{ items: [{{ id: "item-1", title: "Item One", url: "https://example.com/one" }}] }})
+    : JSON.stringify({{ is_new: true, url: "https://example.com/one" }});
   return {{
     ok: true,
     status: 200,
     headers: {{ get: () => "application/json" }},
+    text: async () =>
+      JSON.stringify({{
+        jsonrpc: "2.0",
+        id: 1,
+        result: {{
+          content: [
+            {{
+              type: "text",
+              text: contentText,
+            }},
+          ],
+        }},
+      }}),
     json: async () => ({{
       jsonrpc: "2.0",
       id: 1,
@@ -1294,7 +1322,7 @@ globalThis.fetch = async (url, init) => {{
         content: [
           {{
             type: "text",
-            text: JSON.stringify({{ is_new: true, url: "https://example.com/one" }}),
+            text: contentText,
           }},
         ],
       }},
@@ -1305,10 +1333,14 @@ globalThis.fetch = async (url, init) => {{
 await import({json.dumps(sidepanel_url)} + "?test_oauth=1");
 await new Promise((r) => setTimeout(r, 20));
 
-// 1. Search tab in OAuth mode alerts user to configure PAT
+// 1. Search tab in OAuth mode uses MCP search_library
 elements.get("s-q").value = "test";
 await elements.get("s-go").dispatch("click");
-assert.match(elements.get("s-list").innerHTML, /Personal Access Token/i);
+assert.equal(mcpCalls.length, 1);
+assert.match(mcpCalls[0].url, /\\/api\\/mcp$/);
+assert.equal(mcpCalls[0].body.params.name, "search_library");
+assert.equal(mcpCalls[0].body.params.arguments.query, "test");
+assert.match(elements.get("s-list").innerHTML, /Item One/i);
 
 // 2. Tab save in OAuth mode calls /api/mcp save_url
 elements.get("tabs-list").querySelectorAll = () => [
@@ -1316,10 +1348,10 @@ elements.get("tabs-list").querySelectorAll = () => [
 ];
 await elements.get("tabs-save").dispatch("click");
 await new Promise((r) => setTimeout(r, 30));
-assert.equal(mcpCalls.length, 1);
-assert.match(mcpCalls[0].url, /\\/api\\/mcp$/);
-assert.equal(mcpCalls[0].body.params.name, "save_url");
-assert.equal(mcpCalls[0].body.params.arguments.url, "https://example.com/one");
+assert.equal(mcpCalls.length, 2);
+assert.match(mcpCalls[1].url, /\\/api\\/mcp$/);
+assert.equal(mcpCalls[1].body.params.name, "save_url");
+assert.equal(mcpCalls[1].body.params.arguments.url, "https://example.com/one");
 """
     res = _run_node(script, module=True)
     assert res.returncode == 0, (

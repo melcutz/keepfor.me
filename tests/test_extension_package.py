@@ -249,6 +249,60 @@ def test_chrome_extension_id_derivation_from_key():
     assert derived_id == "nnmjlnpeefkmoleblnmfelakaelbbcoh"
 
 
+def test_all_shipped_fetches_have_credentials_set():
+    """Every fetch() call site in shipped JS files must set credentials: 'omit'."""
+    shipped_js_files = [
+        REPO_ROOT / "browser-extension" / "background.js",
+        REPO_ROOT / "browser-extension" / "popup.js",
+        REPO_ROOT / "browser-extension" / "sidepanel.js",
+        REPO_ROOT / "browser-extension" / "lib" / "auth.js",
+        REPO_ROOT / "browser-extension" / "lib" / "api.js",
+    ]
+    fetch_call_re = re.compile(r"\bfetch\s*\(", re.MULTILINE)
+
+    for js_path in shipped_js_files:
+        if not js_path.exists():
+            continue
+        content = js_path.read_text(encoding="utf-8")
+        # Find every fetch(
+        for match in fetch_call_re.finditer(content):
+            start = match.start()
+            # Grab the snippet around fetch call (next ~300 chars)
+            snippet = content[start : start + 350]
+            assert "credentials" in snippet, (
+                f"fetch call site at {js_path.name}:{start} missing credentials setting:\n{snippet}"
+            )
+            assert 'credentials: "omit"' in snippet or "credentials: 'omit'" in snippet, (
+                f"fetch call site at {js_path.name}:{start} does not omit credentials:\n{snippet}"
+            )
+
+
+def test_no_inline_event_handlers_or_javascript_urls():
+    """No shipped HTML or JS file may contain inline event attributes or javascript: URLs."""
+    html_and_js_files = [
+        p
+        for p in (REPO_ROOT / "browser-extension").rglob("*")
+        if p.suffix in (".html", ".js")
+        and not any(part in {"test", "tests", "store"} for part in p.parts)
+    ]
+    # Match inline event handlers like onerror=, onclick=, onload=, onmouseover=
+    inline_attr_re = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
+    js_url_re = re.compile(r"javascript\s*:", re.IGNORECASE)
+
+    for file_path in html_and_js_files:
+        content = file_path.read_text(encoding="utf-8")
+        rel = file_path.relative_to(REPO_ROOT)
+        for line_idx, line in enumerate(content.splitlines(), 1):
+            if inline_attr_re.search(line):
+                # Ensure no HTML inline event attribute
+                assert False, f"Inline event handler found in {rel}:{line_idx} -> {line.strip()}"
+            if js_url_re.search(line):
+                # Exclude the test regexes / safe checks inside api.js isSkippableUrl
+                if "isSkippableUrl" in line:
+                    continue
+                assert False, f"javascript: URL found in {rel}:{line_idx} -> {line.strip()}"
+
+
 def test_auth_node_unit_tests():
     """Run Node unit test suite for auth module and assert clean zero exit."""
     test_path = REPO_ROOT / "browser-extension" / "test" / "auth.test.mjs"
