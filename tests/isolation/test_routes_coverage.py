@@ -59,6 +59,7 @@ EXERCISED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/items/{item_id}"),
     ("GET", "/items/{item_id}/card"),
     ("GET", "/items/{item_id}/markdown"),
+    ("GET", "/items/{item_id}/next-unread"),
     ("POST", "/items/{item_id}/pin"),
     ("POST", "/items/{item_id}/notes"),
     ("POST", "/items/{item_id}/archive"),

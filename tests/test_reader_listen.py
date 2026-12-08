@@ -1,0 +1,936 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Claudiu Branzan
+
+"""Tests for the Listen text-to-speech reader feature (#176)."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from keepfor.app import app
+from keepfor.auth.service import login_user, register_user
+from keepfor.models.items import (
+    archive_item,
+    mark_item_read,
+    save_item,
+    save_note,
+    toggle_pin_item,
+    trash_item,
+)
+from keepfor.templating import jinja_env
+from tests.fakes import FakeEnv
+
+
+@pytest.fixture
+def client(db, monkeypatch):
+    """Test client with db and fake env configured."""
+    monkeypatch.setattr("keepfor.deps.get_db", lambda request: db)
+    monkeypatch.setattr("keepfor.deps.get_env_from_request", lambda request: FakeEnv())
+    return TestClient(app, base_url="https://testserver")
+
+
+@pytest.fixture
+async def auth_user(db):
+    """Create test user and return user dict and session id."""
+    user = await register_user(
+        db, "listener@example.com", "password123", allow_public_signups=False
+    )
+    _, session_id = await login_user(db, "listener@example.com", "password123")
+    return user, session_id
+
+
+@pytest.fixture
+async def other_user(db):
+    """Create secondary test user and return user dict and session id."""
+    user = await register_user(
+        db, "other@example.com", "password456", allow_public_signups=True
+    )
+    _, session_id = await login_user(db, "other@example.com", "password456")
+    return user, session_id
+
+
+def test_headphones_icon_exists():
+    """Verify the headphones icon is defined in icons.html and rendered correctly."""
+    tmpl = jinja_env.from_string(
+        '{% from "partials/icons.html" import icon, icon_sprite %}'
+        "{{ icon_sprite() }}"
+        '{{ icon("headphones", class="w-4 h-4") }}'
+    )
+    rendered = tmpl.render()
+    assert 'id="kfm-icon-headphones"' in rendered
+    assert '<use href="#kfm-icon-headphones"/>' in rendered
+
+
+def test_reader_template_includes_listen_partial():
+    """Verify reader.html includes the reader_listen.html partial."""
+    reader_source = jinja_env.loader.get_source(jinja_env, "reader.html")[0]
+    assert "partials/reader_listen.html" in reader_source
+
+    listen_source = jinja_env.loader.get_source(
+        jinja_env, "partials/reader_listen.html"
+    )[0]
+    assert 'id="reader-listen-btn"' in listen_source
+    assert 'id="reader-listen-player"' in listen_source
+    assert 'id="listen-feedback"' in listen_source
+
+
+@pytest.mark.asyncio
+async def test_next_unread_returns_next_in_order(db, client, auth_user):
+    """Verify next unread item ID follows library browse order.
+
+    Pinned items first, then created_at DESC.
+    """
+    user, session_id = auth_user
+    env = FakeEnv()
+
+    # Save 3 items: item1, item2, item3
+    i1, _ = await save_item(db, env, user["id"], "https://example.com/art1", [])
+    i2, _ = await save_item(db, env, user["id"], "https://example.com/art2", [])
+    i3, _ = await save_item(db, env, user["id"], "https://example.com/art3", [])
+
+    # Set timestamps explicitly to guarantee order
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 10:00:00' WHERE id = ?;", (i1["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 11:00:00' WHERE id = ?;", (i2["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 12:00:00' WHERE id = ?;", (i3["id"],)
+    )
+
+    # Pin item1 so it leads the feed despite older timestamp
+    await toggle_pin_item(db, user["id"], i1["id"])
+
+    # Library order: i1 (pinned), i3 (12:00), i2 (11:00)
+    client.cookies["kfm_session"] = session_id
+
+    res1 = client.get(f"/items/{i1['id']}/next-unread")
+    assert res1.status_code == 200
+    assert res1.json() == {"next_item_id": i3["id"]}
+
+    res2 = client.get(f"/items/{i3['id']}/next-unread")
+    assert res2.status_code == 200
+    assert res2.json() == {"next_item_id": i2["id"]}
+
+    res3 = client.get(f"/items/{i2['id']}/next-unread")
+    assert res3.status_code == 200
+    assert res3.json() == {"next_item_id": None}
+
+
+@pytest.mark.asyncio
+async def test_next_unread_skips_read_archived_trashed(db, client, auth_user):
+    """Verify next unread skips read, archived, and trashed items."""
+    user, session_id = auth_user
+    env = FakeEnv()
+
+    i1, _ = await save_item(db, env, user["id"], "https://example.com/skip1", [])
+    i2_read, _ = await save_item(db, env, user["id"], "https://example.com/skip2", [])
+    i3_arch, _ = await save_item(db, env, user["id"], "https://example.com/skip3", [])
+    i4_trash, _ = await save_item(db, env, user["id"], "https://example.com/skip4", [])
+    i5_unread, _ = await save_item(db, env, user["id"], "https://example.com/skip5", [])
+
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 15:00:00' WHERE id = ?;", (i1["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 14:00:00' WHERE id = ?;",
+        (i2_read["id"],),
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 13:00:00' WHERE id = ?;",
+        (i3_arch["id"],),
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 12:00:00' WHERE id = ?;",
+        (i4_trash["id"],),
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 11:00:00' WHERE id = ?;",
+        (i5_unread["id"],),
+    )
+
+    await mark_item_read(db, user["id"], i2_read["id"])
+    await archive_item(db, user["id"], i3_arch["id"])
+    await trash_item(db, user["id"], i4_trash["id"])
+
+    client.cookies["kfm_session"] = session_id
+    res = client.get(f"/items/{i1['id']}/next-unread")
+    assert res.status_code == 200
+    assert res.json() == {"next_item_id": i5_unread["id"]}
+
+
+@pytest.mark.asyncio
+async def test_next_unread_returns_null_at_end(db, client, auth_user):
+    """Verify next unread returns null when no subsequent unread items exist."""
+    user, session_id = auth_user
+    env = FakeEnv()
+
+    item, _ = await save_item(db, env, user["id"], "https://example.com/only-one", [])
+    client.cookies["kfm_session"] = session_id
+
+    res = client.get(f"/items/{item['id']}/next-unread")
+    assert res.status_code == 200
+    assert res.json() == {"next_item_id": None}
+
+
+@pytest.mark.asyncio
+async def test_next_unread_owner_scoped(db, client, auth_user, other_user):
+    """Verify tenant isolation on next unread query.
+
+    Cannot query another user's item, and other user items never returned.
+    """
+    u1, s1 = auth_user
+    u2, s2 = other_user
+    env = FakeEnv()
+
+    item1, _ = await save_item(db, env, u1["id"], "https://example.com/user1-item", [])
+    item2, _ = await save_item(db, env, u2["id"], "https://example.com/user2-item", [])
+
+    # User 1 tries to query next unread for User 2's item -> 404
+    client.cookies["kfm_session"] = s1
+    res404 = client.get(f"/items/{item2['id']}/next-unread")
+    assert res404.status_code == 404
+
+    # User 1 queries own item -> should return null, not item2 from user2
+    res_null = client.get(f"/items/{item1['id']}/next-unread")
+    assert res_null.status_code == 200
+    assert res_null.json() == {"next_item_id": None}
+
+
+@pytest.mark.asyncio
+async def test_next_unread_honours_from_filters(db, client, auth_user):
+    """Verify from parameter filters by tag and category."""
+    user, session_id = auth_user
+    env = FakeEnv()
+
+    # Create items with tags
+    i1, _ = await save_item(
+        db, env, user["id"], "https://example.com/filter1", ["tech"]
+    )
+    i2, _ = await save_item(
+        db, env, user["id"], "https://example.com/filter2", ["cooking"]
+    )
+    i3, _ = await save_item(
+        db, env, user["id"], "https://example.com/filter3", ["tech"]
+    )
+    note = await save_note(db, env, user["id"], "My Note", "Note body", ["notes"])
+
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 20:00:00' WHERE id = ?;", (i1["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 19:00:00' WHERE id = ?;", (i2["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 18:00:00' WHERE id = ?;", (i3["id"],)
+    )
+    await db.execute(
+        "UPDATE items SET created_at = '2026-01-01 17:00:00' WHERE id = ?;",
+        (note["id"],),
+    )
+
+    client.cookies["kfm_session"] = session_id
+
+    # Filter by tag tech: i1 -> i3 (skips cooking i2)
+    res_tech = client.get(f"/items/{i1['id']}/next-unread?from=%2F%3Ftag%3Dtech")
+    assert res_tech.status_code == 200
+    assert res_tech.json() == {"next_item_id": i3["id"]}
+
+    # Filter by category notes: i1 -> note (skips url items i2 and i3)
+    res_notes = client.get(f"/items/{i1['id']}/next-unread?from=%2F%3Fcategory%3Dnotes")
+    assert res_notes.status_code == 200
+    assert res_notes.json() == {"next_item_id": note["id"]}
+
+
+MOCK_SPEECH_INIT_SCRIPT = """
+window.__mockSpeech = {
+  spoken: [],
+  actions: [],
+  speaking: false,
+  paused: false,
+  activeUtterances: [],
+  voices: [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Alice', lang: 'en-GB' },
+    { name: 'Amelie', lang: 'fr-FR' }
+  ],
+  fireEnd: function(index) {
+    const idx = (typeof index === 'number')
+      ? index
+      : (this.activeUtterances.length - 1);
+    if (idx >= 0 && idx < this.activeUtterances.length) {
+      const utt = this.activeUtterances[idx];
+      if (utt && typeof utt.onend === 'function') {
+        utt.onend({ type: 'end' });
+      }
+    }
+  },
+  fireBoundary: function(index, charIndex) {
+    const idx = (typeof index === 'number')
+      ? index
+      : (this.activeUtterances.length - 1);
+    if (idx >= 0 && idx < this.activeUtterances.length) {
+      const utt = this.activeUtterances[idx];
+      if (utt && typeof utt.onboundary === 'function') {
+        utt.onboundary({ type: 'boundary', charIndex: charIndex || 0 });
+      }
+    }
+  },
+  fireError: function(index, errorName) {
+    const idx = (typeof index === 'number')
+      ? index
+      : (this.activeUtterances.length - 1);
+    if (idx >= 0 && idx < this.activeUtterances.length) {
+      const utt = this.activeUtterances[idx];
+      if (utt && typeof utt.onerror === 'function') {
+        utt.onerror({ type: 'error', error: errorName || 'not-allowed' });
+      }
+    }
+  },
+  fireVoicesChanged: function() {
+    if (window.speechSynthesis &&
+        typeof window.speechSynthesis.onvoiceschanged === 'function') {
+      window.speechSynthesis.onvoiceschanged();
+    }
+  }
+};
+
+class MockSpeechSynthesisUtterance {
+  constructor(text) {
+    this.text = text || '';
+    this.rate = 1.0;
+    this.pitch = 1.0;
+    this.volume = 1.0;
+    this.voice = null;
+    this.lang = 'en-US';
+    this.onend = null;
+    this.onerror = null;
+    this.onboundary = null;
+  }
+}
+
+const mockSpeech = {
+  onvoiceschanged: null,
+  get speaking() { return window.__mockSpeech.speaking; },
+  get paused() { return window.__mockSpeech.paused; },
+  getVoices: function() { return window.__mockSpeech.voices; },
+  speak: function(utt) {
+    window.__mockSpeech.actions.push('speak');
+    window.__mockSpeech.speaking = true;
+    window.__mockSpeech.paused = false;
+    window.__mockSpeech.spoken.push({
+      text: utt.text,
+      rate: utt.rate,
+      voice: utt.voice ? utt.voice.name : null
+    });
+    window.__mockSpeech.activeUtterances.push(utt);
+  },
+  cancel: function() {
+    window.__mockSpeech.actions.push('cancel');
+    window.__mockSpeech.speaking = false;
+    window.__mockSpeech.paused = false;
+  },
+  pause: function() {
+    window.__mockSpeech.actions.push('pause');
+    window.__mockSpeech.paused = true;
+  },
+  resume: function() {
+    window.__mockSpeech.actions.push('resume');
+    window.__mockSpeech.paused = false;
+  }
+};
+
+Object.defineProperty(window, 'speechSynthesis', {
+  value: mockSpeech,
+  configurable: true,
+  writable: true
+});
+Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+  value: MockSpeechSynthesisUtterance,
+  configurable: true,
+  writable: true
+});
+
+window.__mockMediaSession = {
+  metadata: null,
+  handlers: {}
+};
+if (!('mediaSession' in navigator)) {
+  navigator.mediaSession = {};
+}
+navigator.mediaSession.setActionHandler = function(action, handler) {
+  window.__mockMediaSession.handlers[action] = handler;
+};
+Object.defineProperty(navigator.mediaSession, 'metadata', {
+  get: function() { return window.__mockMediaSession.metadata; },
+  set: function(val) { window.__mockMediaSession.metadata = val; }
+});
+"""
+
+
+@pytest.fixture(scope="module")
+def pw_browser():
+    """Module-scoped headless chromium browser instance."""
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        yield browser
+        browser.close()
+
+
+@pytest.fixture
+def pw_context(pw_browser):
+    """Playwright browser context with mock speech synthesis installed."""
+    context = pw_browser.new_context()
+    context.add_init_script(MOCK_SPEECH_INIT_SCRIPT)
+    yield context
+    context.close()
+
+
+def _make_page(
+    context,
+    *,
+    item_id: str = "item-test",
+    title: str = "Test Title",
+    body: str = "<p>Test body paragraph.</p>",
+    url: str = "/items/item-test",
+):
+    """Render reader test page with listen partial and local test routing."""
+    page = context.new_page()
+    page.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page.route(
+        "https://testserver/**",
+        lambda r: r.fulfill(status=200, content_type="text/html", body="<html></html>"),
+    )
+    page.goto(f"https://testserver{url}")
+
+    partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": item_id}
+    )
+    html = f"""<!DOCTYPE html>
+<html>
+<head><title>{title}</title></head>
+<body>
+  <div id="toolbar" style="position: sticky; top: 0; z-index: 10; background: white;">
+    {partial_html}
+  </div>
+  <header>
+    <h1>{title}</h1>
+  </header>
+  <div id="article-body">
+    {body}
+  </div>
+</body>
+</html>"""
+    page.set_content(html)
+    return page
+
+
+def test_listen_button_hidden_when_speech_synthesis_unavailable(pw_browser):
+    """Verify listen button is hidden when speechSynthesis is unsupported."""
+    context = pw_browser.new_context()
+    context.add_init_script("delete window.speechSynthesis;")
+    page = _make_page(context)
+    btn = page.query_selector("#reader-listen-btn")
+    assert btn is not None
+    assert "hidden" in (btn.get_attribute("class") or "")
+    context.close()
+
+
+def test_reads_title_then_paragraphs_skipping_code_and_figcaption(pw_context):
+    """Verify speech reads title and paragraphs in order, skipping captions and code."""
+    body = (
+        "<p>First paragraph with <a href='https://example.com/bad'>link text</a>.</p>"
+        "<figure><img src='test.jpg'><figcaption>Image caption</figcaption></figure>"
+        "<pre><code>skip_this_code();</code></pre>"
+        "<p>Second paragraph.</p>"
+    )
+    page = _make_page(pw_context, title="My Article Title", body=body)
+    page.click("#reader-listen-btn")
+
+    # Title is spoken first
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 1
+    assert spoken[0]["text"] == "My Article Title"
+
+    # End of title triggers heading pause, then paragraph 1
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == "First paragraph with link text."
+
+    # End of paragraph 1 triggers paragraph 2 (skipping figcaption and pre/code)
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "Second paragraph."
+
+
+def test_heading_pause(pw_context):
+    """Verify brief pause after heading before next paragraph starts."""
+    body = "<p>First body paragraph.</p>"
+    page = _make_page(pw_context, title="Heading Title", body=body)
+    page.click("#reader-listen-btn")
+
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 1
+
+    # End title
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    # Immediately after end, heading pause (500ms) is active; paragraph not started
+    page.wait_for_timeout(100)
+    spoken_after_100 = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken_after_100) == 1
+
+    # After heading pause expires, paragraph starts
+    page.wait_for_timeout(500)
+    spoken_after_600 = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken_after_600) == 2
+    assert spoken_after_600[1]["text"] == "First body paragraph."
+
+
+def test_starts_from_paragraph_at_top_of_viewport(pw_context):
+    """Verify playback starts from paragraph at top of viewport when scrolled."""
+    body = "".join(
+        f"<p id='p-{i}' style='height: 100px; margin: 40px 0;'>"
+        f"Paragraph content {i}</p>"
+        for i in range(1, 10)
+    )
+    page = _make_page(pw_context, title="Long Article", body=body)
+
+    # Scroll paragraph 4 into view near top of viewport
+    page.evaluate("document.getElementById('p-4').scrollIntoView();")
+    page.wait_for_timeout(100)
+
+    page.click("#reader-listen-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 1
+    assert "Paragraph content 4" in spoken[0]["text"]
+
+
+def test_highlight_moves_with_speech(pw_context):
+    """Verify active paragraph receives .listen-highlight class as speech moves."""
+    body = "<p id='p1'>Paragraph 1</p><p id='p2'>Paragraph 2</p>"
+    page = _make_page(pw_context, title="Highlight Title", body=body)
+    page.click("#reader-listen-btn")
+
+    # Title highlighted initially
+    assert page.evaluate(
+        "document.querySelector('h1').classList.contains('listen-highlight')"
+    )
+    assert not page.evaluate(
+        "document.getElementById('p1').classList.contains('listen-highlight')"
+    )
+
+    # Advance to paragraph 1
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    assert not page.evaluate(
+        "document.querySelector('h1').classList.contains('listen-highlight')"
+    )
+    assert page.evaluate(
+        "document.getElementById('p1').classList.contains('listen-highlight')"
+    )
+
+
+def test_previous_and_next_controls(pw_context):
+    """Verify previous and next buttons navigate between paragraphs."""
+    body = "<p id='p1'>First paragraph</p><p id='p2'>Second paragraph</p>"
+    page = _make_page(pw_context, title="Controls Title", body=body)
+    page.click("#reader-listen-btn")
+
+    page.click("#listen-next-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "First paragraph"
+
+    page.click("#listen-next-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "Second paragraph"
+
+    page.click("#listen-prev-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "First paragraph"
+
+
+def test_speed_control_applies_to_utterances(pw_context):
+    """Verify changing playback speed updates utterance rate and persists."""
+    body = "<p>Speed test paragraph</p>"
+    page = _make_page(pw_context, title="Speed Title", body=body)
+    page.click("#reader-listen-btn")
+
+    page.select_option("#listen-speed", "1.5")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["rate"] == 1.5
+
+    saved = page.evaluate("localStorage.getItem('kfm_listen_speed')")
+    assert saved == "1.5"
+
+
+def test_resume_position_from_local_storage(pw_context):
+    """Verify saved paragraph index in localStorage resumes accurate to paragraph."""
+    body = "<p id='p1'>P1</p><p id='p2'>P2</p><p id='p3'>P3</p>"
+    page = _make_page(
+        pw_context, item_id="resume-item", title="Resume Title", body=body
+    )
+
+    # Save index 2 (paragraph 2) in localStorage
+    page.evaluate("localStorage.setItem('kfm_listen_resume-item', '2')")
+
+    page.click("#reader-listen-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 1
+    assert spoken[0]["text"] == "P2"
+
+
+def test_dismiss_stops_and_listen_button_reopens(pw_context):
+    """Verify dismiss stops speech and player reopens at same paragraph."""
+    body = "<p>First paragraph</p><p>Second paragraph</p>"
+    page = _make_page(
+        pw_context, item_id="dismiss-item", title="Dismiss Title", body=body
+    )
+    page.click("#reader-listen-btn")
+
+    page.click("#listen-next-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "First paragraph"
+
+    # Dismiss player
+    page.click("#listen-dismiss-btn")
+    assert page.query_selector("#reader-listen-player").is_hidden()
+    assert page.evaluate("window.__mockSpeech.speaking") is False
+    assert not page.evaluate("document.querySelector('.listen-highlight') !== null")
+
+    # Reopen via Listen button
+    page.click("#reader-listen-btn")
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    spoken_after = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken_after[-1]["text"] == "First paragraph"
+
+
+def test_keyboard_shortcuts_l_and_space(pw_context):
+    """Verify 'l' toggles listen player and Space toggles pause when player focused."""
+    body = "<p>Keyboard test</p><input type='text' id='test-input'>"
+    page = _make_page(pw_context, title="Shortcut Title", body=body)
+
+    # Press 'l' to open
+    page.keyboard.press("l")
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    assert page.evaluate("window.__mockSpeech.speaking") is True
+
+    # Focus player container and press Space to pause
+    page.focus("#reader-listen-player")
+    page.keyboard.press("Space")
+    assert page.evaluate("window.__mockSpeech.paused") is True
+
+    # Press Space again to resume
+    page.keyboard.press("Space")
+    assert page.evaluate("window.__mockSpeech.paused") is False
+
+    # Focus input and press 'l': should NOT toggle player
+    page.focus("#test-input")
+    page.keyboard.press("l")
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    assert page.input_value("#test-input") == "l"
+
+    # Blur input, press 'l': dismisses player
+    page.evaluate("document.getElementById('test-input').blur()")
+    page.keyboard.press("l")
+    assert page.query_selector("#reader-listen-player").is_hidden()
+
+
+def test_follow_along_toggle(pw_context):
+    """Verify follow-along controls whether paragraph changes trigger scrolling."""
+    body = "<p id='p1'>P1</p><p id='p2'>P2</p>"
+    page = _make_page(pw_context, title="Follow Title", body=body)
+
+    page.evaluate(
+        """
+        window.__scrollCount = 0;
+        Element.prototype.scrollIntoView = function() {
+          if (this.tagName === 'H1' || this.tagName === 'P') {
+            window.__scrollCount++;
+          }
+        };
+        """
+    )
+
+    page.click("#reader-listen-btn")
+    # Follow-along is default on
+    assert page.evaluate("window.__scrollCount") == 1
+
+    # Uncheck follow-along
+    page.uncheck("#listen-follow-along")
+    page.click("#listen-next-btn")
+    # scrollCount should remain 1 because follow-along is off
+    assert page.evaluate("window.__scrollCount") == 1
+
+    # Re-check follow-along
+    page.check("#listen-follow-along")
+    page.click("#listen-next-btn")
+    # scrollCount increments because follow-along is on
+    assert page.evaluate("window.__scrollCount") == 2
+
+
+def test_empty_body_shows_nothing_to_read(pw_context):
+    """Verify empty article displays feedback and does not open player."""
+    page = _make_page(pw_context, title="", body="")
+    page.click("#reader-listen-btn")
+
+    assert page.query_selector("#reader-listen-player").is_hidden()
+    feedback = page.query_selector("#listen-feedback")
+    assert not feedback.is_hidden()
+    assert "Nothing to read aloud" in feedback.inner_text()
+
+
+def test_auto_play_next_unread_navigation(pw_context):
+    """Verify auto-play next unread fetches next ID and navigates with ?listen=1."""
+    body = "<p>Single paragraph</p>"
+    page = _make_page(
+        pw_context, item_id="item-curr", title="Autoplay Title", body=body
+    )
+
+    page.route(
+        "https://testserver/items/item-curr/next-unread*",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"next_item_id": "item-target"}',
+        ),
+    )
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-auto-play-next")
+
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+
+    page.wait_for_url("**/items/item-target?listen=1", timeout=5000)
+    assert "/items/item-target?listen=1" in page.url
+
+
+def test_mark_read_when_finished(pw_context):
+    """Verify marking read when finished calls POST /items/{id}/read at end."""
+    body = "<p>Single paragraph</p>"
+    page = _make_page(
+        pw_context, item_id="item-read-test", title="Mark Read Title", body=body
+    )
+
+    read_called = []
+    page.route(
+        "https://testserver/items/item-read-test/read",
+        lambda r: (
+            read_called.append(r.request.method),
+            r.fulfill(status=200, body=""),
+        ),
+    )
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+
+    page.wait_for_timeout(200)
+    assert read_called == ["POST"]
+
+
+def test_media_session_registered(pw_context):
+    """Verify Media Session metadata and handlers are registered."""
+    body = "<p>Media session paragraph</p>"
+    page = _make_page(pw_context, title="Media Session Title", body=body)
+    page.click("#reader-listen-btn")
+
+    title = page.evaluate(
+        "navigator.mediaSession.metadata ? navigator.mediaSession.metadata.title : null"
+    )
+    assert title == "Media Session Title"
+
+    handlers = page.evaluate("Object.keys(window.__mockMediaSession.handlers)")
+    assert "play" in handlers
+    assert "pause" in handlers
+    assert "previoustrack" in handlers
+    assert "nexttrack" in handlers
+
+    # Calling pause handler pauses speech
+    page.evaluate("window.__mockMediaSession.handlers.pause()")
+    assert page.evaluate("window.__mockSpeech.paused") is True
+
+
+def test_blocked_autoplay_stops_immediately_on_not_allowed(pw_context):
+    """Verify blocked autoplay with not-allowed stops without skipping or requesting."""
+    body = "<p id='p1'>Paragraph 1</p><p id='p2'>Paragraph 2</p>"
+    page = _make_page(
+        pw_context,
+        item_id="blocked-item",
+        title="Blocked Article",
+        body=body,
+        url="/items/blocked-item?listen=1",
+    )
+
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    # Player should be open from ?listen=1
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    page.check("#listen-mark-read")
+    page.check("#listen-auto-play-next")
+
+    # Fire not-allowed error on the initial utterance
+    page.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page.wait_for_timeout(200)
+
+    # Position should not advance: still on first unit (0)
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 1 of 3" in progress_text
+
+    # localStorage position unchanged
+    saved_pos = page.evaluate("localStorage.getItem('kfm_listen_blocked-item')")
+    assert saved_pos == "0"
+
+    # Player is visible, paused, and feedback shows "Tap play to start"
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    assert page.evaluate("window.__mockSpeech.paused") is False  # isPlaying set false
+    play_btn_label = page.get_attribute("#listen-play-pause-btn", "aria-label")
+    assert play_btn_label == "Play"
+
+    feedback = page.inner_text("#listen-feedback")
+    assert "Tap play to start" in feedback
+
+    # No requests to read route or next-unread endpoint
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Clicking play retries from the same paragraph and clears feedback message
+    page.click("#listen-play-pause-btn")
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Pause"
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    # Spoken items: first was blocked, second is retry of same text
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == spoken[0]["text"] == "Blocked Article"
+    assert page.query_selector("#listen-feedback").is_hidden()
+
+
+def test_blocked_autoplay_normal_start_not_allowed(pw_context):
+    """Verify normal start when speak() fails before starting stops and prompts play."""
+    body = "<p id='p1'>Paragraph 1</p>"
+    page = _make_page(
+        pw_context,
+        item_id="normal-start-blocked",
+        title="Normal Blocked",
+        body=body,
+    )
+
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+
+    # Fire not-allowed error
+    page.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page.wait_for_timeout(200)
+
+    # Position did not advance
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 1 of 2" in progress_text
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Play"
+    assert "Tap play to start" in page.inner_text("#listen-feedback")
+
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Resuming via play button clears feedback and plays same paragraph
+    page.click("#listen-play-pause-btn")
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Pause"
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == spoken[0]["text"] == "Normal Blocked"
+
+
+def test_voice_selection_from_article_language(pw_browser):
+    """Verify voice auto-selects matching language of article over page default."""
+    context = pw_browser.new_context()
+    custom_script = MOCK_SPEECH_INIT_SCRIPT.replace(
+        """  voices: [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Alice', lang: 'en-GB' },
+    { name: 'Amelie', lang: 'fr-FR' }
+  ],""",
+        """  voices: [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Amelie', lang: 'fr-FR' },
+    { name: 'Maged', lang: 'ar-EG' }
+  ],""",
+    )
+    context.add_init_script(custom_script)
+
+    # French article body lang="fr"
+    fr_body = "<div lang='fr'><p>Bonjour tout le monde.</p></div>"
+    page_fr = _make_page(context, title="Article Francais", body=fr_body)
+    voice_val = page_fr.evaluate("document.getElementById('listen-voice').value")
+    assert voice_val == "Amelie"
+    page_fr.close()
+
+    # Arabic article body lang="ar"
+    ar_body = "<div lang='ar'><p>مرحبا بكم في المقال.</p></div>"
+    page_ar = _make_page(context, title="مقالة عربية", body=ar_body)
+    voice_val_ar = page_ar.evaluate("document.getElementById('listen-voice').value")
+    assert voice_val_ar == "Maged"
+    page_ar.close()
+
+    # Saved user choice in localStorage still wins
+    page_saved = _make_page(context, title="Article Francais", body=fr_body)
+    page_saved.evaluate("localStorage.setItem('kfm_listen_voice', 'Alex')")
+    # Trigger voice repopulation
+    page_saved.evaluate("window.__mockSpeech.fireVoicesChanged()")
+    voice_val_saved = page_saved.evaluate(
+        "document.getElementById('listen-voice').value"
+    )
+    assert voice_val_saved == "Alex"
+    page_saved.close()
+    context.close()
+
+
+def test_clears_saved_position_when_finished(pw_context):
+    """Verify saved speech position is cleared when article completes."""
+    body = "<p>Final paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="finish-item",
+        title="Finish Article",
+        body=body,
+    )
+
+    page.click("#reader-listen-btn")
+    # Title is unit 0, paragraph is unit 1
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # Saved pos is currently 1
+    assert page.evaluate("localStorage.getItem('kfm_listen_finish-item')") == "1"
+
+    # Finish paragraph
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    page.wait_for_timeout(200)
+
+    # Position key in localStorage is removed
+    saved_after = page.evaluate("localStorage.getItem('kfm_listen_finish-item')")
+    assert saved_after is None
+
+    # Restarting Listen (e.g. from play button or after dismiss) begins at start
+    page.click("#listen-play-pause-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "Finish Article"
