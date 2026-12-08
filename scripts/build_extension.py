@@ -91,7 +91,9 @@ def build_firefox_manifest(chrome_manifest: dict) -> dict:
         "gecko": {
             "id": "keepfor@keepfor.me",
             "strict_min_version": "121.0",
-            "data_collection_permissions": {"required": ["browsingActivity"]},
+            "data_collection_permissions": {
+                "required": ["authenticationInfo", "browsingActivity"]
+            },
         }
     }
     return fx

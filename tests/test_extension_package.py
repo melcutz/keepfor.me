@@ -144,7 +144,7 @@ def test_firefox_package_manifest_and_contents():
             assert gecko.get("id") == "keepfor@keepfor.me"
             assert gecko.get("strict_min_version") == "121.0"
             assert gecko.get("data_collection_permissions") == {
-                "required": ["browsingActivity"]
+                "required": ["authenticationInfo", "browsingActivity"]
             }
 
             # Firefox must not have key, side_panel or sidePanel permission

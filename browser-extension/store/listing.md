@@ -72,10 +72,11 @@ This file provides store listing details and instructions for the repository own
    * Upload `keepfor-firefox-0.3.0.zip`.
    * Source Code: Select "No" (all JavaScript and CSS is provided as unminified, human-readable source code directly in the zip).
 
-4. **Listing Details**:
+4. **Listing Details and Data Disclosure**:
    * Fill in name, summary, and full description from the store text files.
    * Upload icon (`icon-128.png`) and the 1280x800 screenshots.
    * Provide the support URL (https://keepfor.me) and privacy policy URL (https://app.keepfor.me/privacy).
+   * In data collection disclosures, declare `authenticationInfo` (OAuth tokens and PATs) and `browsingActivity` (saved page URLs and titles when user saves) matching manifest `data_collection_permissions`.
 
 5. **Submit**:
    Review the validation report and submit the add-on for signing and publication.
