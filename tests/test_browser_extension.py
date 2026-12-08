@@ -567,8 +567,18 @@ def test_extension_js_syntax_slice1():
 
 def test_manifest_custom_host_and_optional_permissions():
     data = json.loads(MANIFEST.read_text())
-    assert "https://*.keepfor.me/*" in data["host_permissions"]
+    assert data["host_permissions"] == ["https://app.keepfor.me/*"]
     assert data.get("optional_host_permissions") == ["https://*/*", "http://*/*"]
+    assert set(data["permissions"]) == {
+        "activeTab",
+        "storage",
+        "contextMenus",
+        "identity",
+        "sidePanel",
+    }
+    assert set(data["optional_permissions"]) == {"tabs", "history"}
+    assert data["version"] == "0.3.0"
+    assert data["homepage_url"] == "https://keepfor.me"
 
 
 def test_popup_html_pat_is_masked():
