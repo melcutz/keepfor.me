@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Opt-in CSRF exemptions for OAuth public-client endpoints** (GitHub issue #175):
+  - `SecurityHeadersMiddleware` and `create_app` accept `csrf_exempt_paths` to allow cross-origin mutating requests with session cookies on specific public endpoints that never authenticate with the session cookie (RFC 7591, RFC 6749, RFC 7009).
+  - Exact-path matching only; default remains empty so core behavior is unchanged.
 - **Live import progress, import detail view, and link retry** (keepfor-cloud#397):
   - While an import is running, the Library (`/`) and Settings (`/settings`) import status banner polls `GET /imports/{import_id}/status` via htmx (`every 3s`) to refresh progress (`N of M notes processed` + bar) and stops polling once the import completes or fails.
   - Owner-scoped `GET /imports/{import_id}` detail page listing every queued link with live state derived from the linked item (`queued`, `extracting`, `ready`, `failed`) and deep link to `/items/{item_id}`, every skipped link with a reason from `LinkSkipReason` (`duplicate_in_file`, `already_in_library`, `plan_limit`, `unsupported_scheme`, `queue_failed`, `import_limit`), and every non-imported attachment with reason `attachments_not_supported` and `mime_or_ext` only.
