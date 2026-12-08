@@ -314,3 +314,125 @@ test("getStoredAuth, setStoredAuth, and clearStoredAuth work with storage area",
   await clearStoredAuth(mockStorage);
   assert.strictEqual(await getStoredAuth(mockStorage), null);
 });
+
+test("saveViaMcp refreshes token before expiry and on 401 once", async () => {
+  const store = {};
+  const mockStorage = {
+    get: async (keys) => {
+      const out = {};
+      for (const k of keys) out[k] = store[k];
+      return out;
+    },
+    set: async (items) => Object.assign(store, items),
+    remove: async (keys) => {
+      for (const k of keys) delete store[k];
+    },
+  };
+
+  // 1. Pre-expiry refresh
+  const calls1 = [];
+  const fetchPreExpiry = async (url, init) => {
+    calls1.push({ url, headers: init?.headers, body: init?.body });
+    if (url.endsWith("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: "fresh-token-pre",
+          refresh_token: "rt-2",
+          expires_in: 3600,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ id: "item-pre", is_new: true }) }],
+          },
+        }),
+    };
+  };
+
+  const preRes = await saveViaMcp(
+    "https://app.keepfor.me",
+    {
+      server: "https://app.keepfor.me",
+      clientId: "cid-1",
+      accessToken: "expiring-token",
+      refreshToken: "rt-1",
+      expiresAt: Date.now() + 10000,
+    },
+    "https://example.com/pre",
+    [],
+    fetchPreExpiry,
+    mockStorage
+  );
+  assert.strictEqual(preRes.id, "item-pre");
+  assert.strictEqual(calls1.length, 2);
+  assert.ok(calls1[0].url.endsWith("/oauth/token"));
+  assert.strictEqual(calls1[1].headers["Authorization"], "Bearer fresh-token-pre");
+  assert.strictEqual(store.kfmOAuth.accessToken, "fresh-token-pre");
+
+  // 2. Refresh on 401 once and retry transparently
+  const calls2 = [];
+  let mcpAttempts = 0;
+  const fetchOn401 = async (url, init) => {
+    calls2.push({ url, headers: init?.headers });
+    if (url.endsWith("/api/mcp")) {
+      mcpAttempts += 1;
+      if (mcpAttempts === 1) {
+        return { ok: false, status: 401, text: async () => "Unauthorized" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ id: "item-retried", is_new: true }) }],
+            },
+          }),
+      };
+    }
+    if (url.endsWith("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: "fresh-token-after-401",
+          refresh_token: "rt-3",
+          expires_in: 3600,
+        }),
+      };
+    }
+    throw new Error("Unexpected URL: " + url);
+  };
+
+  const retryRes = await saveViaMcp(
+    "https://app.keepfor.me",
+    {
+      server: "https://app.keepfor.me",
+      clientId: "cid-1",
+      accessToken: "stale-token",
+      refreshToken: "rt-2",
+      expiresAt: Date.now() + 3600000,
+    },
+    "https://example.com/retry",
+    ["tag1"],
+    fetchOn401,
+    mockStorage
+  );
+  assert.strictEqual(retryRes.id, "item-retried");
+  assert.strictEqual(calls2.length, 3);
+  assert.strictEqual(calls2[0].headers["Authorization"], "Bearer stale-token");
+  assert.ok(calls2[1].url.endsWith("/oauth/token"));
+  assert.strictEqual(calls2[2].headers["Authorization"], "Bearer fresh-token-after-401");
+  assert.strictEqual(store.kfmOAuth.accessToken, "fresh-token-after-401");
+});

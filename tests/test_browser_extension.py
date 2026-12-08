@@ -1325,3 +1325,226 @@ assert.equal(mcpCalls[0].body.params.arguments.url, "https://example.com/one");
     assert res.returncode == 0, (
         f"Sidepanel OAuth test failed:\n{res.stderr}\n{res.stdout}"
     )
+
+
+def test_popup_js_oauth_refresh_and_draft_restore_mocked():
+    popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
+    script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const popupCode = fs.readFileSync({popup_js_path}, "utf8");
+
+function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
+  const elements = new Map();
+  const docListeners = {{}};
+  function makeEl(id) {{
+    const listeners = {{}};
+    const classes = new Set();
+    const el = {{
+      id,
+      value: "",
+      textContent: "",
+      disabled: false,
+      className: "",
+      style: {{}},
+      classList: {{
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      }},
+      addEventListener: (ev, fn) => {{
+        (listeners[ev] ||= []).push(fn);
+      }},
+      dispatch: async (ev) => {{
+        for (const fn of listeners[ev] || []) {{
+          await fn({{ preventDefault: () => {{}} }});
+        }}
+      }},
+      click: async () => {{
+        for (const fn of listeners["click"] || []) {{
+          await fn({{ preventDefault: () => {{}} }});
+        }}
+      }},
+    }};
+    elements.set(id, el);
+    return el;
+  }}
+
+  for (const id of [
+    "signin-view", "main-view", "config-view", "signin-btn", "signin-status",
+    "signin-self-hosted", "signout-btn", "user-display", "toggle-config",
+    "close-config", "url-input", "title-field-group", "title-input",
+    "tags-input", "save-btn", "status", "retry-actions", "retry-btn",
+    "reauth-btn", "worker-url", "pat-token", "save-config-btn",
+    "config-status", "config-oauth-link", "open-library", "open-panel", "dupe",
+  ]) {{
+    makeEl(id);
+  }}
+
+  const fetchCalls = [];
+  const sandbox = {{
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Map,
+    setTimeout: () => 0,
+    clearTimeout: () => {{}},
+    window: {{ close: () => {{}} }},
+    document: {{
+      getElementById: (id) => elements.get(id) || null,
+      addEventListener: (ev, fn) => {{ (docListeners[ev] ||= []).push(fn); }},
+    }},
+    fetch: async (url, init) => {{
+      fetchCalls.push({{
+        url: String(url),
+        method: init?.method || "GET",
+        headers: init?.headers || {{}},
+        body: init?.body,
+      }});
+      return fetchImpl(String(url), init);
+    }},
+    chrome: {{
+      tabs: {{
+        query: (_q, cb) => cb([{{ url: "https://example.com/page", title: "Page" }}]),
+        create: () => {{}},
+      }},
+      permissions: {{ request: async () => true }},
+      storage: {{
+        sync: {{
+          get: (_k, cb) => cb({{}}),
+          set: (_o, cb) => {{ if (cb) cb(); }},
+        }},
+        local: {{
+          get: (keys, cb) => {{
+            const out = {{}};
+            for (const k of keys) out[k] = localStore[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(localStore, obj); if (cb) cb(); }},
+          remove: (keys, cb) => {{
+            for (const k of keys) delete localStore[k];
+            if (cb) cb();
+          }},
+        }},
+      }},
+      windows: {{ WINDOW_ID_CURRENT: -2 }},
+      sidePanel: {{ open: async () => {{}} }},
+      runtime: {{ sendMessage: () => {{}} }},
+    }},
+  }};
+
+  vm.runInNewContext(popupCode, sandbox);
+  return {{
+    elements,
+    fetchCalls,
+    localStore,
+    ready: async () => {{
+      for (const fn of docListeners["DOMContentLoaded"] || []) await fn();
+    }},
+  }};
+}}
+
+// 1. Draft restoration + 401 refresh and transparent retry on save
+{{
+  let mcpCount = 0;
+  const localStore = {{
+    kfmOAuth: {{
+      server: "https://app.keepfor.me",
+      clientId: "cid-popup",
+      accessToken: "expired-at",
+      refreshToken: "valid-rt",
+      expiresAt: Date.now() + 3600000,
+      user: "KeepforUser",
+    }},
+    kfmPendingSave: {{
+      url: "https://example.com/saved-draft",
+      title: "Draft Title",
+      tags: "tagA, tagB",
+      autoSave: true,
+    }},
+  }};
+  const h = makeOAuthHarness({{
+    localStore,
+    fetchImpl: async (url) => {{
+      if (url.endsWith("/api/mcp")) {{
+        mcpCount += 1;
+        if (mcpCount === 1) {{
+          return {{ ok: false, status: 401, text: async () => "Unauthorized" }};
+        }}
+        return {{
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({{
+              jsonrpc: "2.0",
+              id: 1,
+              result: {{
+                content: [{{ type: "text", text: JSON.stringify({{ is_new: true }}) }}],
+              }},
+            }}),
+        }};
+      }}
+      if (url.endsWith("/oauth/token")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            access_token: "refreshed-at",
+            refresh_token: "new-rt",
+            expires_in: 3600,
+          }}),
+        }};
+      }}
+      throw new Error("Unexpected URL: " + url);
+    }},
+  }});
+  await h.ready();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.elements.get("user-display").textContent, "Signed in as KeepforUser");
+  assert.equal(h.elements.get("tags-input").value, "tagA, tagB");
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.fetchCalls[0].headers["Authorization"], "Bearer expired-at");
+  assert.match(h.fetchCalls[1].url, /\\/oauth\\/token$/);
+  assert.equal(h.fetchCalls[2].headers["Authorization"], "Bearer refreshed-at");
+  assert.equal(h.elements.get("status").textContent, "Saved & Queued!");
+  assert.equal(h.localStore.kfmOAuth.accessToken, "refreshed-at");
+}}
+
+// 2. When 401 refresh also fails, shows 'Signed out, sign in again' with Sign in button
+{{
+  const localStore = {{
+    kfmOAuth: {{
+      server: "https://app.keepfor.me",
+      clientId: "cid-popup",
+      accessToken: "expired-at",
+      refreshToken: "revoked-rt",
+      expiresAt: Date.now() + 3600000,
+      user: "KeepforUser",
+    }},
+  }};
+  const h = makeOAuthHarness({{
+    localStore,
+    fetchImpl: async () => ({{
+      ok: false,
+      status: 401,
+      text: async () => "Unauthorized",
+    }}),
+  }});
+  await h.ready();
+  await h.elements.get("save-btn").dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.elements.get("status").textContent, "Signed out, sign in again");
+  assert.equal(h.elements.get("reauth-btn").style.display, "inline-flex");
+  assert.equal(h.localStore.kfmOAuth, undefined);
+  assert.equal(h.localStore.kfmPendingSave.autoSave, true);
+}}
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Popup OAuth refresh test failed:\n{res.stderr}\n{res.stdout}"
+    )

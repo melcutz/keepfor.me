@@ -93,8 +93,41 @@ function parseMcpResult(payload) {
   };
 }
 
-async function saveViaMcp(server, token, url, tags) {
+const inFlightRefreshes = new Map();
+
+async function refreshToken({ server, clientId, refreshToken: rToken }) {
   const base = normBase(server || DEFAULT_SERVER);
+  const flightKey = `${base}:${clientId}:${rToken}`;
+  if (inFlightRefreshes.has(flightKey)) {
+    return inFlightRefreshes.get(flightKey);
+  }
+  const promise = (async () => {
+    try {
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: rToken,
+      });
+      const res = await fetch(`${base}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: params.toString(),
+      });
+      if (!res.ok) {
+        const err = new Error(`Token refresh failed (${res.status})`);
+        err.status = res.status;
+        throw err;
+      }
+      return await res.json();
+    } finally {
+      inFlightRefreshes.delete(flightKey);
+    }
+  })();
+  inFlightRefreshes.set(flightKey, promise);
+  return promise;
+}
+
+async function callMcpSaveUrl(base, token, url, tags) {
   const res = await fetch(`${base}/api/mcp`, {
     method: "POST",
     headers: {
@@ -130,6 +163,63 @@ async function saveViaMcp(server, token, url, tags) {
   return parseMcpResult(text);
 }
 
+async function saveViaMcp(server, tokenOrAuth, url, tags) {
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  const authObj =
+    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
+  let token = authObj ? authObj.accessToken || "" : String(tokenOrAuth || "");
+
+  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
+    try {
+      const refreshed = await refreshToken({
+        server: base,
+        clientId: authObj.clientId || "",
+        refreshToken: authObj.refreshToken,
+      });
+      authObj.accessToken = refreshed.access_token;
+      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+      token = authObj.accessToken;
+      chrome.storage?.local?.set?.({ kfmOAuth: authObj });
+    } catch {
+      // Fall through and try with existing access token
+    }
+  }
+
+  try {
+    return await callMcpSaveUrl(base, token, url, tags);
+  } catch (err) {
+    if (err.status === 401 && authObj?.refreshToken) {
+      try {
+        const refreshed = await refreshToken({
+          server: base,
+          clientId: authObj.clientId || "",
+          refreshToken: authObj.refreshToken,
+        });
+        authObj.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        token = authObj.accessToken;
+        chrome.storage?.local?.set?.({ kfmOAuth: authObj });
+      } catch {
+        chrome.storage?.local?.remove?.(["kfmOAuth"]);
+        const signinErr = new Error("Signed out, sign in again");
+        signinErr.status = 401;
+        throw signinErr;
+      }
+      try {
+        return await callMcpSaveUrl(base, token, url, tags);
+      } catch (retryErr) {
+        if (retryErr.status === 401) {
+          chrome.storage?.local?.remove?.(["kfmOAuth"]);
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   const signinView = document.getElementById("signin-view");
   const mainView = document.getElementById("main-view");
@@ -156,6 +246,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const patTokenInput = document.getElementById("pat-token");
   const saveConfigBtn = document.getElementById("save-config-btn");
   const configStatus = document.getElementById("config-status");
+  const configOauthLink = document.getElementById("config-oauth-link");
   const openLibraryBtn = document.getElementById("open-library");
   const openPanelBtn = document.getElementById("open-panel");
 
@@ -202,7 +293,8 @@ document.addEventListener("DOMContentLoaded", () => {
   chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
     const draft = res?.kfmPendingSave;
     if (draft) {
-      if (draft.tags && tagsInput) tagsInput.value = draft.tags;
+      if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
+      if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
       if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
     }
   });
@@ -233,10 +325,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Check storage synchronously via callback
   chrome.storage?.local?.get?.(["kfmOAuth", "kfmPendingSave"], (localRes) => {
+    const draft = localRes?.kfmPendingSave;
+    if (draft) {
+      if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
+      if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
+      if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
+    }
     const oauth = localRes?.kfmOAuth;
     if (oauth?.accessToken) {
       applyAuthState("oauth", oauth.user, oauth.server);
-      if (localRes?.kfmPendingSave?.autoSave) {
+      if (draft?.autoSave) {
         chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
           executeSave();
         });
@@ -264,11 +362,36 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  signinBtn?.addEventListener("click", () => {
+  signinBtn?.addEventListener("click", async () => {
     signinBtn.disabled = true;
     if (signinStatus) {
       signinStatus.textContent = "Connecting to Keepfor...";
       signinStatus.className = "status";
+    }
+
+    const customUrl = workerUrlInput ? normBase(workerUrlInput.value) : "";
+    const targetServer = customUrl || activeServer || DEFAULT_SERVER;
+
+    if (targetServer !== DEFAULT_SERVER && chrome.permissions?.request) {
+      try {
+        const parsed = new URL(targetServer);
+        const granted = await chrome.permissions.request({ origins: [`${parsed.origin}/*`] });
+        if (granted === false) {
+          signinBtn.disabled = false;
+          if (signinStatus) {
+            signinStatus.textContent = "Permission denied for this host.";
+            signinStatus.className = "status error";
+          }
+          return;
+        }
+      } catch {
+        signinBtn.disabled = false;
+        if (signinStatus) {
+          signinStatus.textContent = "Enter a valid http(s) Worker URL.";
+          signinStatus.className = "status error";
+        }
+        return;
+      }
     }
 
     chrome.storage?.local?.set?.({
@@ -281,12 +404,12 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     chrome.runtime?.sendMessage(
-      { type: "kfm-signin", server: DEFAULT_SERVER },
+      { type: "kfm-signin", server: targetServer },
       (resp) => {
         signinBtn.disabled = false;
         if (resp?.ok) {
           if (signinStatus) signinStatus.textContent = "";
-          applyAuthState("oauth", resp.user, DEFAULT_SERVER);
+          applyAuthState("oauth", resp.user, targetServer);
           executeSave();
         } else {
           if (signinStatus) {
@@ -303,6 +426,13 @@ document.addEventListener("DOMContentLoaded", () => {
     chrome.runtime?.sendMessage({ type: "kfm-signout" }, () => {
       applyAuthState("none");
     });
+  });
+
+  configOauthLink?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (patTokenInput) patTokenInput.value = "";
+    chrome.storage?.sync?.set?.({ patToken: "" });
+    showSignin();
   });
 
   signinSelfHosted?.addEventListener("click", (e) => {
@@ -443,7 +573,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const oauth = localRes?.kfmOAuth;
       if (oauth?.accessToken) {
         try {
-          const data = await saveViaMcp(oauth.server, oauth.accessToken, rawUrl, tags);
+          const data = await saveViaMcp(oauth.server, oauth, rawUrl, tags);
           if (statusDiv) {
             statusDiv.textContent = data.is_new ? "Saved & Queued!" : "Updated tags!";
             statusDiv.className = "status success";
@@ -456,6 +586,14 @@ document.addEventListener("DOMContentLoaded", () => {
           setTimeout(() => window.close(), 2500);
         } catch (err) {
           if (err.status === 401 || err.message === "Signed out, sign in again") {
+            chrome.storage?.local?.set?.({
+              kfmPendingSave: {
+                url: rawUrl,
+                title: titleInput ? titleInput.value : "",
+                tags: tagsInput ? tagsInput.value : "",
+                autoSave: true,
+              },
+            });
             if (statusDiv) {
               statusDiv.textContent = "Signed out, sign in again";
               statusDiv.className = "status error";

@@ -52,6 +52,7 @@ async function getAuth() {
       mode: "oauth",
       server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
       token: local.kfmOAuth.accessToken,
+      oauth: local.kfmOAuth,
     };
   }
   const sync = await storageGet("sync", ["workerUrl", "patToken"]);
@@ -252,7 +253,7 @@ $("tabs-save")?.addEventListener("click", async () => {
   if (errEl) errEl.textContent = "";
   if (progEl) progEl.textContent = `Saving 0/${items.length}...`;
 
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, tok, u, tg) : undefined;
+  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
     onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
@@ -345,7 +346,7 @@ $("hist-save")?.addEventListener("click", async () => {
   if (errEl) errEl.textContent = "";
   if (progEl) progEl.textContent = `Saving 0/${checked.length}...`;
 
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, tok, u, tg) : undefined;
+  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
   const res = await saveMany(auth.server, auth.token, checked.map((r) => ({ url: r.url, tags })), {
     saveFn,
     onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },

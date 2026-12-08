@@ -271,14 +271,11 @@ export function parseMcpResult(payload) {
   };
 }
 
-export async function saveViaMcp(
-  server,
-  token,
-  url,
-  tags = [],
-  fetchFn = fetch
-) {
-  const base = normBase(server || DEFAULT_SERVER);
+export function getExtApi() {
+  return globalThis.browser ?? globalThis.chrome;
+}
+
+async function callMcpSaveUrl(base, token, url, tags, fetchFn) {
   const res = await fetchFn(`${base}/api/mcp`, {
     method: "POST",
     headers: {
@@ -317,13 +314,77 @@ export async function saveViaMcp(
   return parseMcpResult(text);
 }
 
+export async function saveViaMcp(
+  server,
+  tokenOrAuth,
+  url,
+  tags = [],
+  fetchFn = fetch,
+  storageArea = null
+) {
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  let authObj =
+    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
+  let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
+
+  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
+    try {
+      const refreshed = await refreshToken({
+        server: base,
+        clientId: authObj.clientId || "",
+        refreshToken: authObj.refreshToken,
+        fetchFn,
+      });
+      authObj.accessToken = refreshed.access_token;
+      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+      token = authObj.accessToken;
+      await setStoredAuth(authObj, storageArea);
+    } catch {
+      // Fall through and try with existing access token
+    }
+  }
+
+  try {
+    return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+  } catch (err) {
+    if (err.status === 401 && authObj?.refreshToken) {
+      try {
+        const refreshed = await refreshToken({
+          server: base,
+          clientId: authObj.clientId || "",
+          refreshToken: authObj.refreshToken,
+          fetchFn,
+        });
+        authObj.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        token = authObj.accessToken;
+        await setStoredAuth(authObj, storageArea);
+      } catch {
+        await clearStoredAuth(storageArea);
+        const signinErr = new Error("Signed out, sign in again");
+        signinErr.status = 401;
+        throw signinErr;
+      }
+      try {
+        return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+      } catch (retryErr) {
+        if (retryErr.status === 401) {
+          await clearStoredAuth(storageArea);
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
 function getStorage(area) {
   if (area) return area;
-  if (typeof globalThis.chrome !== "undefined" && globalThis.chrome.storage?.local) {
-    return globalThis.chrome.storage.local;
-  }
-  if (typeof globalThis.browser !== "undefined" && globalThis.browser.storage?.local) {
-    return globalThis.browser.storage.local;
+  const extApi = getExtApi();
+  if (extApi?.storage?.local) {
+    return extApi.storage.local;
   }
   return null;
 }
