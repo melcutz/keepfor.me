@@ -8,13 +8,14 @@ import datetime
 import json
 import sys
 from typing import TYPE_CHECKING
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Form,
     HTTPException,
+    Query,
     Request,
     Response,
 )
@@ -53,6 +54,7 @@ from keepfor.models.items import (
     get_item,
     get_item_clean_html,
     get_items_by_ids,
+    get_next_unread_item_id,
     list_pending_suggestions,
     list_rules,
     list_trash,
@@ -845,6 +847,38 @@ async def item_markdown(request: Request, item_id: str):
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
     return Response(content=build_ai_markdown(item), media_type="text/markdown")
+
+
+@router.get("/items/{item_id}/next-unread")
+async def next_unread_item_route(
+    request: Request,
+    item_id: str,
+    from_: str | None = Query(None, alias="from"),
+):
+    """Return the next unread item ID following item_id in library browse order."""
+    user = await deps.require_user(request)
+    db = deps.get_db(request)
+    item = await get_item(db, user["id"], item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    category = None
+    tag = None
+    if from_:
+        try:
+            parsed = urlsplit(from_)
+            qs = parse_qs(parsed.query)
+            if "category" in qs and qs["category"]:
+                category = qs["category"][0]
+            if "tag" in qs and qs["tag"]:
+                tag = qs["tag"][0]
+        except Exception:
+            pass
+
+    next_id = await get_next_unread_item_id(
+        db, user["id"], item_id, category=category, tag=tag
+    )
+    return JSONResponse(content={"next_item_id": next_id})
 
 
 @router.post("/save")

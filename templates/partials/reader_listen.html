@@ -1,0 +1,803 @@
+{% from "partials/icons.html" import icon %}
+
+<button type="button"
+        id="reader-listen-btn"
+        class="reader-control-bg reader-control-btn inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg font-medium hover:bg-white text-slate-700"
+        title="Listen (l)"
+        aria-label="Listen to article"
+        aria-pressed="false">
+  {{ icon("headphones", class="w-3.5 h-3.5") }}
+  <span>Listen</span>
+</button>
+
+<div id="reader-listen-player"
+     class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 z-40 w-[95vw] max-w-xl bg-white border border-slate-200 rounded-2xl shadow-xl p-3 sm:p-4 text-slate-800"
+     role="region"
+     aria-label="Audio player"
+     tabindex="-1"
+     data-item-id="{{ item.id }}">
+  <div class="flex items-center justify-between gap-2 mb-2 pb-2 border-b border-slate-100">
+    <div class="flex items-center gap-2">
+      <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-slate-100 text-slate-600">
+        {{ icon("headphones", class="w-3.5 h-3.5") }}
+      </span>
+      <span id="listen-progress" class="text-xs font-medium text-slate-500">Paragraph 0 of 0</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <select id="listen-speed"
+              class="text-xs bg-slate-100 border border-slate-200 rounded px-2 py-1 text-slate-700 font-medium"
+              aria-label="Playback speed">
+        <option value="0.8">0.8x</option>
+        <option value="1.0" selected>1.0x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="1.75">1.75x</option>
+        <option value="2.0">2.0x</option>
+      </select>
+      <select id="listen-voice"
+              class="text-xs bg-slate-100 border border-slate-200 rounded px-2 py-1 text-slate-700 max-w-[140px] truncate"
+              aria-label="Voice select">
+      </select>
+      <button type="button"
+              id="listen-dismiss-btn"
+              class="p-1 text-slate-400 hover:text-slate-600 rounded"
+              title="Close player"
+              aria-label="Close player">
+        {{ icon("x", class="w-4 h-4") }}
+      </button>
+    </div>
+  </div>
+
+  <div class="flex items-center justify-center gap-4 my-2">
+    <button type="button"
+            id="listen-prev-btn"
+            class="p-2 text-slate-600 hover:text-slate-900 rounded-full hover:bg-slate-100"
+            title="Previous paragraph"
+            aria-label="Previous paragraph">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+    </button>
+
+    <button type="button"
+            id="listen-play-pause-btn"
+            class="p-3 bg-[var(--brand-600,#2563eb)] hover:bg-[var(--brand-700,#1d4ed8)] text-white rounded-full shadow"
+            title="Play / Pause (Space)"
+            aria-label="Play">
+      <svg id="listen-play-icon" class="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      <svg id="listen-pause-icon" class="hidden w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+    </button>
+
+    <button type="button"
+            id="listen-next-btn"
+            class="p-2 text-slate-600 hover:text-slate-900 rounded-full hover:bg-slate-100"
+            title="Next paragraph"
+            aria-label="Next paragraph">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+    </button>
+  </div>
+
+  <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-600">
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-follow-along" class="rounded text-[var(--brand-600)]" checked>
+      <span>Follow along</span>
+    </label>
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-auto-play-next" class="rounded text-[var(--brand-600)]">
+      <span>Auto-play next unread</span>
+    </label>
+    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+      <input type="checkbox" id="listen-mark-read" class="rounded text-[var(--brand-600)]">
+      <span>Mark read when finished</span>
+    </label>
+  </div>
+</div>
+
+<div id="listen-feedback"
+     role="status"
+     aria-live="polite"
+     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg"></div>
+
+<style>
+.hidden {
+  display: none !important;
+}
+.listen-highlight {
+  background-color: rgba(254, 240, 138, 0.55);
+  border-radius: 0.25rem;
+  transition: background-color 0.2s ease;
+}
+.theme-sepia .listen-highlight {
+  background-color: rgba(217, 180, 130, 0.45);
+}
+.theme-dark .listen-highlight {
+  background-color: rgba(161, 98, 7, 0.35);
+}
+.theme-dark #reader-listen-player {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #f1f5f9;
+}
+.theme-dark #reader-listen-player .border-slate-100 {
+  border-color: #334155;
+}
+.theme-dark #reader-listen-player .text-slate-500,
+.theme-dark #reader-listen-player .text-slate-600 {
+  color: #94a3b8;
+}
+.theme-dark #reader-listen-player .bg-slate-100 {
+  background-color: #334155;
+  color: #f1f5f9;
+  border-color: #475569;
+}
+.theme-dark #reader-listen-player .hover\:bg-slate-100:hover {
+  background-color: #334155;
+}
+.theme-sepia #reader-listen-player {
+  background-color: #fbf0d9;
+  border-color: #e2d1b3;
+  color: #433422;
+}
+.theme-sepia #reader-listen-player .border-slate-100 {
+  border-color: #e2d1b3;
+}
+.theme-sepia #reader-listen-player .bg-slate-100 {
+  background-color: #f3e2c3;
+  color: #433422;
+  border-color: #d8c4a0;
+}
+.theme-sepia #reader-listen-player .text-slate-500,
+.theme-sepia #reader-listen-player .text-slate-600 {
+  color: #6e5841;
+}
+</style>
+
+<script>
+(function() {
+  const listenBtn = document.getElementById('reader-listen-btn');
+  const player = document.getElementById('reader-listen-player');
+  const feedback = document.getElementById('listen-feedback');
+  if (!listenBtn || !player) return;
+
+  if (!('speechSynthesis' in window)) {
+    listenBtn.classList.add('hidden');
+    return;
+  }
+
+  const progressEl = document.getElementById('listen-progress');
+  const speedSelect = document.getElementById('listen-speed');
+  const voiceSelect = document.getElementById('listen-voice');
+  const dismissBtn = document.getElementById('listen-dismiss-btn');
+  const prevBtn = document.getElementById('listen-prev-btn');
+  const playPauseBtn = document.getElementById('listen-play-pause-btn');
+  const playIcon = document.getElementById('listen-play-icon');
+  const pauseIcon = document.getElementById('listen-pause-icon');
+  const nextBtn = document.getElementById('listen-next-btn');
+  const followAlongCheckbox = document.getElementById('listen-follow-along');
+  const autoPlayNextCheckbox = document.getElementById('listen-auto-play-next');
+  const markReadCheckbox = document.getElementById('listen-mark-read');
+
+  const itemId = player.dataset.itemId || '';
+  const storageKeyPos = 'kfm_listen_' + itemId;
+  const storageKeySpeed = 'kfm_listen_speed';
+  const storageKeyVoice = 'kfm_listen_voice';
+  const storageKeyFollow = 'kfm_listen_follow_along';
+  const storageKeyAuto = 'kfm_listen_auto_play';
+  const storageKeyMarkRead = 'kfm_listen_mark_read';
+
+  let units = [];
+  let currentIndex = 0;
+  let isPlaying = false;
+  let speechToken = 0;
+  let headingTimer = null;
+  let feedbackTimer = null;
+  let availableVoices = [];
+
+  function storageGet(k) {
+    try {
+      return localStorage.getItem(k);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function storageSet(k, v) {
+    try {
+      localStorage.setItem(k, v);
+    } catch (_) {}
+  }
+
+  function storageRemove(k) {
+    try {
+      localStorage.removeItem(k);
+    } catch (_) {}
+  }
+
+  if (followAlongCheckbox) {
+    const savedFollow = storageGet(storageKeyFollow);
+    if (savedFollow !== null) {
+      followAlongCheckbox.checked = savedFollow === 'true';
+    }
+    followAlongCheckbox.addEventListener('change', () => {
+      storageSet(storageKeyFollow, followAlongCheckbox.checked.toString());
+    });
+  }
+
+  if (autoPlayNextCheckbox) {
+    const savedAuto = storageGet(storageKeyAuto);
+    if (savedAuto !== null) {
+      autoPlayNextCheckbox.checked = savedAuto === 'true';
+    }
+    autoPlayNextCheckbox.addEventListener('change', () => {
+      storageSet(storageKeyAuto, autoPlayNextCheckbox.checked.toString());
+    });
+  }
+
+  if (markReadCheckbox) {
+    const savedMarkRead = storageGet(storageKeyMarkRead);
+    if (savedMarkRead !== null) {
+      markReadCheckbox.checked = savedMarkRead === 'true';
+    }
+    markReadCheckbox.addEventListener('change', () => {
+      storageSet(storageKeyMarkRead, markReadCheckbox.checked.toString());
+    });
+  }
+
+  if (speedSelect) {
+    const savedSpeed = storageGet(storageKeySpeed);
+    if (savedSpeed) {
+      speedSelect.value = savedSpeed;
+    }
+    speedSelect.addEventListener('change', () => {
+      storageSet(storageKeySpeed, speedSelect.value);
+      if (isPlaying) {
+        speakCurrentUnit();
+      }
+    });
+  }
+
+  function getArticleLanguage() {
+    const bodyEl = document.getElementById('article-body');
+    if (bodyEl) {
+      const elWithLang = bodyEl.querySelector('[lang]');
+      if (elWithLang && elWithLang.getAttribute('lang')) {
+        return elWithLang.getAttribute('lang').trim();
+      }
+      const ancestorWithLang = bodyEl.closest('[lang]');
+      if (ancestorWithLang && ancestorWithLang.getAttribute('lang')) {
+        return ancestorWithLang.getAttribute('lang').trim();
+      }
+    }
+    const container = document.getElementById('reader-container');
+    if (container && container.dataset.lang) {
+      return container.dataset.lang.trim();
+    }
+    if (document.documentElement.lang) {
+      return document.documentElement.lang.trim();
+    }
+    if (navigator.language) {
+      return navigator.language.trim();
+    }
+    return 'en';
+  }
+
+  function scoreVoice(voice, targetLang) {
+    const vLang = (voice.lang || '').toLowerCase().replace(/_/g, '-');
+    const tLang = targetLang.toLowerCase().replace(/_/g, '-');
+    const vPrimary = vLang.split('-')[0];
+    const tPrimary = tLang.split('-')[0];
+
+    let score = 0;
+    if (vLang === tLang) {
+      score = 100;
+    } else if (vPrimary === tPrimary) {
+      score = 50;
+    }
+
+    if (score > 0 && voice.default) {
+      score += 10;
+    }
+    return score;
+  }
+
+  function populateVoices() {
+    if (!voiceSelect || !('speechSynthesis' in window)) return;
+    try {
+      availableVoices = window.speechSynthesis.getVoices() || [];
+    } catch (_) {
+      availableVoices = [];
+    }
+    if (!availableVoices.length) return;
+
+    const targetLang = getArticleLanguage();
+    const savedVoice = storageGet(storageKeyVoice);
+
+    voiceSelect.innerHTML = '';
+
+    const sorted = [...availableVoices].sort((a, b) => {
+      const scoreA = scoreVoice(a, targetLang);
+      const scoreB = scoreVoice(b, targetLang);
+      if (scoreA !== scoreB) {
+        return scoreB - scoreA;
+      }
+      return (a.name || '').localeCompare(b.name || '');
+    });
+
+    sorted.forEach(voice => {
+      const opt = document.createElement('option');
+      opt.value = voice.name;
+      opt.textContent = `${voice.name} (${voice.lang})`;
+      if (savedVoice && voice.name === savedVoice) {
+        opt.selected = true;
+      }
+      voiceSelect.appendChild(opt);
+    });
+
+    if (!voiceSelect.value && sorted.length > 0) {
+      const userSelected = savedVoice && sorted.find(v => v.name === savedVoice);
+      if (userSelected) {
+        voiceSelect.value = userSelected.name;
+      } else {
+        voiceSelect.value = sorted[0].name;
+      }
+    }
+  }
+
+  if ('speechSynthesis' in window) {
+    populateVoices();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', populateVoices);
+    }
+    if (window.speechSynthesis.onvoiceschanged !== undefined) {
+      window.speechSynthesis.onvoiceschanged = populateVoices;
+    }
+  }
+
+  if (voiceSelect) {
+    voiceSelect.addEventListener('change', () => {
+      storageSet(storageKeyVoice, voiceSelect.value);
+      if (isPlaying) {
+        speakCurrentUnit();
+      }
+    });
+  }
+
+  function cleanUnitText(element) {
+    const clone = element.cloneNode(true);
+    const toRemove = clone.querySelectorAll('figcaption, pre, code, img, svg, script, style, noscript');
+    toRemove.forEach(n => n.remove());
+    return clone.textContent.replace(/\s+/g, ' ').trim();
+  }
+
+  function extractUnits() {
+    const list = [];
+    const titleEl = document.querySelector('header h1') || document.querySelector('h1');
+    if (titleEl) {
+      const titleText = cleanUnitText(titleEl);
+      if (titleText) {
+        list.push({ element: titleEl, text: titleText, isHeading: true });
+      }
+    }
+
+    const candidateSelector = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th';
+    const bodyEl = document.getElementById('article-body');
+    const allCandidates = bodyEl ? Array.from(bodyEl.querySelectorAll(candidateSelector)) : [];
+
+    const leafBlocks = allCandidates.filter(el => !el.querySelector(candidateSelector));
+
+    if (leafBlocks.length === 0) {
+      const noteBlocks = document.querySelectorAll('.reader-callout-notes p');
+      noteBlocks.forEach(p => {
+        if (!p.querySelector(candidateSelector)) leafBlocks.push(p);
+      });
+    }
+
+    if (leafBlocks.length === 0 && bodyEl) {
+      const rawText = cleanUnitText(bodyEl);
+      if (rawText) {
+        leafBlocks.push(bodyEl);
+      }
+    }
+
+    leafBlocks.forEach(el => {
+      const text = cleanUnitText(el);
+      if (text) {
+        const isHeading = /^H[1-6]$/i.test(el.tagName);
+        list.push({ element: el, text, isHeading });
+      }
+    });
+
+    return list;
+  }
+
+  function showFeedback(msg) {
+    if (!feedback) return;
+    feedback.textContent = msg;
+    feedback.classList.remove('hidden');
+    clearTimeout(feedbackTimer);
+    feedbackTimer = setTimeout(() => {
+      feedback.classList.add('hidden');
+    }, 3000);
+  }
+
+  function getTopVisibleUnitIndex() {
+    if (window.scrollY <= 20) {
+      return 0;
+    }
+    for (let i = 0; i < units.length; i++) {
+      const rect = units[i].element.getBoundingClientRect();
+      if (rect.bottom > 0) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  function updateHighlight() {
+    units.forEach((u, idx) => {
+      if (idx === currentIndex) {
+        u.element.classList.add('listen-highlight');
+        if (followAlongCheckbox && followAlongCheckbox.checked) {
+          u.element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      } else {
+        u.element.classList.remove('listen-highlight');
+      }
+    });
+  }
+
+  function clearHighlight() {
+    units.forEach(u => u.element.classList.remove('listen-highlight'));
+  }
+
+  function updateProgress() {
+    if (progressEl) {
+      progressEl.textContent = `Paragraph ${currentIndex + 1} of ${units.length}`;
+    }
+  }
+
+  function updatePlayPauseBtn() {
+    if (!playPauseBtn || !playIcon || !pauseIcon) return;
+    if (isPlaying) {
+      playIcon.classList.add('hidden');
+      pauseIcon.classList.remove('hidden');
+      playPauseBtn.setAttribute('aria-label', 'Pause');
+      playPauseBtn.setAttribute('title', 'Pause (Space)');
+    } else {
+      playIcon.classList.remove('hidden');
+      pauseIcon.classList.add('hidden');
+      playPauseBtn.setAttribute('aria-label', 'Play');
+      playPauseBtn.setAttribute('title', 'Play (Space)');
+    }
+  }
+
+  function splitIntoSentences(text) {
+    if (text.length <= 200) return [text];
+    const chunks = [];
+    const regex = /([^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$)/g;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+      const part = match[0].trim();
+      if (part) chunks.push(part);
+    }
+    return chunks.length > 0 ? chunks : [text];
+  }
+
+  function cancelSpeech() {
+    speechToken++;
+    clearTimeout(headingTimer);
+    try {
+      window.speechSynthesis.cancel();
+    } catch (_) {}
+  }
+
+  function speakCurrentUnit(sentenceIdx = 0) {
+    cancelSpeech();
+    const token = speechToken;
+
+    if (currentIndex < 0) currentIndex = 0;
+    if (currentIndex >= units.length) {
+      handleArticleFinished();
+      return;
+    }
+
+    storageSet(storageKeyPos, currentIndex.toString());
+    updateHighlight();
+    updateProgress();
+
+    const unit = units[currentIndex];
+    const sentences = splitIntoSentences(unit.text);
+
+    if (sentenceIdx >= sentences.length) {
+      if (unit.isHeading) {
+        headingTimer = setTimeout(() => {
+          if (token !== speechToken) return;
+          currentIndex++;
+          speakCurrentUnit(0);
+        }, 500);
+      } else {
+        currentIndex++;
+        speakCurrentUnit(0);
+      }
+      return;
+    }
+
+    const chunkText = sentences[sentenceIdx];
+    const utt = new SpeechSynthesisUtterance(chunkText);
+    let speechStarted = false;
+
+    if (speedSelect) {
+      utt.rate = parseFloat(speedSelect.value) || 1.0;
+    }
+
+    if (voiceSelect && voiceSelect.value) {
+      const chosen = availableVoices.find(v => v.name === voiceSelect.value);
+      if (chosen) utt.voice = chosen;
+    }
+
+    utt.onstart = function() {
+      speechStarted = true;
+    };
+
+    utt.onboundary = function() {
+      speechStarted = true;
+    };
+
+    utt.onend = function() {
+      if (token !== speechToken) return;
+      speakCurrentUnit(sentenceIdx + 1);
+    };
+
+    utt.onerror = function(e) {
+      if (token !== speechToken) return;
+      if (e && (e.error === 'canceled' || e.error === 'interrupted')) return;
+
+      const isBlocked = e && e.error === 'not-allowed';
+      const failedBeforeStart = !speechStarted && sentenceIdx === 0;
+
+      if (isBlocked || failedBeforeStart) {
+        isPlaying = false;
+        updatePlayPauseBtn();
+        showFeedback('Tap play to start');
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'paused';
+        }
+        return;
+      }
+
+      speakCurrentUnit(sentenceIdx + 1);
+    };
+
+    try {
+      window.speechSynthesis.speak(utt);
+    } catch (_) {}
+
+    updateMediaSession();
+  }
+
+  function handleArticleFinished() {
+    isPlaying = false;
+    storageRemove(storageKeyPos);
+    updatePlayPauseBtn();
+    clearHighlight();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+
+    if (markReadCheckbox && markReadCheckbox.checked && itemId) {
+      fetch('/items/' + itemId + '/read', {
+        method: 'POST',
+        headers: { 'hx-request': 'true' }
+      }).catch(() => {});
+    }
+
+    if (autoPlayNextCheckbox && autoPlayNextCheckbox.checked && itemId) {
+      const customUrl = player.dataset.nextUnreadUrl;
+      const ref = document.referrer ? '?from=' + encodeURIComponent(document.referrer) : '';
+      const nextEndpoint = customUrl || ('/items/' + itemId + '/next-unread' + ref);
+      fetch(nextEndpoint)
+        .then(res => res.json())
+        .then(data => {
+          if (data && data.next_item_id) {
+            window.location.href = '/items/' + data.next_item_id + '?listen=1';
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function play() {
+    if (!units.length) {
+      units = extractUnits();
+      if (!units.length) {
+        showFeedback('Nothing to read aloud');
+        return;
+      }
+    }
+    isPlaying = true;
+    updatePlayPauseBtn();
+    player.classList.remove('hidden');
+    listenBtn.setAttribute('aria-pressed', 'true');
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'playing';
+    }
+
+    if (feedback) {
+      feedback.classList.add('hidden');
+    }
+    if (currentIndex >= units.length) {
+      const savedPos = storageGet(storageKeyPos);
+      if (savedPos !== null) {
+        const parsed = parseInt(savedPos, 10);
+        if (!isNaN(parsed) && parsed >= 0 && parsed < units.length) {
+          currentIndex = parsed;
+        } else {
+          currentIndex = 0;
+        }
+      } else {
+        currentIndex = 0;
+      }
+    }
+    if (window.speechSynthesis.paused) {
+      try {
+        window.speechSynthesis.resume();
+        return;
+      } catch (_) {}
+    }
+    speakCurrentUnit();
+  }
+
+  function pause() {
+    isPlaying = false;
+    updatePlayPauseBtn();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+    try {
+      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+        window.speechSynthesis.pause();
+      }
+    } catch (_) {}
+  }
+
+  function togglePlayPause() {
+    if (isPlaying) {
+      pause();
+    } else {
+      play();
+    }
+  }
+
+  function prevParagraph() {
+    if (currentIndex > 0) {
+      currentIndex--;
+      isPlaying = true;
+      updatePlayPauseBtn();
+      speakCurrentUnit();
+    }
+  }
+
+  function nextParagraph() {
+    if (currentIndex < units.length - 1) {
+      currentIndex++;
+      isPlaying = true;
+      updatePlayPauseBtn();
+      speakCurrentUnit();
+    }
+  }
+
+  function dismiss() {
+    isPlaying = false;
+    cancelSpeech();
+    updatePlayPauseBtn();
+    clearHighlight();
+    player.classList.add('hidden');
+    listenBtn.setAttribute('aria-pressed', 'false');
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+  }
+
+  function openListen() {
+    units = extractUnits();
+    if (!units.length) {
+      showFeedback('Nothing to read aloud');
+      return;
+    }
+
+    const savedPos = storageGet(storageKeyPos);
+    if (savedPos !== null) {
+      const parsed = parseInt(savedPos, 10);
+      if (!isNaN(parsed) && parsed >= 0 && parsed < units.length) {
+        currentIndex = parsed;
+      } else {
+        currentIndex = getTopVisibleUnitIndex();
+      }
+    } else {
+      currentIndex = getTopVisibleUnitIndex();
+    }
+
+    player.classList.remove('hidden');
+    listenBtn.setAttribute('aria-pressed', 'true');
+    play();
+  }
+
+  listenBtn.addEventListener('click', () => {
+    if (player.classList.contains('hidden')) {
+      openListen();
+    } else {
+      dismiss();
+    }
+  });
+
+  if (dismissBtn) {
+    dismissBtn.addEventListener('click', dismiss);
+  }
+
+  if (playPauseBtn) {
+    playPauseBtn.addEventListener('click', togglePlayPause);
+  }
+
+  if (prevBtn) {
+    prevBtn.addEventListener('click', prevParagraph);
+  }
+
+  if (nextBtn) {
+    nextBtn.addEventListener('click', nextParagraph);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const active = document.activeElement;
+    const tag = (active && active.tagName) || '';
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (active && active.isContentEditable)) {
+      return;
+    }
+
+    if (e.key === 'l' || e.key === 'L') {
+      e.preventDefault();
+      if (player.classList.contains('hidden')) {
+        openListen();
+      } else {
+        dismiss();
+      }
+      return;
+    }
+
+    if ((e.key === ' ' || e.key === 'Spacebar') && player.contains(active)) {
+      if (active && active.tagName === 'BUTTON') {
+        return;
+      }
+      e.preventDefault();
+      togglePlayPause();
+    }
+  });
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    const title = (units[0] && units[0].text) || document.title || 'Reader';
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: title,
+        artist: 'Keepfor',
+        album: 'Reader'
+      });
+      navigator.mediaSession.setActionHandler('play', () => play());
+      navigator.mediaSession.setActionHandler('pause', () => pause());
+      navigator.mediaSession.setActionHandler('previoustrack', () => prevParagraph());
+      navigator.mediaSession.setActionHandler('nexttrack', () => nextParagraph());
+    } catch (_) {}
+  }
+
+  function initAutoStart() {
+    const searchParams = new URLSearchParams(window.location.search);
+    if (searchParams.get('listen') === '1') {
+      openListen();
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initAutoStart);
+  } else {
+    initAutoStart();
+  }
+})();
+</script>

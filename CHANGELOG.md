@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Store-ready MV3 manifest with scoped permissions (`activeTab`, `storage`, `contextMenus`, `identity`, and Chrome `sidePanel`), runtime `optional_permissions` (`tabs`, `history`), and restricted `host_permissions` (`https://app.keepfor.me/*`).
   - Stable Chrome extension ID key derivation and deterministic builds for Chrome and Firefox with automated manifest, CSP, and security checks.
   - Complete store listing assets and privacy disclosures in `browser-extension/store/` with Playwright screenshot generator (`scripts/make_store_screenshots.py`).
+- **Listen in the Reader** (GitHub issue #176): browser-based text-to-speech audio player in the Reader toolbar powered by the Web Speech API.
+  - Floating player with play/pause, paragraph skip (previous/next), speed adjustments (0.8x to 2x), and language-aware OS voice selection.
+  - Saves speech position per item in localStorage (`kfm_listen_<itemId>`) to resume playback by paragraph.
+  - Follow-along toggle gently scrolls the active paragraph into view with subtle theme-compatible highlighting.
+  - Media Session API integration for lock-screen controls and metadata.
+  - Keyboard shortcuts: `l` to toggle Listen, Space to toggle play/pause when the player is focused.
+  - Optional auto-play next unread item via owner-scoped `GET /items/{item_id}/next-unread`.
+  - Optional mark-as-read when playback finishes.
 - **Live import progress, import detail view, and link retry** (keepfor-cloud#397):
   - While an import is running, the Library (`/`) and Settings (`/settings`) import status banner polls `GET /imports/{import_id}/status` via htmx (`every 3s`) to refresh progress (`N of M notes processed` + bar) and stops polling once the import completes or fails.
   - Owner-scoped `GET /imports/{import_id}` detail page listing every queued link with live state derived from the linked item (`queued`, `extracting`, `ready`, `failed`) and deep link to `/items/{item_id}`, every skipped link with a reason from `LinkSkipReason` (`duplicate_in_file`, `already_in_library`, `plan_limit`, `unsupported_scheme`, `queue_failed`, `import_limit`), and every non-imported attachment with reason `attachments_not_supported` and `mime_or_ext` only.
