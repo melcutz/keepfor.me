@@ -214,9 +214,11 @@ def test_store_listing_assets_complete():
     # Privacy practices validation
     privacy = (STORE_DIR / "privacy-practices.md").read_text(encoding="utf-8")
     assert "Single Purpose" in privacy
-    assert "activeTab" in privacy
-    assert "storage" in privacy
-    assert "identity" in privacy
+    for perm in ["activeTab", "storage", "contextMenus", "identity", "sidePanel", "tabs", "history"]:
+        assert perm in privacy, f"Missing permission {perm} in privacy sheet"
+    assert "no notes are sent" in privacy
+    assert "and notes are transmitted" not in privacy
+    assert "credentials stay on this device" in privacy.lower() or "on the user's device" in privacy.lower()
 
     # Listing guide validation
     listing = (STORE_DIR / "listing.md").read_text(encoding="utf-8")

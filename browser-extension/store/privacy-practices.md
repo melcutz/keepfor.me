@@ -14,7 +14,7 @@ The single purpose of the Keepfor browser extension is to allow users to save we
   Justification: Required to read the URL and title of the active tab when the user invokes the extension action popup or presses the Alt+S keyboard shortcut to save the current page.
 
 * **storage**
-  Justification: Required to store authentication state, OAuth tokens, and user configuration locally in chrome.storage.local and chrome.storage.sync so that users do not need to sign in every time the popup opens.
+  Justification: Required to store authentication state, OAuth tokens, and user configuration locally in chrome.storage.local on the user's device so that credentials are kept on this device and users do not need to sign in every time the popup opens. Credentials are not synced across devices.
 
 * **contextMenus**
   Justification: Required to add a "Save to Keepfor" right-click menu item, allowing users to save links and pages directly from the context menu.
@@ -45,8 +45,9 @@ The single purpose of the Keepfor browser extension is to allow users to save we
 
 ### What Data Is Collected and Sent
 
-1. **Website URLs and Content Metadata**: When the user explicitly clicks Save or uses the context menu, the URL, page title, and user-provided tags and notes are transmitted. No browsing activity outside of explicit save actions is collected or transmitted.
-2. **Authentication Information**: OAuth access and refresh tokens or user-generated Personal Access Tokens (PAT) are stored locally on the user's device and transmitted in authorization headers to authenticate save requests.
+1. **Website URLs and Content Metadata**: When the user explicitly saves a page, link, or tab, only the page URL and the user's chosen tags are sent in OAuth mode (no title, no notes field exists). In self-hosted PAT mode, the extension sends the URL, user's chosen tags, and the optional page title. No notes field exists and no notes are sent.
+2. **Browsing Activity and Tabs**: Browsing history and open tabs are never monitored or collected automatically. Tabs and history are only read locally after the user grants the optional permission at runtime and specifically uses the side panel bulk management feature; what is saved is strictly the specific URLs the user selects.
+3. **Authentication Information**: OAuth tokens and user configuration are stored locally on the user's device (chrome.storage.local, never synced) and sent exclusively in authorization headers to the user's designated Keepfor server. No data is sent to third parties.
 
 ### Where Data Is Sent
 
