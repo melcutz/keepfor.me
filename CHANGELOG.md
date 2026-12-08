@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Store-ready MV3 manifest with scoped permissions (`activeTab`, `storage`, `contextMenus`, `identity`, and Chrome `sidePanel`), runtime `optional_permissions` (`tabs`, `history`), and restricted `host_permissions` (`https://app.keepfor.me/*`).
   - Stable Chrome extension ID key derivation and deterministic builds for Chrome and Firefox with automated manifest, CSP, and security checks.
   - Complete store listing assets and privacy disclosures in `browser-extension/store/` with Playwright screenshot generator (`scripts/make_store_screenshots.py`).
+- **Opt-in CSRF exemptions for OAuth public-client endpoints** (GitHub issue #175):
+  - `SecurityHeadersMiddleware` and `create_app` accept `csrf_exempt_paths` to allow cross-origin mutating requests with session cookies on specific public endpoints that never authenticate with the session cookie (RFC 7591, RFC 6749, RFC 7009).
+  - Exact-path matching only; default remains empty so core behavior is unchanged.
 - **Listen in the Reader** (GitHub issue #176): browser-based text-to-speech audio player in the Reader toolbar powered by the Web Speech API.
   - Floating player with play/pause, paragraph skip (previous/next), speed adjustments (0.8x to 2x), and language-aware OS voice selection.
   - Saves speech position per item in localStorage (`kfm_listen_<itemId>`) to resume playback by paragraph.

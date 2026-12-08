@@ -44,8 +44,16 @@ def create_app(
     template_dirs: Sequence[Path] = (),
     template_globals: Mapping[str, Any] | None = None,
     extra_middleware: Sequence[tuple[Any, dict[str, Any]]] = (),
+    csrf_exempt_paths: Sequence[str] = (),
     title: str = "Keepfor.me API & UI",
 ) -> FastAPI:
+    """Create and configure the FastAPI application.
+
+    csrf_exempt_paths: Exact URL paths where cross-origin mutating requests
+    with session cookies are permitted. Only for endpoints that never
+    authenticate with the session cookie (such as OAuth public-client endpoints
+    per RFC 7591, RFC 6749, RFC 7009).
+    """
     from keepfor.utils.favicon import clear_favicon_mem_cache
 
     clear_favicon_mem_cache()
@@ -62,7 +70,7 @@ def create_app(
         app.add_middleware(mw_cls, **mw_kwargs)
 
     app.add_middleware(LoggingMiddleware)
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, csrf_exempt_paths=csrf_exempt_paths)
 
     for r in extra_routers:
         app.include_router(r)

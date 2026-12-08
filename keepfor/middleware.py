@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 
 from fastapi import Request
 from fastapi.responses import PlainTextResponse
@@ -45,9 +46,15 @@ class LoggingMiddleware(BaseHTTPMiddleware):
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, session_cookies: tuple[str, ...] = DEFAULT_SESSION_COOKIES):
+    def __init__(
+        self,
+        app,
+        session_cookies: tuple[str, ...] = DEFAULT_SESSION_COOKIES,
+        csrf_exempt_paths: Collection[str] = (),
+    ):
         super().__init__(app)
         self._session_cookies = session_cookies
+        self._csrf_exempt_paths: frozenset[str] = frozenset(csrf_exempt_paths)
 
     def _has_session_cookie(self, request: Request) -> bool:
         return any(request.cookies.get(name) for name in self._session_cookies)
@@ -56,10 +63,18 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         auth_header = request.headers.get("authorization", "")
         is_bearer = auth_header.lower().startswith("bearer ")
         has_session = self._has_session_cookie(request)
+        is_exempt = (
+            request.method in _MUTATING_METHODS
+            and request.url.path in self._csrf_exempt_paths
+        )
         if (
-            (request.method in _MUTATING_METHODS and not is_bearer)
-            or request.url.path == "/auth/logout"
-        ) and has_session:
+            (
+                (request.method in _MUTATING_METHODS and not is_bearer)
+                or request.url.path == "/auth/logout"
+            )
+            and has_session
+            and not is_exempt
+        ):
             if not is_same_origin(request):
                 return PlainTextResponse(
                     "Cross-origin request blocked", status_code=403
