@@ -552,6 +552,10 @@ document.addEventListener("DOMContentLoaded", () => {
     chrome.tabs?.create({ url: dest });
   });
 
+  if (typeof chrome === "undefined" || !chrome.sidePanel) {
+    if (openPanelBtn) openPanelBtn.style.display = "none";
+  }
+
   openPanelBtn?.addEventListener("click", async (e) => {
     e.preventDefault();
     try {
