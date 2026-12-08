@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Store-ready browser extension for Chrome Web Store and Mozilla Add-ons** (GitHub issue #175):
-  - One-click OAuth 2.1 PKCE sign-in with automatic token exchange and refresh.
-  - One-click MCP `save_url` integration for authenticated users, with self-hosted Personal Access Token (PAT) fallback.
+  - One-click OAuth 2.1 PKCE sign-in with automatic token exchange, transparent token refresh, and persisted sign-in error recovery.
+  - One-click MCP `save_url` and side panel `search_library` integration for OAuth users, with self-hosted Personal Access Token (PAT) fallback.
+  - Local-only credential storage in `chrome.storage.local` with automatic migration from legacy sync storage.
   - Store-ready MV3 manifest with scoped permissions (`activeTab`, `storage`, `contextMenus`, `identity`, and Chrome `sidePanel`), runtime `optional_permissions` (`tabs`, `history`), and restricted `host_permissions` (`https://app.keepfor.me/*`).
-  - Standard library reproducible build script (`scripts/build_extension.py`) producing deterministic packages for Chrome and Firefox with automated manifest and security checks.
+  - Stable Chrome extension ID key derivation and deterministic builds for Chrome and Firefox with automated manifest, CSP, and security checks.
   - Complete store listing assets and privacy disclosures in `browser-extension/store/` with Playwright screenshot generator (`scripts/make_store_screenshots.py`).
 - **Live import progress, import detail view, and link retry** (keepfor-cloud#397):
   - While an import is running, the Library (`/`) and Settings (`/settings`) import status banner polls `GET /imports/{import_id}/status` via htmx (`every 3s`) to refresh progress (`N of M notes processed` + bar) and stops polling once the import completes or fails.
