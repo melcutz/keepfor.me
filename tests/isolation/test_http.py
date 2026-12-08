@@ -73,6 +73,14 @@ async def test_cross_tenant_get_item_markdown(harness: IsolationHarness):
 
 
 @pytest.mark.asyncio
+async def test_cross_tenant_get_item_next_unread(harness: IsolationHarness):
+    """Calling GET /items/{id}/next-unread as tenant B returns 404 for A's item."""
+    await _assert_cross_tenant_denied(
+        harness, "GET", f"/items/{harness.tenant_a.html_item_id}/next-unread"
+    )
+
+
+@pytest.mark.asyncio
 async def test_cross_tenant_post_pin(harness: IsolationHarness):
     """Calling POST /items/{id}/pin as tenant B fails for tenant A's item."""
     await _assert_cross_tenant_denied(

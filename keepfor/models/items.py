@@ -2363,3 +2363,84 @@ async def record_open(db: Database, user_id: str, item_id: str) -> None:
         "INSERT INTO item_opens (user_id, item_id) VALUES (?, ?);",
         (user_id, item_id),
     )
+
+
+async def get_next_unread_item_id(
+    db: Database,
+    user_id: str,
+    item_id: str,
+    *,
+    category: str | None = None,
+    tag: str | None = None,
+) -> str | None:
+    """Find the next unread item ID following item_id in library browse order.
+
+    Order: is_pinned DESC, created_at DESC, id DESC.
+    Returns the next unread item ID or None if no further unread item exists.
+    """
+    cur = await db.query_first(
+        "SELECT is_pinned, created_at, id FROM items"
+        " WHERE id = ? AND user_id = ? AND deleted_at IS NULL;",
+        (item_id, user_id),
+    )
+    if not cur:
+        return None
+
+    cur_pinned = int(cur["is_pinned"] or 0)
+    cur_created = str(cur["created_at"] or "")
+    cur_id = str(cur["id"] or "")
+
+    where_clauses = [
+        "(items.is_pinned < ?"
+        " OR (items.is_pinned = ? AND items.created_at < ?)"
+        " OR (items.is_pinned = ? AND items.created_at = ? AND items.id < ?))",
+    ]
+    params: list[Any] = [
+        user_id,
+        cur_id,
+        cur_pinned,
+        cur_pinned,
+        cur_created,
+        cur_pinned,
+        cur_created,
+        cur_id,
+    ]
+
+    if category == "notes":
+        where_clauses.append("items.item_type = 'note'")
+    elif category == "inbox":
+        where_clauses.append("items.item_type = 'url'")
+
+    if tag:
+        from keepfor.search.engine import parse_tag_filter
+
+        tag_list, untagged = parse_tag_filter(tag)
+        if untagged:
+            where_clauses.append(
+                "NOT EXISTS (SELECT 1 FROM item_tags itx WHERE itx.item_id = items.id)"
+            )
+        elif tag_list:
+            for idx, t in enumerate(tag_list):
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM item_tags it{idx} JOIN tags t{idx} "
+                    f"ON it{idx}.tag_id = t{idx}.id AND t{idx}.user_id = ? "
+                    f"WHERE it{idx}.item_id = items.id "
+                    f"AND LOWER(t{idx}.name) = LOWER(?))"
+                )
+                params.append(user_id)
+                params.append(t)
+
+    extra_sql = " AND ".join(where_clauses)
+    sql = f"""
+        SELECT items.id
+        FROM items
+        WHERE items.user_id = ?
+          AND items.deleted_at IS NULL
+          AND items.read_state = 'unread'
+          AND items.id != ?
+          AND {extra_sql}
+        ORDER BY items.is_pinned DESC, items.created_at DESC, items.id DESC
+        LIMIT 1;
+    """
+    row = await db.query_first(sql, tuple(params))
+    return row["id"] if row else None
