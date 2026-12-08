@@ -384,3 +384,45 @@ test("popup sign-in success callback requires matching attemptId and ignores mis
   assert.strictEqual(matchSaved, true, "save should be called when attemptId matches and draft is fresh");
   assert.strictEqual(hMatched.localStore.kfmPendingSave, undefined, "fresh matching draft should be cleared after save");
 });
+
+test("failed sign-in result is visible in PAT view with retry button and cleared after showing once", async () => {
+  let signinTriggered = false;
+  const h = createPopupHarness({
+    localStore: {
+      workerUrl: "https://app.keepfor.me",
+      patToken: "kfm_live_testpat123",
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 2000,
+      },
+    },
+    onSendMessage: (msg) => {
+      if (msg.type === "kfm-signin") {
+        signinTriggered = true;
+      }
+    },
+  });
+
+  await h.ready();
+
+  // 1. In PAT view: main view is visible (not hidden)
+  assert.strictEqual(h.elements.get("main-view").classList.contains("hidden"), false);
+
+  // 2. Auth error banner is visible in the active PAT view with the error text
+  const banner = h.elements.get("auth-error-banner");
+  const msg = h.elements.get("auth-error-msg");
+  assert.strictEqual(banner.style.display, "block");
+  assert.strictEqual(msg.textContent, "OAuth authorization cancelled by user");
+
+  // 3. kfmSignInResult is removed from storage (shown once)
+  assert.strictEqual(h.localStore.kfmSignInResult, undefined);
+
+  // 4. Retry button works from the PAT view
+  const retryBtn = h.elements.get("auth-error-retry");
+  await retryBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(banner.style.display, "none");
+  assert.strictEqual(signinTriggered, true);
+});

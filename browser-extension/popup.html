@@ -198,6 +198,13 @@
   </style>
 </head>
 <body>
+  <div id="auth-error-banner" class="status error" style="display: none; margin-bottom: 12px; text-align: center;">
+    <span id="auth-error-msg"></span>
+    <div style="margin-top: 6px;">
+      <button id="auth-error-retry" class="btn btn-secondary btn-small" type="button" style="display: inline-flex;">Sign in</button>
+    </div>
+  </div>
+
   <div id="signin-view" class="signin-view">
     <h2>
       <span class="brand-title">

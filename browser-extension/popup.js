@@ -249,6 +249,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const signinSelfHosted = document.getElementById("signin-self-hosted");
   const signoutBtn = document.getElementById("signout-btn");
   const userDisplay = document.getElementById("user-display");
+  const authErrorBanner = document.getElementById("auth-error-banner");
+  const authErrorMsg = document.getElementById("auth-error-msg");
+  const authErrorRetry = document.getElementById("auth-error-retry");
   const toggleConfig = document.getElementById("toggle-config");
   const closeConfig = document.getElementById("close-config");
 
@@ -360,8 +363,13 @@ document.addEventListener("DOMContentLoaded", () => {
         const ageMs = Date.now() - (signInResult.at || 0);
         // Show if not older than 5 minutes (300,000ms)
         if (ageMs < 300000) {
+          const errText = signInResult.error || "Sign in failed";
+          if (authErrorBanner && authErrorMsg) {
+            authErrorMsg.textContent = errText;
+            authErrorBanner.style.display = "block";
+          }
           if (signinStatus) {
-            signinStatus.textContent = signInResult.error || "Sign in failed";
+            signinStatus.textContent = errText;
             signinStatus.className = "status error";
           }
         }
@@ -427,7 +435,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   );
 
+  authErrorRetry?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (authErrorBanner) authErrorBanner.style.display = "none";
+    showSignin();
+    signinBtn?.click();
+  });
+
   signinBtn?.addEventListener("click", async () => {
+    if (authErrorBanner) authErrorBanner.style.display = "none";
     signinBtn.disabled = true;
     if (signinStatus) {
       signinStatus.textContent = "Connecting to Keepfor...";
