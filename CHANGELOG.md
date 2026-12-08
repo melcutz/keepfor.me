@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Store-ready browser extension for Chrome Web Store and Mozilla Add-ons** (GitHub issue #175):
+  - One-click OAuth 2.1 PKCE sign-in with automatic token exchange and refresh.
+  - One-click MCP `save_url` integration for authenticated users, with self-hosted Personal Access Token (PAT) fallback.
+  - Store-ready MV3 manifest with scoped permissions (`activeTab`, `storage`, `contextMenus`, `identity`, and Chrome `sidePanel`), runtime `optional_permissions` (`tabs`, `history`), and restricted `host_permissions` (`https://app.keepfor.me/*`).
+  - Standard library reproducible build script (`scripts/build_extension.py`) producing deterministic packages for Chrome and Firefox with automated manifest and security checks.
+  - Complete store listing assets and privacy disclosures in `browser-extension/store/` with Playwright screenshot generator (`scripts/make_store_screenshots.py`).
 - **Live import progress, import detail view, and link retry** (keepfor-cloud#397):
   - While an import is running, the Library (`/`) and Settings (`/settings`) import status banner polls `GET /imports/{import_id}/status` via htmx (`every 3s`) to refresh progress (`N of M notes processed` + bar) and stops polling once the import completes or fails.
   - Owner-scoped `GET /imports/{import_id}` detail page listing every queued link with live state derived from the linked item (`queued`, `extracting`, `ready`, `failed`) and deep link to `/items/{item_id}`, every skipped link with a reason from `LinkSkipReason` (`duplicate_in_file`, `already_in_library`, `plan_limit`, `unsupported_scheme`, `queue_failed`, `import_limit`), and every non-imported attachment with reason `attachments_not_supported` and `mime_or_ext` only.
