@@ -252,6 +252,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const authErrorBanner = document.getElementById("auth-error-banner");
   const authErrorMsg = document.getElementById("auth-error-msg");
   const authErrorRetry = document.getElementById("auth-error-retry");
+  const authErrorDismiss = document.getElementById("auth-error-dismiss");
   const toggleConfig = document.getElementById("toggle-config");
   const closeConfig = document.getElementById("close-config");
 
@@ -279,6 +280,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (openPanelBtn && !chrome.sidePanel?.open) {
     openPanelBtn.style.display = "none";
+  }
+
+  function hideAuthErrorBanner() {
+    if (authErrorBanner) authErrorBanner.style.display = "none";
+    if (authErrorMsg) authErrorMsg.textContent = "";
+    chrome.storage?.local?.remove?.(["kfmSignInResult"]);
   }
 
   function showSignin() {
@@ -331,6 +338,7 @@ document.addEventListener("DOMContentLoaded", () => {
     currentAuthMode = mode;
     activeServer = server || DEFAULT_SERVER;
     if (mode === "oauth") {
+      hideAuthErrorBanner();
       if (userDisplay) {
         userDisplay.textContent = user ? `Signed in as ${user}` : "Signed in";
         userDisplay.style.display = "block";
@@ -339,6 +347,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (titleFieldGroup) titleFieldGroup.style.display = "none";
       showMain();
     } else if (mode === "pat") {
+      hideAuthErrorBanner();
       if (userDisplay) userDisplay.style.display = "none";
       if (signoutBtn) signoutBtn.style.display = "none";
       if (titleFieldGroup) titleFieldGroup.style.display = "block";
@@ -416,15 +425,20 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   );
 
+  authErrorDismiss?.addEventListener("click", (e) => {
+    e.preventDefault();
+    hideAuthErrorBanner();
+  });
+
   authErrorRetry?.addEventListener("click", (e) => {
     e.preventDefault();
-    if (authErrorBanner) authErrorBanner.style.display = "none";
+    hideAuthErrorBanner();
     showSignin();
     signinBtn?.click();
   });
 
   signinBtn?.addEventListener("click", async () => {
-    if (authErrorBanner) authErrorBanner.style.display = "none";
+    hideAuthErrorBanner();
     signinBtn.disabled = true;
     if (signinStatus) {
       signinStatus.textContent = "Connecting to Keepfor...";
@@ -497,8 +511,8 @@ document.addEventListener("DOMContentLoaded", () => {
             signinStatus.textContent = resp?.error || "Sign in failed";
             signinStatus.className = "status error";
           }
-          // Clear draft on failure
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          // Clear draft and persisted sign-in error on failure
+          chrome.storage?.local?.remove?.(["kfmPendingSave", "kfmSignInResult"]);
         }
         activeAttemptId = null;
       }
@@ -614,6 +628,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     chrome.storage?.local?.set({ workerUrl, patToken }, () => {
       chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
+      hideAuthErrorBanner();
       if (isReadOnly) {
         if (configStatus) {
           configStatus.textContent =

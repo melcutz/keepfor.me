@@ -493,12 +493,10 @@ test("popup sign-in success callback requires matching attemptId and ignores mis
   assert.strictEqual(hMatched.localStore.kfmPendingSave, undefined, "fresh matching draft should be cleared after save");
 });
 
-test("failed sign-in result is visible in PAT view with retry button and cleared after showing once", async () => {
+test("failed sign-in result is visible across unauthenticated views with retry button and cleared after showing once", async () => {
   let signinTriggered = false;
   const h = createPopupHarness({
     localStore: {
-      workerUrl: "https://app.keepfor.me",
-      patToken: "kfm_live_testpat123",
       kfmSignInResult: {
         ok: false,
         error: "OAuth authorization cancelled by user",
@@ -514,25 +512,186 @@ test("failed sign-in result is visible in PAT view with retry button and cleared
 
   await h.ready();
 
-  // 1. In PAT view: main view is visible (not hidden)
-  assert.strictEqual(h.elements.get("main-view").classList.contains("hidden"), false);
-
-  // 2. Auth error banner is visible in the active PAT view with the error text
+  // 1. Banner is visible above signin-view and remains visible when switching to self-hosted config view
   const banner = h.elements.get("auth-error-banner");
   const msg = h.elements.get("auth-error-msg");
   assert.strictEqual(banner.style.display, "block");
   assert.strictEqual(msg.textContent, "OAuth authorization cancelled by user");
 
-  // 3. kfmSignInResult is removed from storage (shown once)
+  await h.elements.get("signin-self-hosted").click();
+  assert.strictEqual(h.elements.get("config-view").classList.contains("active"), true);
+  assert.strictEqual(banner.style.display, "block");
+
+  // 2. kfmSignInResult is removed from storage (shown once)
   assert.strictEqual(h.localStore.kfmSignInResult, undefined);
 
-  // 4. Retry button works from the PAT view
+  // 3. Retry button works from the config view
   const retryBtn = h.elements.get("auth-error-retry");
   await retryBtn.click();
   await new Promise((r) => setTimeout(r, 20));
 
   assert.strictEqual(banner.style.display, "none");
   assert.strictEqual(signinTriggered, true);
+});
+
+test("auth-error-banner dismiss button hides banner and clears kfmSignInResult", async () => {
+  const h = createPopupHarness({
+    localStore: {
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 1000,
+      },
+    },
+  });
+
+  await h.ready();
+
+  const banner = h.elements.get("auth-error-banner");
+  assert.strictEqual(banner.style.display, "block");
+
+  // Re-seed kfmSignInResult to verify dismiss also explicitly clears storage
+  h.localStore.kfmSignInResult = { ok: false, error: "Stale error", at: Date.now() };
+  await h.elements.get("auth-error-dismiss").click();
+
+  assert.strictEqual(banner.style.display, "none");
+  assert.strictEqual(h.localStore.kfmSignInResult, undefined);
+});
+
+test("applyAuthState oauth and successful OAuth retry hide auth-error-banner", async () => {
+  // Case A: Already signed in via OAuth on popup open clears banner and storage
+  const hSignedIn = createPopupHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-token",
+        user: "testuser",
+      },
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 1000,
+      },
+    },
+  });
+  await hSignedIn.ready();
+  assert.strictEqual(hSignedIn.elements.get("main-view").classList.contains("hidden"), false);
+  assert.strictEqual(hSignedIn.elements.get("auth-error-banner").style.display, "none");
+  assert.strictEqual(hSignedIn.localStore.kfmSignInResult, undefined);
+
+  // Case B: Signed in via PAT on popup open hides banner and clears storage
+  const hPat = createPopupHarness({
+    localStore: {
+      workerUrl: "https://app.keepfor.me",
+      patToken: "test-pat",
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 1000,
+      },
+    },
+  });
+  await hPat.ready();
+  assert.strictEqual(hPat.elements.get("main-view").classList.contains("hidden"), false);
+  assert.strictEqual(hPat.elements.get("auth-error-banner").style.display, "none");
+  assert.strictEqual(hPat.localStore.kfmSignInResult, undefined);
+
+  // Case C: Successful OAuth retry transitions to main view with banner hidden
+  const hRetry = createPopupHarness({
+    localStore: {
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 1000,
+      },
+    },
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signin") {
+        hRetry.localStore.kfmOAuth = {
+          server: "https://app.keepfor.me",
+          accessToken: "fresh-token",
+          user: "testuser",
+        };
+        cb({ ok: true, user: "testuser" });
+      }
+    },
+  });
+  await hRetry.ready();
+  assert.strictEqual(hRetry.elements.get("auth-error-banner").style.display, "block");
+
+  await hRetry.elements.get("auth-error-retry").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(hRetry.elements.get("auth-error-banner").style.display, "none");
+  assert.strictEqual(hRetry.elements.get("main-view").classList.contains("hidden"), false);
+  assert.strictEqual(hRetry.localStore.kfmSignInResult, undefined);
+});
+
+test("successful PAT save hides auth-error-banner and clears kfmSignInResult", async () => {
+  const h = createPopupHarness({
+    localStore: {
+      kfmSignInResult: {
+        ok: false,
+        error: "OAuth authorization cancelled by user",
+        at: Date.now() - 1000,
+      },
+    },
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/items")) {
+        return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      }
+      if (String(url).includes("/api/save")) {
+        return { ok: false, status: 400, text: async () => "Invalid URL" };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await h.ready();
+
+  const banner = h.elements.get("auth-error-banner");
+  assert.strictEqual(banner.style.display, "block");
+
+  // Re-seed kfmSignInResult to confirm PAT save clears it even if still present
+  h.localStore.kfmSignInResult = { ok: false, error: "Stale error", at: Date.now() };
+  await h.elements.get("signin-self-hosted").click();
+  h.elements.get("worker-url").value = "https://app.keepfor.me";
+  h.elements.get("pat-token").value = "test-pat";
+  await h.elements.get("save-config-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(banner.style.display, "none");
+  assert.strictEqual(h.localStore.kfmSignInResult, undefined);
+  assert.strictEqual(h.elements.get("main-view").classList.contains("hidden"), false);
+});
+
+test("inline sign-in failure callback clears kfmSignInResult so banner does not show on reopen", async () => {
+  const sharedStore = {};
+  const h1 = createPopupHarness({
+    localStore: sharedStore,
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signin") {
+        sharedStore.kfmSignInResult = {
+          ok: false,
+          error: "Authorization was cancelled or failed",
+          at: Date.now(),
+        };
+        cb({ ok: false, error: "Authorization was cancelled or failed" });
+      }
+    },
+  });
+
+  await h1.ready();
+  await h1.elements.get("signin-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(h1.elements.get("signin-status").textContent, "Authorization was cancelled or failed");
+  assert.strictEqual(sharedStore.kfmSignInResult, undefined);
+
+  // Reopen popup: banner must not reappear
+  const h2 = createPopupHarness({ localStore: sharedStore });
+  await h2.ready();
+  assert.notStrictEqual(h2.elements.get("auth-error-banner").style.display, "block");
 });
 
 test("migrateSyncToLocal: sync has token and local has token: sync emptied, local unchanged", async () => {
