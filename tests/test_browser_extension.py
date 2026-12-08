@@ -85,8 +85,27 @@ def test_popup_html_has_required_ids():
         "config-status",
         "toggle-config",
         "close-config",
+        "auth-error-banner",
+        "auth-error-msg",
+        "auth-error-retry",
+        "auth-error-dismiss",
     ]:
         assert f'id="{el_id}"' in html, f"popup.html missing #{el_id}"
+
+
+def test_popup_html_auth_error_banner_dismiss_button():
+    html = POPUP_HTML.read_text(encoding="utf-8")
+    match = re.search(
+        r'<div[^>]*id="auth-error-banner"[^>]*>.*?<button([^>]*id="auth-error-dismiss"[^>]*)>(.*?)</button>',
+        html,
+        re.DOTALL,
+    )
+    assert match, "popup.html missing #auth-error-dismiss inside #auth-error-banner"
+    attrs = match.group(1)
+    label = match.group(2).strip()
+    assert 'aria-label="Dismiss"' in attrs
+    assert 'type="button"' in attrs
+    assert label in {"\u00d7", "x", "X", "&times;", "&#215;"}
 
 
 def test_popup_js_save_contract():
