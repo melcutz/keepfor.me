@@ -6,6 +6,37 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
+let currentChrome = {
+  runtime: {
+    onInstalled: { addListener: () => {} },
+    onStartup: { addListener: () => {} },
+    onMessage: { addListener: () => {} },
+  },
+  contextMenus: {
+    create: () => {},
+    onClicked: { addListener: () => {} },
+  },
+  storage: {
+    local: {
+      get: async () => ({}),
+      set: async () => {},
+      remove: async () => {},
+    },
+    sync: {
+      get: async () => ({}),
+      set: async () => {},
+      remove: async () => {},
+    },
+  },
+};
+globalThis.chrome = new Proxy({}, {
+  get(_target, prop) {
+    return currentChrome ? currentChrome[prop] : undefined;
+  },
+});
+
+const { migrateSyncToLocal } = await import("../background.js");
+
 const popupCode = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
 
 function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSendMessage } = {}) {
@@ -137,15 +168,16 @@ function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSend
 }
 
 // We create a mock environment to test background.js message handling and storage behavior.
-function createBackgroundContext(initialLocal = {}) {
+function createBackgroundContext(initialLocal = {}, initialSync = {}) {
   const localStore = { ...initialLocal };
-  const syncStore = {};
+  const syncStore = { ...initialSync };
   const listeners = [];
   let webAuthFlowFn = async () => "https://ext-id.chromiumapp.org/?code=test-code&state=test-state";
 
   const chromeMock = {
     runtime: {
       onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
       onMessage: {
         addListener: (fn) => listeners.push(fn),
       },
@@ -195,6 +227,8 @@ function createBackgroundContext(initialLocal = {}) {
       },
     },
   };
+
+  currentChrome = chromeMock;
 
   return {
     chromeMock,
@@ -425,4 +459,50 @@ test("failed sign-in result is visible in PAT view with retry button and cleared
 
   assert.strictEqual(banner.style.display, "none");
   assert.strictEqual(signinTriggered, true);
+});
+
+test("migrateSyncToLocal: sync has token and local has token: sync emptied, local unchanged", async () => {
+  const ctx = createBackgroundContext(
+    { workerUrl: "https://local.example.com", patToken: "local_pat_token" },
+    { workerUrl: "https://sync.example.com", patToken: "sync_pat_token" }
+  );
+
+  await migrateSyncToLocal();
+
+  assert.strictEqual(ctx.syncStore.workerUrl, undefined);
+  assert.strictEqual(ctx.syncStore.patToken, undefined);
+  assert.strictEqual(ctx.localStore.workerUrl, "https://local.example.com");
+  assert.strictEqual(ctx.localStore.patToken, "local_pat_token");
+});
+
+test("migrateSyncToLocal: sync has token and local empty: copied then emptied", async () => {
+  const ctx = createBackgroundContext(
+    {},
+    { workerUrl: "https://sync.example.com", patToken: "sync_pat_token" }
+  );
+
+  await migrateSyncToLocal();
+
+  assert.strictEqual(ctx.syncStore.workerUrl, undefined);
+  assert.strictEqual(ctx.syncStore.patToken, undefined);
+  assert.strictEqual(ctx.localStore.workerUrl, "https://sync.example.com");
+  assert.strictEqual(ctx.localStore.patToken, "sync_pat_token");
+});
+
+test("static check: no sync reads in popup or sidepanel and sync is only referenced for remove", () => {
+  const popupSrc = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+  const sidepanelSrc = fs.readFileSync(new URL("../sidepanel.js", import.meta.url), "utf8");
+
+  // Popup must never read from storage.sync
+  assert.strictEqual(/storage\??\.sync\??\.get/.test(popupSrc), false, "popup.js must not call sync.get");
+
+  // Sidepanel must never reference storage.sync or "sync" area
+  assert.strictEqual(/storage\??\.sync/.test(sidepanelSrc), false, "sidepanel.js must not reference storage.sync");
+  assert.strictEqual(/(["'`])sync\1/.test(sidepanelSrc), false, "sidepanel.js must not use sync storage area");
+
+  // Popup only references sync for remove
+  const syncMatches = [...popupSrc.matchAll(/storage\??\.sync\??\.([a-zA-Z]+)/g)];
+  for (const match of syncMatches) {
+    assert.strictEqual(match[1], "remove", `popup.js must only use sync.remove, found sync.${match[1]}`);
+  }
 });

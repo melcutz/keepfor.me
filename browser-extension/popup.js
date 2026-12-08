@@ -398,7 +398,7 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      // Check local PAT configuration first, fallback to sync
+      // Check local PAT configuration
       const workerUrl = localRes?.workerUrl;
       const patToken = localRes?.patToken;
       if (workerUrl && patToken) {
@@ -408,30 +408,11 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      chrome.storage?.sync?.get(["workerUrl", "patToken"], (syncRes) => {
-        if (syncRes?.workerUrl) {
-          if (workerUrlInput) workerUrlInput.value = syncRes.workerUrl;
-        }
-        if (syncRes?.patToken) {
-          if (patTokenInput) patTokenInput.value = syncRes.patToken;
-        }
-
-        if (syncRes?.workerUrl && syncRes?.patToken) {
-          // Perform one-time migration to local
-          chrome.storage?.local?.set?.({
-            workerUrl: syncRes.workerUrl,
-            patToken: syncRes.patToken,
-          });
-          chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
-          applyAuthState("pat", "PAT", syncRes.workerUrl);
-        } else {
-          applyAuthState("none");
-          if (configStatus) {
-            configStatus.textContent = "Configure your self-hosted Worker URL and PAT.";
-            configStatus.className = "status";
-          }
-        }
-      });
+      applyAuthState("none");
+      if (configStatus) {
+        configStatus.textContent = "Configure your self-hosted Worker URL and PAT.";
+        configStatus.className = "status";
+      }
     }
   );
 
@@ -727,12 +708,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       chrome.storage?.local?.get(["workerUrl", "patToken"], async (localPatRes) => {
-        let res = localPatRes;
-        if (!res?.workerUrl || !res?.patToken) {
-          res = await new Promise((resolve) => {
-            chrome.storage?.sync?.get(["workerUrl", "patToken"], (syncPatRes) => resolve(syncPatRes || {}));
-          });
-        }
+        const res = localPatRes;
         if (!res?.workerUrl || !res?.patToken) {
           if (statusDiv) {
             statusDiv.textContent = "Configure settings first!";

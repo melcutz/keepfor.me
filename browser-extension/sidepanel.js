@@ -62,14 +62,6 @@ async function getAuth() {
       token: local.patToken,
     };
   }
-  const sync = await storageGet("sync", ["workerUrl", "patToken"]);
-  if (sync?.workerUrl && sync?.patToken) {
-    return {
-      mode: "pat",
-      server: sync.workerUrl.trim().replace(/\/+$/, ""),
-      token: sync.patToken,
-    };
-  }
   return { mode: "none" };
 }
 

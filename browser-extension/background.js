@@ -61,17 +61,25 @@ export async function migrateSyncToLocal() {
       localStore.get(["workerUrl", "patToken"]),
     ]);
 
-    if ((syncData?.workerUrl || syncData?.patToken) && !localData?.workerUrl && !localData?.patToken) {
-      const toSet = {};
-      if (syncData.workerUrl) toSet.workerUrl = syncData.workerUrl;
-      if (syncData.patToken) toSet.patToken = syncData.patToken;
+    const toSet = {};
+    if (syncData?.workerUrl && !localData?.workerUrl) {
+      toSet.workerUrl = syncData.workerUrl;
+    }
+    if (syncData?.patToken && !localData?.patToken) {
+      toSet.patToken = syncData.patToken;
+    }
+    if (Object.keys(toSet).length > 0) {
       await localStore.set(toSet);
+    }
+    if (syncStore.remove) {
       await syncStore.remove(["workerUrl", "patToken"]);
     }
   } catch {
     // Non-fatal migration error
   }
 }
+
+migrateSyncToLocal();
 
 chrome.runtime.onInstalled.addListener(() => {
   migrateSyncToLocal();
@@ -87,6 +95,10 @@ chrome.runtime.onInstalled.addListener(() => {
     contexts: ["link"],
     targetUrlPatterns: HTTP_PATTERNS,
   });
+});
+
+chrome.runtime.onStartup?.addListener(() => {
+  migrateSyncToLocal();
 });
 
 export async function saveViaConfig(url) {
