@@ -247,13 +247,20 @@ window.__mockSpeech = {
   spoken: [],
   actions: [],
   speaking: false,
+  pending: false,
   paused: false,
+  cancelError: null,
   activeUtterances: [],
   voices: [
     { name: 'Alex', lang: 'en-US' },
     { name: 'Alice', lang: 'en-GB' },
     { name: 'Amelie', lang: 'fr-FR' }
   ],
+  goSilent: function() {
+    this.speaking = false;
+    this.pending = false;
+    this.paused = false;
+  },
   fireStart: function(index) {
     const idx = (typeof index === 'number')
       ? index
@@ -324,11 +331,13 @@ class MockSpeechSynthesisUtterance {
 const mockSpeech = {
   onvoiceschanged: null,
   get speaking() { return window.__mockSpeech.speaking; },
+  get pending() { return window.__mockSpeech.pending; },
   get paused() { return window.__mockSpeech.paused; },
   getVoices: function() { return window.__mockSpeech.voices; },
   speak: function(utt) {
     window.__mockSpeech.actions.push('speak');
     window.__mockSpeech.speaking = true;
+    window.__mockSpeech.pending = false;
     window.__mockSpeech.paused = false;
     window.__mockSpeech.spoken.push({
       text: utt.text,
@@ -339,8 +348,19 @@ const mockSpeech = {
   },
   cancel: function() {
     window.__mockSpeech.actions.push('cancel');
+    const wasActive = window.__mockSpeech.speaking || window.__mockSpeech.pending;
     window.__mockSpeech.speaking = false;
+    window.__mockSpeech.pending = false;
     window.__mockSpeech.paused = false;
+    if (wasActive && window.__mockSpeech.cancelError) {
+      const idx = window.__mockSpeech.activeUtterances.length - 1;
+      if (idx >= 0) {
+        const utt = window.__mockSpeech.activeUtterances[idx];
+        if (utt && typeof utt.onerror === 'function') {
+          utt.onerror({ type: 'error', error: window.__mockSpeech.cancelError });
+        }
+      }
+    }
   },
   pause: function() {
     window.__mockSpeech.actions.push('pause');
@@ -411,9 +431,12 @@ def _make_page(
     title: str = "Test Title",
     body: str = "<p>Test body paragraph.</p>",
     url: str = "/items/item-test",
+    use_clock: bool = False,
 ):
     """Render reader test page with listen partial and local test routing."""
     page = context.new_page()
+    if use_clock:
+        page.clock.install(time=1_000_000)
     page.route(
         "**/*tailwindcss.com*",
         lambda r: r.fulfill(status=200, content_type="text/css", body=""),
@@ -447,6 +470,8 @@ def _make_page(
 </body>
 </html>"""
     page.set_content(html)
+    if use_clock:
+        page.clock.pause_at(1_001_000)
     return page
 
 
@@ -1265,3 +1290,299 @@ def test_multi_sentence_mid_utterance_error_retries_current_sentence(pw_context)
     spoken = page.evaluate("window.__mockSpeech.spoken")
     assert len(spoken) == 4
     assert sent2 in spoken[3]["text"]
+
+
+def test_watchdog_retries_same_sentence_on_silent_cutoff(pw_context):
+    """Verify silent engine cutoff retries the same sentence without advancing."""
+    sent1 = (
+        "The first sentence introduces the general topic clearly and thoroughly here."
+    )
+    sent2 = "The second sentence gets cut off silently by Chrome mid-playback no error."
+    sent3 = (
+        "The third sentence should not begin playing until sentence two succeeds ok."
+    )
+    body = f"<p>{sent1} {sent2} {sent3}</p><p>Next paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-silent-item",
+        title="Watchdog Silent",
+        body=body,
+        use_clock=True,
+    )
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+    page.check("#listen-auto-play-next")
+
+    # Finish title -> wait past 500ms heading timer -> sentence 1
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+
+    # Finish sentence 1 -> sentence 2 (utterance 2)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert sent2 in spoken[2]["text"]
+
+    # Sentence 2 starts, then Chrome cuts off silently (no end, no error)
+    page.evaluate("window.__mockSpeech.fireStart(2)")
+    page.evaluate("window.__mockSpeech.cancelError = 'canceled'")
+    page.evaluate("window.__mockSpeech.goSilent()")
+
+    # Before grace period expires, no retry yet
+    page.clock.run_for(1500)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 3
+
+    # Past 2s grace period (+ 1s interval): watchdog retries sentence 2
+    page.clock.run_for(2000)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 4
+    assert sent2 in spoken[3]["text"]
+    assert "Paragraph 2 of 3" in page.inner_text("#listen-progress")
+    assert (
+        page.evaluate("localStorage.getItem('kfm_listen_watchdog-silent-item')") == "1"
+    )
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+
+def test_watchdog_retries_when_speaking_stays_true_without_events(pw_context):
+    """Verify no-progress timeout retries current sentence and scales with rate."""
+    chunk = "A medium sentence of seventy characters for timing verification test."
+    body = f"<p>{chunk}</p><p>Second paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-hung-item",
+        title="Hung Speaking",
+        body=body,
+        use_clock=True,
+    )
+    page.click("#reader-listen-btn")
+
+    # Finish title -> paragraph 1 starts (utterance 1)
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+
+    # At 1.0x for ~69 chars, timeout is 10000 + 69*150 = 20350ms.
+    # At 18s with speaking=true and no events, no retry yet.
+    page.clock.run_for(18000)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 2
+
+    # Past 20350ms, watchdog cancels stuck utterance and retries same paragraph.
+    page.clock.run_for(4000)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == chunk
+    assert "Paragraph 2 of 3" in page.inner_text("#listen-progress")
+
+    # Switching to 0.8x resets watchdog and extends timeout
+    # (10000 + 69 * 150 / 0.8 = 22938ms).
+    page.select_option("#listen-speed", "0.8")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 4
+    assert spoken[3]["rate"] == 0.8
+
+    # At 21s (above 1.0x timeout, below 0.8x timeout), still no retry.
+    page.clock.run_for(21000)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 4
+
+    # Past 22938ms, 0.8x timeout fires and retries at 0.8x.
+    page.clock.run_for(3000)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 5
+    assert spoken[4]["text"] == chunk
+    assert spoken[4]["rate"] == 0.8
+
+
+def test_watchdog_exhausted_retries_pauses_with_persistent_feedback(pw_context):
+    """Verify exhausting stall retries falls back to paused state on same sentence."""
+    sent1 = (
+        "Sentence one completes normally before sentence two keeps stalling repeatedly."
+    )
+    sent2 = (
+        "Sentence two repeatedly stalls silently until the bounded retry budget ends."
+    )
+    sent3 = (
+        "Sentence three should never begin playing while sentence two keeps failing."
+    )
+    body = f"<p>{sent1} {sent2} {sent3}</p><p>Final paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-exhaust-item",
+        title="Watchdog Exhaust",
+        body=body,
+        use_clock=True,
+    )
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+    page.check("#listen-auto-play-next")
+
+    # Finish title -> sentence 1 -> sentence 2 (utterance 2)
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+
+    # Initial attempt + 2 retries all go silent
+    for idx in (2, 3, 4):
+        page.evaluate(f"window.__mockSpeech.fireStart({idx})")
+        page.evaluate("window.__mockSpeech.goSilent()")
+        page.clock.run_for(3500)
+
+    # Utterances: title, sent1, sent2 attempt, sent2 retry 1, sent2 retry 2
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 5
+
+    # Paused state with persistent feedback
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Play"
+    assert page.evaluate("window.__mockMediaSession.playbackState") == "paused"
+    feedback = page.query_selector("#listen-feedback")
+    assert feedback is not None
+    assert not feedback.is_hidden()
+    assert "Playback stopped. Tap play to continue" in feedback.inner_text()
+
+    # Feedback persists and no further retries occur
+    page.clock.run_for(5000)
+    assert not feedback.is_hidden()
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 5
+    assert "Paragraph 2 of 3" in page.inner_text("#listen-progress")
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Tapping Play hides feedback and retries from sentence 2 (same sentence)
+    page.click("#listen-play-pause-btn")
+    assert feedback.is_hidden()
+    spoken_after = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken_after) == 6
+    assert sent2 in spoken_after[5]["text"]
+
+
+def test_watchdog_ignores_paused_time_and_resumes(pw_context):
+    """Verify pausing stops watchdog and resuming continues without false stall."""
+    body = "<p>First paragraph.</p><p>Second paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-pause-item",
+        title="Watchdog Pause",
+        body=body,
+        use_clock=True,
+    )
+    page.click("#reader-listen-btn")
+
+    # Finish title -> paragraph 1 starts
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+
+    # Let 5s pass, then user pauses
+    page.clock.run_for(5000)
+    page.click("#listen-play-pause-btn")
+    assert page.evaluate("window.__mockSpeech.paused") is True
+    actions_before = len(page.evaluate("window.__mockSpeech.actions"))
+
+    # Wait 70s while paused (past max 60s timeout): no retry or restart
+    page.clock.run_for(70000)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 2
+    assert len(page.evaluate("window.__mockSpeech.actions")) == actions_before
+
+    # Resume and verify watchdog resets its timer and playback finishes cleanly
+    page.click("#listen-play-pause-btn")
+    assert page.evaluate("window.__mockSpeech.paused") is False
+    page.clock.run_for(5000)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == 2
+
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "Second paragraph."
+
+
+def test_watchdog_stops_on_dismiss(pw_context):
+    """Verify dismissing player stops watchdog and produces no later speak calls."""
+    body = "<p>Paragraph to dismiss.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-dismiss-item",
+        title="Watchdog Dismiss",
+        body=body,
+        use_clock=True,
+    )
+    page.click("#reader-listen-btn")
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+
+    page.click("#listen-dismiss-btn")
+    spoken_count = len(page.evaluate("window.__mockSpeech.spoken"))
+    actions_count = len(page.evaluate("window.__mockSpeech.actions"))
+
+    page.clock.run_for(70000)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == spoken_count
+    assert len(page.evaluate("window.__mockSpeech.actions")) == actions_count
+    assert page.query_selector("#reader-listen-player").is_hidden()
+
+
+def test_watchdog_does_not_trigger_with_regular_boundary_events(pw_context):
+    """Verify periodic onboundary events prevent watchdog from triggering."""
+    body = "<p>Long paragraph with regular boundary progress events.</p><p>End.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-boundary-item",
+        title="Watchdog Boundary",
+        body=body,
+        use_clock=True,
+    )
+    page.click("#reader-listen-btn")
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+
+    # Advance 40s (well past the 15s min timeout) with boundary events every 4s
+    for i in range(10):
+        page.clock.run_for(4000)
+        page.evaluate(f"window.__mockSpeech.fireBoundary(1, {i * 5})")
+
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+
+    # Normal completion advances cleanly to next paragraph
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "End."
+
+
+def test_watchdog_resets_on_paragraph_skip(pw_context):
+    """Verify skipping to next paragraph resets the watchdog timer cleanly."""
+    body = "<p>First short paragraph.</p><p>Second short paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="watchdog-skip-item",
+        title="Watchdog Skip",
+        body=body,
+        use_clock=True,
+    )
+    page.click("#reader-listen-btn")
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.clock.run_for(600)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+
+    # Wait 12s on paragraph 1 (timeout 15s), then skip to paragraph 2
+    page.clock.run_for(12000)
+    page.click("#listen-next-btn")
+    page.evaluate("window.__mockSpeech.fireStart(2)")
+
+    # Wait 5s more (17s total since paragraph 1 started, only 5s on paragraph 2)
+    page.clock.run_for(5000)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "Second short paragraph."
