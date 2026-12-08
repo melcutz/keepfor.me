@@ -934,3 +934,80 @@ def test_clears_saved_position_when_finished(pw_context):
     page.click("#listen-play-pause-btn")
     spoken = page.evaluate("window.__mockSpeech.spoken")
     assert spoken[-1]["text"] == "Finish Article"
+
+
+def test_blocked_feedback_persists_until_play_or_dismiss(pw_context):
+    """Verify 'Tap play to start' persists beyond 3s and hides on play or dismiss."""
+    body = "<p>Sample paragraph content.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="persist-item",
+        title="Persist Article",
+        body=body,
+    )
+
+    page.click("#reader-listen-btn")
+    # Trigger not-allowed error
+    page.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page.wait_for_timeout(100)
+
+    feedback = page.query_selector("#listen-feedback")
+    assert feedback is not None
+    assert not feedback.is_hidden()
+    assert "Tap play to start" in feedback.inner_text()
+
+    # Wait 3.5s (longer than the 3.0s auto-hide timeout)
+    page.wait_for_timeout(3500)
+    assert not feedback.is_hidden()
+    assert "Tap play to start" in feedback.inner_text()
+
+    # Pressing play hides it
+    page.click("#listen-play-pause-btn")
+    page.wait_for_timeout(100)
+    assert feedback.is_hidden()
+
+    # Trigger error again, wait 3.5s, then test dismissing the player
+    page.evaluate("window.__mockSpeech.fireError(1, 'not-allowed')")
+    page.wait_for_timeout(3500)
+    assert not feedback.is_hidden()
+    assert "Tap play to start" in feedback.inner_text()
+
+    # Dismissing the player hides feedback
+    page.click("#listen-dismiss-btn")
+    page.wait_for_timeout(100)
+    assert feedback.is_hidden()
+
+    # Reopening the player does not show the stale message
+    page.click("#reader-listen-btn")
+    page.wait_for_timeout(100)
+    assert feedback.is_hidden()
+
+    # Trigger error again, assert clicking feedback directly dismisses it
+    page.evaluate("window.__mockSpeech.fireError(2, 'not-allowed')")
+    page.wait_for_timeout(100)
+    assert not feedback.is_hidden()
+    page.click("#listen-feedback")
+    page.wait_for_timeout(100)
+    assert feedback.is_hidden()
+
+
+def test_generic_feedback_still_autohides(pw_context):
+    """Verify non-persistent feedback messages auto-hide after 3 seconds."""
+    # Reader with empty body -> "Nothing to read aloud"
+    page = _make_page(
+        pw_context,
+        item_id="empty-item",
+        title="",
+        body="",
+    )
+    page.click("#reader-listen-btn")
+    page.wait_for_timeout(100)
+
+    feedback = page.query_selector("#listen-feedback")
+    assert feedback is not None
+    assert not feedback.is_hidden()
+    assert "Nothing to read aloud" in feedback.inner_text()
+
+    # Wait 3.5s and verify it auto-hid
+    page.wait_for_timeout(3500)
+    assert feedback.is_hidden()

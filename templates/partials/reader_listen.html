@@ -94,7 +94,7 @@
 <div id="listen-feedback"
      role="status"
      aria-live="polite"
-     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg"></div>
+     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg cursor-pointer"></div>
 
 <style>
 .hidden {
@@ -408,14 +408,23 @@
     return list;
   }
 
-  function showFeedback(msg) {
+  function showFeedback(msg, persistent = false) {
     if (!feedback) return;
+    clearTimeout(feedbackTimer);
     feedback.textContent = msg;
     feedback.classList.remove('hidden');
+    if (!persistent) {
+      feedbackTimer = setTimeout(() => {
+        feedback.classList.add('hidden');
+      }, 3000);
+    }
+  }
+
+  function hideFeedback() {
+    if (!feedback) return;
     clearTimeout(feedbackTimer);
-    feedbackTimer = setTimeout(() => {
-      feedback.classList.add('hidden');
-    }, 3000);
+    feedback.classList.add('hidden');
+    feedback.textContent = '';
   }
 
   function getTopVisibleUnitIndex() {
@@ -556,7 +565,7 @@
       if (isBlocked || failedBeforeStart) {
         isPlaying = false;
         updatePlayPauseBtn();
-        showFeedback('Tap play to start');
+        showFeedback('Tap play to start', true);
         if ('mediaSession' in navigator) {
           navigator.mediaSession.playbackState = 'paused';
         }
@@ -620,9 +629,7 @@
       navigator.mediaSession.playbackState = 'playing';
     }
 
-    if (feedback) {
-      feedback.classList.add('hidden');
-    }
+    hideFeedback();
     if (currentIndex >= units.length) {
       const savedPos = storageGet(storageKeyPos);
       if (savedPos !== null) {
@@ -689,6 +696,7 @@
     cancelSpeech();
     updatePlayPauseBtn();
     clearHighlight();
+    hideFeedback();
     player.classList.add('hidden');
     listenBtn.setAttribute('aria-pressed', 'false');
     if ('mediaSession' in navigator) {
@@ -727,6 +735,10 @@
       dismiss();
     }
   });
+
+  if (feedback) {
+    feedback.addEventListener('click', hideFeedback);
+  }
 
   if (dismissBtn) {
     dismissBtn.addEventListener('click', dismiss);
