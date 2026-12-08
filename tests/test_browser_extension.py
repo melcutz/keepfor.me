@@ -1185,3 +1185,133 @@ await import({json.dumps(sidepanel_url)} + "?no_events=1");
     assert res.returncode == 0, (
         f"Sidepanel Node test failed:\n{res.stderr}\n{res.stdout}"
     )
+
+
+def test_sidepanel_js_oauth_and_permissions_mocked():
+    sidepanel_url = (EXT_DIR / "sidepanel.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const elements = new Map();
+function makeEl(id) {{
+  const listeners = {{}};
+  const classes = new Set();
+  const el = {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (c) => classes.has(c),
+    }},
+    addEventListener: (ev, fn) => {{
+      (listeners[ev] ||= []).push(fn);
+    }},
+    dispatch: async (ev, extra = {{}}) => {{
+      for (const fn of listeners[ev] || []) {{
+        await fn({{ preventDefault: () => {{}}, ...extra }});
+      }}
+    }},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild: () => {{}},
+  }};
+  elements.set(id, el);
+  return el;
+}}
+
+for (const id of [
+  "tabs-list", "tabs-count", "tabs-filter", "tabs-all", "tabs-none",
+  "tabs-save", "tabs-prog", "tabs-err", "tabs-tags",
+  "scope-win", "scope-all",
+  "hist-list", "hist-save", "hist-prog", "hist-err", "hist-tags",
+  "hist-range", "hist-max", "hist-q", "hist-go",
+  "s-q", "s-go", "s-list",
+  "tab-tabs", "tab-history", "tab-search",
+]) {{
+  makeEl(id);
+}}
+
+let mcpCalls = [];
+globalThis.window = {{}};
+globalThis.document = {{
+  getElementById: (id) => elements.get(id) || null,
+  querySelectorAll: () => [],
+  createElement: () => ({{ style: {{}} }}),
+}};
+
+globalThis.chrome = {{
+  tabs: {{
+    query: async () => [{{ url: "https://example.com/one", title: "One" }}],
+  }},
+  storage: {{
+    local: {{
+      get: (keys, cb) => {{
+        cb({{
+          kfmOAuth: {{
+            server: "https://app.keepfor.me",
+            accessToken: "mock-oauth-token",
+          }},
+        }});
+      }},
+    }},
+    sync: {{
+      get: (keys, cb) => cb({{}}),
+    }},
+  }},
+  permissions: {{
+    contains: async () => true,
+    request: async () => true,
+  }},
+  history: {{ search: async () => [] }},
+}};
+
+globalThis.fetch = async (url, init) => {{
+  mcpCalls.push({{ url: String(url), body: JSON.parse(init?.body || "{{}}") }});
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    json: async () => ({{
+      jsonrpc: "2.0",
+      id: 1,
+      result: {{
+        content: [
+          {{
+            type: "text",
+            text: JSON.stringify({{ is_new: true, url: "https://example.com/one" }}),
+          }},
+        ],
+      }},
+    }}),
+  }};
+}};
+
+await import({json.dumps(sidepanel_url)} + "?test_oauth=1");
+await new Promise((r) => setTimeout(r, 20));
+
+// 1. Search tab in OAuth mode alerts user to configure PAT
+elements.get("s-q").value = "test";
+await elements.get("s-go").dispatch("click");
+assert.match(elements.get("s-list").innerHTML, /Personal Access Token/i);
+
+// 2. Tab save in OAuth mode calls /api/mcp save_url
+elements.get("tabs-list").querySelectorAll = () => [
+  {{ checked: true, _row: {{ url: "https://example.com/one" }}, closest: () => null }}
+];
+await elements.get("tabs-save").dispatch("click");
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(mcpCalls.length, 1);
+assert.match(mcpCalls[0].url, /\\/api\\/mcp$/);
+assert.equal(mcpCalls[0].body.params.name, "save_url");
+assert.equal(mcpCalls[0].body.params.arguments.url, "https://example.com/one");
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Sidepanel OAuth test failed:\n{res.stderr}\n{res.stdout}"
+    )
