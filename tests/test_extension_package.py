@@ -327,14 +327,19 @@ def test_no_inline_event_handlers_or_javascript_urls():
 
 
 def test_auth_node_unit_tests():
-    """Run Node unit test suite for auth module and assert clean zero exit."""
-    test_path = REPO_ROOT / "browser-extension" / "test" / "auth.test.mjs"
-    assert test_path.exists(), f"Auth test file missing: {test_path}"
+    """Run Node unit test suite for all extension tests and assert zero exit."""
+    test_dir = REPO_ROOT / "browser-extension" / "test"
+    test_files = sorted(str(p) for p in test_dir.glob("*.test.mjs"))
+    assert test_files, f"No node test files found in {test_dir}"
 
     res = subprocess.run(
-        ["node", "--test", str(test_path)],
+        ["node", "--test", *test_files],
         capture_output=True,
         text=True,
     )
     assert res.returncode == 0, f"Node tests failed:\n{res.stdout}\n{res.stderr}"
-    assert "pass 12" in res.stdout or "ok " in res.stdout
+    # Verify at least one test ran without relying on reporter specifics
+    combined = res.stdout + res.stderr
+    assert "✔" in combined or "pass" in combined or "ok " in combined, (
+        f"Expected test success indicators in output:\n{combined}"
+    )

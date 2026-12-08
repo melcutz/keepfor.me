@@ -6,11 +6,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
+const backgroundMessageListeners = [];
 let currentChrome = {
   runtime: {
     onInstalled: { addListener: () => {} },
     onStartup: { addListener: () => {} },
-    onMessage: { addListener: () => {} },
+    onMessage: {
+      addListener: (fn) => {
+        backgroundMessageListeners.push(fn);
+      },
+    },
   },
   contextMenus: {
     create: () => {},
@@ -171,7 +176,6 @@ function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSend
 function createBackgroundContext(initialLocal = {}, initialSync = {}) {
   const localStore = { ...initialLocal };
   const syncStore = { ...initialSync };
-  const listeners = [];
   let webAuthFlowFn = async () => "https://ext-id.chromiumapp.org/?code=test-code&state=test-state";
 
   const chromeMock = {
@@ -179,7 +183,7 @@ function createBackgroundContext(initialLocal = {}, initialSync = {}) {
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} },
       onMessage: {
-        addListener: (fn) => listeners.push(fn),
+        addListener: (fn) => backgroundMessageListeners.push(fn),
       },
     },
     contextMenus: {
@@ -235,15 +239,11 @@ function createBackgroundContext(initialLocal = {}, initialSync = {}) {
     localStore,
     syncStore,
     setWebAuthFlow: (fn) => { webAuthFlowFn = fn; },
-    sendMessage: async (msg) => {
-      let response = null;
-      for (const fn of listeners) {
-        fn(msg, {}, (r) => { response = r; });
+    sendMessage: (msg) => new Promise((resolve) => {
+      for (const fn of backgroundMessageListeners) {
+        fn(msg, {}, (r) => { resolve(r); });
       }
-      // Wait a tick for async handler
-      await new Promise((r) => setTimeout(r, 50));
-      return response;
-    },
+    }),
   };
 }
 
@@ -252,18 +252,16 @@ test("failed sign-in flow persists error and removes pending draft", async () =>
     kfmPendingSave: { url: "https://example.com/draft", autoSave: true, attemptId: "att_fail" },
   });
 
-  // Test failure logic directly simulating what background does on error
-  const extApi = ctx.chromeMock;
   const errMsg = "Cross-origin request blocked";
-  await extApi.storage.local.set({
-    kfmSignInResult: {
-      ok: false,
-      error: errMsg,
-      at: Date.now(),
-    },
+  ctx.setWebAuthFlow(async () => {
+    throw new Error(errMsg);
   });
-  await extApi.storage.local.remove(["kfmPendingSave"]);
 
+  const resp = await ctx.sendMessage({ type: "kfm-signin", attemptId: "att_fail" });
+
+  assert.strictEqual(resp.ok, false);
+  assert.strictEqual(resp.error, errMsg);
+  assert.strictEqual(resp.attemptId, "att_fail");
   assert.strictEqual(ctx.localStore.kfmSignInResult.ok, false);
   assert.strictEqual(ctx.localStore.kfmSignInResult.error, errMsg);
   assert.strictEqual(ctx.localStore.kfmPendingSave, undefined);
@@ -274,20 +272,96 @@ test("cancelled sign-in flow persists error and removes pending draft", async ()
     kfmPendingSave: { url: "https://example.com/draft2", autoSave: true, attemptId: "att_cancel" },
   });
 
-  const extApi = ctx.chromeMock;
   const errMsg = "Authorization was cancelled or failed";
-  await extApi.storage.local.set({
-    kfmSignInResult: {
-      ok: false,
-      error: errMsg,
-      at: Date.now(),
-    },
+  ctx.setWebAuthFlow(async () => {
+    throw new Error(errMsg);
   });
-  await extApi.storage.local.remove(["kfmPendingSave"]);
 
+  const resp = await ctx.sendMessage({ type: "kfm-signin", attemptId: "att_cancel" });
+
+  assert.strictEqual(resp.ok, false);
+  assert.strictEqual(resp.error, errMsg);
+  assert.strictEqual(resp.attemptId, "att_cancel");
   assert.strictEqual(ctx.localStore.kfmSignInResult.ok, false);
   assert.strictEqual(ctx.localStore.kfmSignInResult.error, errMsg);
   assert.strictEqual(ctx.localStore.kfmPendingSave, undefined);
+});
+
+test("successful sign-in with fresh draft saves once", async () => {
+  const originalFetch = globalThis.fetch;
+  let saveCalls = 0;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: "mock-access-token",
+          refresh_token: "mock-refresh-token",
+          expires_in: 3600,
+          sub: "user@example.com",
+        }),
+      };
+    }
+    if (String(url).includes("/api/mcp") || String(url).includes("/api/save")) {
+      saveCalls++;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ is_new: true }) }],
+          },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const ctx = createBackgroundContext({
+      kfmPendingSave: {
+        url: "https://example.com/fresh-save",
+        attemptId: "att_succ",
+        createdAt: Date.now(),
+        autoSave: true,
+      },
+    });
+
+    ctx.setWebAuthFlow(async ({ url }) => {
+      const parsed = new URL(url);
+      const state = parsed.searchParams.get("state");
+      return `https://ext-id.chromiumapp.org/?code=mock-code&state=${state}`;
+    });
+
+    // Send signin through the background message handler
+    const resp = await ctx.sendMessage({ type: "kfm-signin", attemptId: "att_succ" });
+    assert.strictEqual(resp.ok, true);
+    assert.strictEqual(resp.user, "user@example.com");
+
+    // The draft in storage is fresh and ready for popup auto-save
+    const popupHarness = createPopupHarness({
+      localStore: ctx.localStore,
+      fetchImpl: globalThis.fetch,
+      onSendMessage: async (msg, cb) => {
+        const r = await ctx.sendMessage(msg);
+        cb(r);
+      },
+    });
+
+    await popupHarness.ready();
+    // Simulate clicking sign-in in popup with attemptId att_succ
+    popupHarness.sandbox.activeAttemptId = "att_succ";
+    await popupHarness.elements.get("signin-btn").click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.strictEqual(saveCalls, 1, "save should be invoked exactly once after signin");
+    assert.strictEqual(ctx.localStore.kfmPendingSave, undefined, "pending save draft must be cleared");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("isDraftFresh treats missing or non-numeric createdAt as stale and recent as fresh", () => {
