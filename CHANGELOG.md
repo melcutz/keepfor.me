@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Store-ready browser extension for Chrome Web Store and Mozilla Add-ons** (GitHub issue #175):
+  - One-click OAuth 2.1 PKCE sign-in with automatic token exchange, transparent token refresh, and persisted sign-in error recovery.
+  - One-click MCP `save_url` and side panel `search_library` integration for OAuth users, with self-hosted Personal Access Token (PAT) fallback.
+  - Local-only credential storage in `chrome.storage.local` with automatic migration from legacy sync storage.
+  - Store-ready MV3 manifest with scoped permissions (`activeTab`, `storage`, `contextMenus`, `identity`, and Chrome `sidePanel`), runtime `optional_permissions` (`tabs`, `history`), and restricted `host_permissions` (`https://app.keepfor.me/*`).
+  - Stable Chrome extension ID key derivation and deterministic builds for Chrome and Firefox with automated manifest, CSP, and security checks.
+  - Complete store listing assets and privacy disclosures in `browser-extension/store/` with Playwright screenshot generator (`scripts/make_store_screenshots.py`).
 - **Opt-in CSRF exemptions for OAuth public-client endpoints** (GitHub issue #175):
   - `SecurityHeadersMiddleware` and `create_app` accept `csrf_exempt_paths` to allow cross-origin mutating requests with session cookies on specific public endpoints that never authenticate with the session cookie (RFC 7591, RFC 6749, RFC 7009).
   - Exact-path matching only; default remains empty so core behavior is unchanged.
@@ -58,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tenant-scoped: users only see and manage their own highlights
 
 ### Fixed
+- **Browser extension auth-error banner dismiss and auto-clear** (GitHub issue #175): added a keyboard-accessible dismiss button to the sign-in error banner and cleared it automatically on OAuth sign-in or PAT save.
 - **Exempt existing user tags from short-token and generic URL filtering** (GitHub issue #110):
   - A user's existing tags (e.g. `ai`, `ux`, `css`, `may`, `archive`) are exempt from short-token (<=2 chars) and generic/stopword rules when relevant to an item.
   - Hard-blocked tags (`www`, `http`, `https`, `com`, and pure-number tokens) are always excluded from suggestions, even if present in the user's existing tags.

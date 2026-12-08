@@ -1,0 +1,15 @@
+Keepfor is your personal read-it-later library. The official browser extension lets you save articles, documentation, blog posts, and links with a single click.
+
+Key Features:
+
+* One-Click Save: Quickly save the current tab to your Keepfor library.
+* Seamless OAuth: Sign in with one click via your Keepfor account without creating or managing manual tokens.
+* Tags and Organization: Add tags right from the popup before saving.
+* Full-Text Reader Extraction: Saved articles are automatically parsed on the server into clean, reader-friendly content.
+* Context Menu Integration: Right-click any link or page to save it instantly.
+* Keyboard Shortcut: Press Alt+S to open the save dialog immediately.
+* Self-Hosted Support: Seamlessly switch between the official cloud service (app.keepfor.me) and your own self-hosted Keepfor instance using a Personal Access Token (PAT).
+* Optional Side Panel: Browse open tabs and save them in batches (available in supported browsers).
+
+Privacy First:
+Keepfor does not track your browsing history, run analytics, display advertisements, or sell your data. Network communication occurs exclusively with your designated Keepfor server.

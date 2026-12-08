@@ -85,8 +85,27 @@ def test_popup_html_has_required_ids():
         "config-status",
         "toggle-config",
         "close-config",
+        "auth-error-banner",
+        "auth-error-msg",
+        "auth-error-retry",
+        "auth-error-dismiss",
     ]:
         assert f'id="{el_id}"' in html, f"popup.html missing #{el_id}"
+
+
+def test_popup_html_auth_error_banner_dismiss_button():
+    html = POPUP_HTML.read_text(encoding="utf-8")
+    match = re.search(
+        r'<div[^>]*id="auth-error-banner"[^>]*>.*?<button([^>]*id="auth-error-dismiss"[^>]*)>(.*?)</button>',
+        html,
+        re.DOTALL,
+    )
+    assert match, "popup.html missing #auth-error-dismiss inside #auth-error-banner"
+    attrs = match.group(1)
+    label = match.group(2).strip()
+    assert 'aria-label="Dismiss"' in attrs
+    assert 'type="button"' in attrs
+    assert label in {"\u00d7", "x", "X", "&times;", "&#215;"}
 
 
 def test_popup_js_save_contract():
@@ -567,8 +586,18 @@ def test_extension_js_syntax_slice1():
 
 def test_manifest_custom_host_and_optional_permissions():
     data = json.loads(MANIFEST.read_text())
-    assert "https://*.keepfor.me/*" in data["host_permissions"]
+    assert data["host_permissions"] == ["https://app.keepfor.me/*"]
     assert data.get("optional_host_permissions") == ["https://*/*", "http://*/*"]
+    assert set(data["permissions"]) == {
+        "activeTab",
+        "storage",
+        "contextMenus",
+        "identity",
+        "sidePanel",
+    }
+    assert set(data["optional_permissions"]) == {"tabs", "history"}
+    assert data["version"] == "0.3.0"
+    assert data["homepage_url"] == "https://keepfor.me"
 
 
 def test_popup_html_pat_is_masked():
@@ -719,9 +748,16 @@ function makeHarness({{
             cb(out);
           }},
           set: (obj, cb) => {{ Object.assign(store, obj); if (cb) cb(); }},
+          remove: (_keys, cb) => {{ if (cb) cb(); }},
         }},
         local: {{
-          get: (_keys, cb) => cb({{}}),
+          get: (keys, cb) => {{
+            const out = {{}};
+            for (const k of keys) out[k] = store[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(store, obj); if (cb) cb(); }},
+          remove: (_keys, cb) => {{ if (cb) cb(); }},
         }},
       }},
       windows: {{ WINDOW_ID_CURRENT: -2 }},
@@ -839,58 +875,56 @@ function makeHarness({{
 
 
 def test_background_js_context_menu_and_error_badge_mocked():
-    bg_js_path = json.dumps(str(EXT_DIR / "background.js"))
+    bg_js_path = json.dumps((EXT_DIR / "background.js").as_uri())
     script = f"""
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 
-const bgCode = fs.readFileSync({bg_js_path}, "utf8");
 const createdMenus = [];
 const badgeTexts = [];
 const badgeColors = [];
 const localWrites = [];
 let onClickedFn = null;
 let onInstalledFn = null;
+let onMessageFn = null;
 
-const sandbox = {{
-  console,
-  Date,
-  setTimeout: () => 1,
-  clearTimeout: () => {{}},
-  fetch: async () => ({{
-    ok: false,
-    status: 403,
-    text: async () => JSON.stringify({{ detail: "This token is read-only." }}),
-  }}),
-  chrome: {{
-    runtime: {{
-      onInstalled: {{ addListener: (fn) => {{ onInstalledFn = fn; }} }},
-      onMessage: {{ addListener: () => {{}} }},
+globalThis.fetch = async () => ({{
+  ok: false,
+  status: 403,
+  text: async () => JSON.stringify({{ detail: "This token is read-only." }}),
+}});
+
+globalThis.chrome = {{
+  runtime: {{
+    onInstalled: {{ addListener: (fn) => {{ onInstalledFn = fn; }} }},
+    onMessage: {{ addListener: (fn) => {{ onMessageFn = fn; }} }},
+  }},
+  contextMenus: {{
+    create: (opts) => createdMenus.push(opts),
+    onClicked: {{ addListener: (fn) => {{ onClickedFn = fn; }} }},
+  }},
+  action: {{
+    setBadgeText: (v) => badgeTexts.push(v.text),
+    setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
+  }},
+  storage: {{
+    sync: {{
+      get: async () => ({{
+        workerUrl: "https://app.keepfor.me",
+        patToken: "kfm_live_ro",
+      }}),
     }},
-    contextMenus: {{
-      create: (opts) => createdMenus.push(opts),
-      onClicked: {{ addListener: (fn) => {{ onClickedFn = fn; }} }},
-    }},
-    action: {{
-      setBadgeText: (v) => badgeTexts.push(v.text),
-      setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
-    }},
-    storage: {{
-      sync: {{
-        get: async () => ({{
-          workerUrl: "https://app.keepfor.me",
-          patToken: "kfm_live_ro",
-        }}),
-      }},
-      local: {{
-        set: async (obj) => localWrites.push(obj),
-      }},
+    local: {{
+      get: async () => ({{
+        workerUrl: "https://app.keepfor.me",
+        patToken: "kfm_live_ro",
+      }}),
+      set: async (obj) => localWrites.push(obj),
+      remove: async () => {{}},
     }},
   }},
 }};
 
-vm.runInNewContext(bgCode, sandbox);
+await import({bg_js_path});
 onInstalledFn();
 
 const pageMenu = createdMenus.find((m) => m.id === "kfm-save-page");
@@ -918,6 +952,104 @@ assert.equal(localWrites.at(-1).kfmLast.error, "Error 403: This token is read-on
     res = _run_node(script, module=True)
     assert res.returncode == 0, (
         f"Background Node test failed:\n{res.stderr}\n{res.stdout}"
+    )
+
+
+def test_background_js_message_handlers_mocked():
+    bg_js_path = json.dumps((EXT_DIR / "background.js").as_uri())
+    script = f"""
+import assert from "node:assert/strict";
+
+let onMessageFn = null;
+const localStore = {{}};
+const syncStore = {{}};
+
+globalThis.fetch = async () => ({{
+  ok: true,
+  status: 200,
+  text: async () => "",
+  json: async () => ({{}}),
+}});
+
+globalThis.chrome = {{
+  runtime: {{
+    onInstalled: {{ addListener: () => {{}} }},
+    onMessage: {{ addListener: (fn) => {{ onMessageFn = fn; }} }},
+  }},
+  contextMenus: {{
+    create: () => {{}},
+    onClicked: {{ addListener: () => {{}} }},
+  }},
+  action: {{
+    setBadgeText: () => {{}},
+    setBadgeBackgroundColor: () => {{}},
+  }},
+  storage: {{
+    sync: {{
+      get: (keys, cb) => {{
+        const out = {{}};
+        for (const k of keys) if (k in syncStore) out[k] = syncStore[k];
+        if (cb) cb(out);
+        return Promise.resolve(out);
+      }},
+    }},
+    local: {{
+      get: (keys, cb) => {{
+        const out = {{}};
+        for (const k of keys) if (k in localStore) out[k] = localStore[k];
+        if (cb) cb(out);
+        return Promise.resolve(out);
+      }},
+      set: (obj, cb) => {{
+        Object.assign(localStore, obj);
+        if (cb) cb();
+        return Promise.resolve();
+      }},
+      remove: (keys, cb) => {{
+        for (const k of (Array.isArray(keys) ? keys : [keys])) delete localStore[k];
+        if (cb) cb();
+        return Promise.resolve();
+      }},
+    }},
+  }},
+}};
+
+await import({bg_js_path});
+
+// Status with nothing configured
+let statusRes = null;
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "none");
+
+// Status with PAT configured
+localStore.workerUrl = "https://app.keepfor.me";
+localStore.patToken = "kfm_live_test";
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "pat");
+
+// Status with OAuth configured
+localStore.kfmOAuth = {{
+  server: "https://app.keepfor.me",
+  accessToken: "at-test",
+  user: "KeepforUser",
+}};
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "oauth");
+assert.equal(statusRes.user, "KeepforUser");
+
+// Signout clears OAuth storage
+let signoutRes = null;
+onMessageFn({{ type: "kfm-signout" }}, {{}}, (r) => {{ signoutRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(signoutRes.ok, true);
+assert.equal(localStore.kfmOAuth, undefined);
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Background message handler test failed:\n{res.stderr}\n{res.stdout}"
     )
 
 
@@ -1017,7 +1149,7 @@ globalThis.chrome = {{
     onUpdated: {{ addListener: (fn) => tabListeners.onUpdated.push(fn) }},
   }},
   storage: {{
-    sync: {{
+    local: {{
       get: async () => ({{
         workerUrl: "https://app.keepfor.me/",
         patToken: "kfm_live_test",
@@ -1091,4 +1223,383 @@ await import({json.dumps(sidepanel_url)} + "?no_events=1");
     res = _run_node(script, module=True)
     assert res.returncode == 0, (
         f"Sidepanel Node test failed:\n{res.stderr}\n{res.stdout}"
+    )
+
+
+def test_sidepanel_js_oauth_and_permissions_mocked():
+    sidepanel_url = (EXT_DIR / "sidepanel.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+
+const elements = new Map();
+function makeEl(id) {{
+  const listeners = {{}};
+  const classes = new Set();
+  const el = {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    disabled: false,
+    style: {{}},
+    dataset: {{}},
+    classList: {{
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (c) => classes.has(c),
+    }},
+    addEventListener: (ev, fn) => {{
+      (listeners[ev] ||= []).push(fn);
+    }},
+    dispatch: async (ev, extra = {{}}) => {{
+      for (const fn of listeners[ev] || []) {{
+        await fn({{ preventDefault: () => {{}}, ...extra }});
+      }}
+    }},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild: () => {{}},
+  }};
+  elements.set(id, el);
+  return el;
+}}
+
+for (const id of [
+  "tabs-list", "tabs-count", "tabs-filter", "tabs-all", "tabs-none",
+  "tabs-save", "tabs-prog", "tabs-err", "tabs-tags",
+  "scope-win", "scope-all",
+  "hist-list", "hist-save", "hist-prog", "hist-err", "hist-tags",
+  "hist-range", "hist-max", "hist-q", "hist-go",
+  "s-q", "s-go", "s-list",
+  "tab-tabs", "tab-history", "tab-search",
+]) {{
+  makeEl(id);
+}}
+
+let mcpCalls = [];
+globalThis.window = {{}};
+globalThis.document = {{
+  getElementById: (id) => elements.get(id) || null,
+  querySelectorAll: () => [],
+  createElement: () => ({{ style: {{}} }}),
+}};
+
+globalThis.chrome = {{
+  tabs: {{
+    query: async () => [{{ url: "https://example.com/one", title: "One" }}],
+  }},
+  storage: {{
+    local: {{
+      get: (keys, cb) => {{
+        cb({{
+          kfmOAuth: {{
+            server: "https://app.keepfor.me",
+            accessToken: "mock-oauth-token",
+          }},
+        }});
+      }},
+    }},
+    sync: {{
+      get: (keys, cb) => cb({{}}),
+    }},
+  }},
+  permissions: {{
+    contains: async () => true,
+    request: async () => true,
+  }},
+  history: {{ search: async () => [] }},
+}};
+
+globalThis.fetch = async (url, init) => {{
+  const parsedBody = JSON.parse(init?.body || "{{}}");
+  mcpCalls.push({{ url: String(url), body: parsedBody }});
+  const isSearch = parsedBody?.params?.name === "search_library";
+  const searchItems = [
+    {{ id: "item-1", title: "Item One", url: "https://example.com/one" }}
+  ];
+  const contentText = isSearch
+    ? JSON.stringify({{ items: searchItems }})
+    : JSON.stringify({{ is_new: true, url: "https://example.com/one" }});
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    text: async () =>
+      JSON.stringify({{
+        jsonrpc: "2.0",
+        id: 1,
+        result: {{
+          content: [
+            {{
+              type: "text",
+              text: contentText,
+            }},
+          ],
+        }},
+      }}),
+    json: async () => ({{
+      jsonrpc: "2.0",
+      id: 1,
+      result: {{
+        content: [
+          {{
+            type: "text",
+            text: contentText,
+          }},
+        ],
+      }},
+    }}),
+  }};
+}};
+
+await import({json.dumps(sidepanel_url)} + "?test_oauth=1");
+await new Promise((r) => setTimeout(r, 20));
+
+// 1. Search tab in OAuth mode uses MCP search_library
+elements.get("s-q").value = "test";
+await elements.get("s-go").dispatch("click");
+assert.equal(mcpCalls.length, 1);
+assert.match(mcpCalls[0].url, /\\/api\\/mcp$/);
+assert.equal(mcpCalls[0].body.params.name, "search_library");
+assert.equal(mcpCalls[0].body.params.arguments.query, "test");
+assert.match(elements.get("s-list").innerHTML, /Item One/i);
+
+// 2. Tab save in OAuth mode calls /api/mcp save_url
+elements.get("tabs-list").querySelectorAll = () => [
+  {{ checked: true, _row: {{ url: "https://example.com/one" }}, closest: () => null }}
+];
+await elements.get("tabs-save").dispatch("click");
+await new Promise((r) => setTimeout(r, 30));
+assert.equal(mcpCalls.length, 2);
+assert.match(mcpCalls[1].url, /\\/api\\/mcp$/);
+assert.equal(mcpCalls[1].body.params.name, "save_url");
+assert.equal(mcpCalls[1].body.params.arguments.url, "https://example.com/one");
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Sidepanel OAuth test failed:\n{res.stderr}\n{res.stdout}"
+    )
+
+
+def test_popup_js_oauth_refresh_and_draft_restore_mocked():
+    popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
+    script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const popupCode = fs.readFileSync({popup_js_path}, "utf8");
+
+function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
+  const elements = new Map();
+  const docListeners = {{}};
+  function makeEl(id) {{
+    const listeners = {{}};
+    const classes = new Set();
+    const el = {{
+      id,
+      value: "",
+      textContent: "",
+      disabled: false,
+      className: "",
+      style: {{}},
+      classList: {{
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      }},
+      addEventListener: (ev, fn) => {{
+        (listeners[ev] ||= []).push(fn);
+      }},
+      dispatch: async (ev) => {{
+        for (const fn of listeners[ev] || []) {{
+          await fn({{ preventDefault: () => {{}} }});
+        }}
+      }},
+      click: async () => {{
+        for (const fn of listeners["click"] || []) {{
+          await fn({{ preventDefault: () => {{}} }});
+        }}
+      }},
+    }};
+    elements.set(id, el);
+    return el;
+  }}
+
+  for (const id of [
+    "signin-view", "main-view", "config-view", "signin-btn", "signin-status",
+    "signin-self-hosted", "signout-btn", "user-display", "toggle-config",
+    "close-config", "url-input", "title-field-group", "title-input",
+    "tags-input", "save-btn", "status", "retry-actions", "retry-btn",
+    "reauth-btn", "worker-url", "pat-token", "save-config-btn",
+    "config-status", "config-oauth-link", "open-library", "open-panel", "dupe",
+  ]) {{
+    makeEl(id);
+  }}
+
+  const fetchCalls = [];
+  const sandbox = {{
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Map,
+    setTimeout: () => 0,
+    clearTimeout: () => {{}},
+    window: {{ close: () => {{}} }},
+    document: {{
+      getElementById: (id) => elements.get(id) || null,
+      addEventListener: (ev, fn) => {{ (docListeners[ev] ||= []).push(fn); }},
+    }},
+    fetch: async (url, init) => {{
+      fetchCalls.push({{
+        url: String(url),
+        method: init?.method || "GET",
+        headers: init?.headers || {{}},
+        body: init?.body,
+      }});
+      return fetchImpl(String(url), init);
+    }},
+    chrome: {{
+      tabs: {{
+        query: (_q, cb) => cb([{{ url: "https://example.com/page", title: "Page" }}]),
+        create: () => {{}},
+      }},
+      permissions: {{ request: async () => true }},
+      storage: {{
+        sync: {{
+          get: (_k, cb) => cb({{}}),
+          set: (_o, cb) => {{ if (cb) cb(); }},
+        }},
+        local: {{
+          get: (keys, cb) => {{
+            const out = {{}};
+            for (const k of keys) out[k] = localStore[k];
+            cb(out);
+          }},
+          set: (obj, cb) => {{ Object.assign(localStore, obj); if (cb) cb(); }},
+          remove: (keys, cb) => {{
+            for (const k of keys) delete localStore[k];
+            if (cb) cb();
+          }},
+        }},
+      }},
+      windows: {{ WINDOW_ID_CURRENT: -2 }},
+      sidePanel: {{ open: async () => {{}} }},
+      runtime: {{ sendMessage: () => {{}} }},
+    }},
+  }};
+
+  vm.runInNewContext(popupCode, sandbox);
+  return {{
+    elements,
+    fetchCalls,
+    localStore,
+    ready: async () => {{
+      for (const fn of docListeners["DOMContentLoaded"] || []) await fn();
+    }},
+  }};
+}}
+
+// 1. Draft restoration + 401 refresh and transparent retry on save
+{{
+  let mcpCount = 0;
+  const localStore = {{
+    kfmOAuth: {{
+      server: "https://app.keepfor.me",
+      clientId: "cid-popup",
+      accessToken: "expired-at",
+      refreshToken: "valid-rt",
+      expiresAt: Date.now() + 3600000,
+      user: "KeepforUser",
+    }},
+    kfmPendingSave: {{
+      url: "https://example.com/saved-draft",
+      title: "Draft Title",
+      tags: "tagA, tagB",
+      createdAt: Date.now(),
+      autoSave: true,
+    }},
+  }};
+  const h = makeOAuthHarness({{
+    localStore,
+    fetchImpl: async (url) => {{
+      if (url.endsWith("/api/mcp")) {{
+        mcpCount += 1;
+        if (mcpCount === 1) {{
+          return {{ ok: false, status: 401, text: async () => "Unauthorized" }};
+        }}
+        return {{
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({{
+              jsonrpc: "2.0",
+              id: 1,
+              result: {{
+                content: [{{ type: "text", text: JSON.stringify({{ is_new: true }}) }}],
+              }},
+            }}),
+        }};
+      }}
+      if (url.endsWith("/oauth/token")) {{
+        return {{
+          ok: true,
+          status: 200,
+          json: async () => ({{
+            access_token: "refreshed-at",
+            refresh_token: "new-rt",
+            expires_in: 3600,
+          }}),
+        }};
+      }}
+      throw new Error("Unexpected URL: " + url);
+    }},
+  }});
+  await h.ready();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.elements.get("user-display").textContent, "Signed in as KeepforUser");
+  assert.equal(h.elements.get("tags-input").value, "tagA, tagB");
+  assert.equal(h.fetchCalls.length, 3);
+  assert.equal(h.fetchCalls[0].headers["Authorization"], "Bearer expired-at");
+  assert.match(h.fetchCalls[1].url, /\\/oauth\\/token$/);
+  assert.equal(h.fetchCalls[2].headers["Authorization"], "Bearer refreshed-at");
+  assert.equal(h.elements.get("status").textContent, "Saved & Queued!");
+  assert.equal(h.localStore.kfmOAuth.accessToken, "refreshed-at");
+}}
+
+// 2. When 401 refresh also fails, shows 'Signed out, sign in again' with Sign in button
+{{
+  const localStore = {{
+    kfmOAuth: {{
+      server: "https://app.keepfor.me",
+      clientId: "cid-popup",
+      accessToken: "expired-at",
+      refreshToken: "revoked-rt",
+      expiresAt: Date.now() + 3600000,
+      user: "KeepforUser",
+    }},
+  }};
+  const h = makeOAuthHarness({{
+    localStore,
+    fetchImpl: async () => ({{
+      ok: false,
+      status: 401,
+      text: async () => "Unauthorized",
+    }}),
+  }});
+  await h.ready();
+  await h.elements.get("save-btn").dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.elements.get("status").textContent, "Signed out, sign in again");
+  assert.equal(h.elements.get("reauth-btn").style.display, "inline-flex");
+  assert.equal(h.localStore.kfmOAuth, undefined);
+  assert.equal(h.localStore.kfmPendingSave.autoSave, true);
+}}
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Popup OAuth refresh test failed:\n{res.stderr}\n{res.stdout}"
     )

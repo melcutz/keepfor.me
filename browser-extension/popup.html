@@ -78,6 +78,14 @@
       transition: opacity 0.15s, color 0.15s;
     }
     .gear:hover { opacity: 1; color: var(--text); }
+    .user-badge {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     label {
       font-size: 10px;
       text-transform: uppercase;
@@ -130,15 +138,39 @@
     .btn:hover { background: var(--accent-hover); }
     .btn:active { transform: scale(0.99); }
     .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-secondary {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover {
+      background: var(--card-bg);
+      color: var(--text);
+    }
     .status {
       margin-top: 10px;
       font-size: 12px;
       text-align: center;
       font-weight: 500;
       min-height: 18px;
+      word-break: break-word;
     }
     .status.success { color: var(--brand-accent); }
     .status.error { color: #dc2626; }
+    .retry-actions {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .retry-actions.active { display: flex; }
+    .btn-small {
+      width: auto;
+      margin-top: 0;
+      padding: 5px 12px;
+      font-size: 12px;
+    }
     .ext-links {
       display: flex;
       align-items: center;
@@ -158,27 +190,89 @@
       transition: color 0.15s;
     }
     .ext-links a:hover { color: var(--text); }
+    .auth-error-banner {
+      position: relative;
+      padding: 8px 28px;
+      border: 1px solid rgba(220, 38, 38, 0.25);
+      border-radius: 6px;
+      background: var(--card-bg);
+    }
+    .auth-error-dismiss {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      padding: 2px 6px;
+      cursor: pointer;
+      border-radius: 4px;
+    }
+    .auth-error-dismiss:hover { color: var(--text); }
+    .auth-error-dismiss:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
     .config-view { display: none; }
     .config-view.active { display: block; }
+    .signin-view { display: none; }
+    .signin-view.active { display: block; }
     .main-view.hidden { display: none; }
   </style>
 </head>
 <body>
+  <div id="auth-error-banner" class="status error auth-error-banner" style="display: none; margin-bottom: 12px; text-align: center;">
+    <button id="auth-error-dismiss" class="auth-error-dismiss" type="button" aria-label="Dismiss" title="Dismiss">×</button>
+    <span id="auth-error-msg"></span>
+    <div style="margin-top: 6px;">
+      <button id="auth-error-retry" class="btn btn-secondary btn-small" type="button" style="display: inline-flex;">Sign in</button>
+    </div>
+  </div>
+
+  <div id="signin-view" class="signin-view">
+    <h2>
+      <span class="brand-title">
+        <svg width="16" height="16" viewBox="0 0 44 44" aria-hidden="true"><defs><linearGradient id="kfm-pop-si" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient></defs><rect x="2" y="2" width="40" height="40" rx="11" fill="url(#kfm-pop-si)"/><path d="M17 11h10v16l-5-3.8-5 3.8z" fill="#fff"/></svg>
+        <span>Keepfor.me</span>
+      </span>
+    </h2>
+    <p style="font-size: 13px; color: var(--muted); margin: 12px 0 16px; line-height: 1.4;">
+      Save pages and articles to your personal library with one click.
+    </p>
+    <button id="signin-btn" class="btn">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+      <span>Sign in to Keepfor</span>
+    </button>
+    <div id="signin-status" class="status"></div>
+    <div style="margin-top: 14px; text-align: center;">
+      <a href="#" id="signin-self-hosted" style="font-size: 11px; color: var(--muted); text-decoration: none;">Self-hosted? Change server</a>
+    </div>
+  </div>
+
   <div id="main-view" class="main-view">
     <h2>
       <span class="brand-title">
         <svg width="16" height="16" viewBox="0 0 44 44" aria-hidden="true"><defs><linearGradient id="kfm-pop" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient></defs><rect x="2" y="2" width="40" height="40" rx="11" fill="url(#kfm-pop)"/><path d="M17 11h10v16l-5-3.8-5 3.8z" fill="#fff"/></svg>
         <span>Keepfor.me</span>
       </span>
-      <a href="#" id="toggle-config" class="gear" title="Settings" aria-label="Settings">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      </a>
+      <span style="display: inline-flex; align-items: center; gap: 4px;">
+        <a href="#" id="signout-btn" class="gear" title="Sign out" aria-label="Sign out" style="font-size: 11px; text-decoration: none; display: none;">Sign out</a>
+        <a href="#" id="toggle-config" class="gear" title="Settings" aria-label="Settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </a>
+      </span>
     </h2>
+    <div id="user-display" class="user-badge" style="display: none;"></div>
+
     <label>URL</label>
     <input type="text" id="url-input" readonly />
     
-    <label>Title</label>
-    <input type="text" id="title-input" />
+    <div id="title-field-group">
+      <label>Title</label>
+      <input type="text" id="title-input" />
+    </div>
     
     <label>Tags (comma separated)</label>
     <input type="text" id="tags-input" placeholder="tech, ai, reading" />
@@ -188,6 +282,10 @@
       <span>Save Link</span>
     </button>
     <div id="status" class="status"></div>
+    <div id="retry-actions" class="retry-actions">
+      <button id="retry-btn" class="btn btn-secondary btn-small">Retry</button>
+      <button id="reauth-btn" class="btn btn-small" style="display: none;">Sign in</button>
+    </div>
     <div id="ext-links" class="ext-links">
       <a href="#" id="open-library">
         <span>Open library</span>
@@ -203,7 +301,7 @@
 
   <div id="config-view" class="config-view">
     <h2>
-      <span>Settings</span>
+      <span>Self-hosted / manual setup</span>
       <a href="#" id="close-config" class="gear" title="Back" aria-label="Back">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
       </a>
@@ -219,8 +317,11 @@
       <span>Save Settings</span>
     </button>
     <div id="config-status" class="status"></div>
+    <div style="margin-top: 12px; text-align: center;">
+      <a href="#" id="config-oauth-link" style="font-size: 11px; color: var(--muted); text-decoration: none;">Use one-click sign-in instead</a>
+    </div>
   </div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>
