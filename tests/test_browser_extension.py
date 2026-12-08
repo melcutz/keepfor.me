@@ -1130,7 +1130,7 @@ globalThis.chrome = {{
     onUpdated: {{ addListener: (fn) => tabListeners.onUpdated.push(fn) }},
   }},
   storage: {{
-    sync: {{
+    local: {{
       get: async () => ({{
         workerUrl: "https://app.keepfor.me/",
         patToken: "kfm_live_test",
