@@ -34,6 +34,24 @@ function parseApiError(status, text) {
   return detail ? `Error ${status}: ${detail}` : `Error ${status}`;
 }
 
+function isDraftFresh(draft) {
+  return !!(
+    draft &&
+    typeof draft.createdAt === "number" &&
+    Number.isFinite(draft.createdAt) &&
+    Date.now() - draft.createdAt < 300000
+  );
+}
+
+function generateAttemptId() {
+  return "att_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.isDraftFresh = isDraftFresh;
+  globalThis.generateAttemptId = generateAttemptId;
+}
+
 function parseMcpResult(payload) {
   let data = payload;
   if (typeof data === "string") {
@@ -254,6 +272,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let currentAuthMode = "none";
   let activeServer = DEFAULT_SERVER;
+  let activeAttemptId = null;
 
   if (openPanelBtn && !chrome.sidePanel?.open) {
     openPanelBtn.style.display = "none";
@@ -295,9 +314,13 @@ document.addEventListener("DOMContentLoaded", () => {
   chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
     const draft = res?.kfmPendingSave;
     if (draft) {
-      if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
-      if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
-      if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
+      if (isDraftFresh(draft)) {
+        if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
+        if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
+        if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
+      } else {
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+      }
     }
   });
 
@@ -345,19 +368,21 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const draft = localRes?.kfmPendingSave;
-      const isDraftFresh = draft && (!draft.createdAt || Date.now() - draft.createdAt < 300000);
-      if (draft && isDraftFresh) {
+      if (draft && isDraftFresh(draft)) {
+        if (draft.attemptId) {
+          activeAttemptId = draft.attemptId;
+        }
         if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
         if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
         if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
-      } else if (draft && !isDraftFresh) {
+      } else if (draft) {
         chrome.storage?.local?.remove?.(["kfmPendingSave"]);
       }
 
       const oauth = localRes?.kfmOAuth;
       if (oauth?.accessToken) {
         applyAuthState("oauth", oauth.user, oauth.server);
-        if (draft?.autoSave && isDraftFresh) {
+        if (draft?.autoSave && isDraftFresh(draft)) {
           chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
             executeSave();
           });
@@ -434,7 +459,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    const currentAttemptId = "att_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+    const currentAttemptId = activeAttemptId || generateAttemptId();
+    activeAttemptId = currentAttemptId;
 
     chrome.storage?.local?.set?.({
       kfmPendingSave: {
@@ -454,13 +480,19 @@ document.addEventListener("DOMContentLoaded", () => {
         if (resp?.ok) {
           if (signinStatus) signinStatus.textContent = "";
           applyAuthState("oauth", resp.user, targetServer);
-          // Only auto-save if attempt matches
+          // Only auto-save if attempt matches and draft is fresh
           chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
             const currentDraft = res?.kfmPendingSave;
-            if (currentDraft && (!currentDraft.attemptId || currentDraft.attemptId === currentAttemptId)) {
+            if (
+              currentDraft &&
+              currentDraft.attemptId === currentAttemptId &&
+              isDraftFresh(currentDraft)
+            ) {
               chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
                 executeSave();
               });
+            } else if (currentDraft) {
+              chrome.storage?.local?.remove?.(["kfmPendingSave"]);
             }
           });
         } else {
@@ -471,6 +503,7 @@ document.addEventListener("DOMContentLoaded", () => {
           // Clear draft on failure
           chrome.storage?.local?.remove?.(["kfmPendingSave"]);
         }
+        activeAttemptId = null;
       }
     );
   });
@@ -644,8 +677,13 @@ document.addEventListener("DOMContentLoaded", () => {
           setTimeout(() => window.close(), 2500);
         } catch (err) {
           if (err.status === 401 || err.message === "Signed out, sign in again") {
+            if (!activeAttemptId) {
+              activeAttemptId = generateAttemptId();
+            }
             chrome.storage?.local?.set?.({
               kfmPendingSave: {
+                attemptId: activeAttemptId,
+                createdAt: Date.now(),
                 url: rawUrl,
                 title: titleInput ? titleInput.value : "",
                 tags: tagsInput ? tagsInput.value : "",

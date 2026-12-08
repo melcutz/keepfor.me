@@ -3,6 +3,138 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const popupCode = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+
+function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSendMessage } = {}) {
+  const elements = new Map();
+  function makeEl(id) {
+    if (elements.has(id)) return elements.get(id);
+    const listeners = {};
+    const classes = new Set();
+    const el = {
+      id,
+      value: "",
+      textContent: "",
+      disabled: false,
+      className: "",
+      style: {},
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: (ev, fn) => {
+        (listeners[ev] ||= []).push(fn);
+      },
+      click: async () => {
+        for (const fn of listeners["click"] || []) {
+          await fn({ preventDefault: () => {} });
+        }
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners[ev] || []) {
+          await fn({ preventDefault: () => {} });
+        }
+      },
+    };
+    elements.set(id, el);
+    return el;
+  }
+
+  const docListeners = {};
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Number,
+    Map,
+    setTimeout: (fn) => {
+      if (typeof fn === "function") setTimeout(fn, 0);
+      return 0;
+    },
+    clearTimeout: () => {},
+    window: { close: () => {} },
+    document: {
+      getElementById: (id) => makeEl(id),
+      addEventListener: (ev, fn) => {
+        (docListeners[ev] ||= []).push(fn);
+      },
+    },
+    fetch: fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({}) })),
+    chrome: {
+      tabs: {
+        query: (_q, cb) => cb([{ url: "https://example.com/current", title: "Current Page" }]),
+        create: () => {},
+      },
+      storage: {
+        local: {
+          get: (keys, cb) => {
+            const out = {};
+            for (const k of keys) {
+              if (k in localStore) out[k] = localStore[k];
+            }
+            cb ? cb(out) : Promise.resolve(out);
+          },
+          set: (obj, cb) => {
+            Object.assign(localStore, obj);
+            cb ? cb() : Promise.resolve();
+          },
+          remove: (keys, cb) => {
+            for (const k of keys) delete localStore[k];
+            cb ? cb() : Promise.resolve();
+          },
+        },
+        sync: {
+          get: (keys, cb) => {
+            const out = {};
+            for (const k of keys) {
+              if (k in syncStore) out[k] = syncStore[k];
+            }
+            cb ? cb(out) : Promise.resolve(out);
+          },
+          set: (obj, cb) => {
+            Object.assign(syncStore, obj);
+            cb ? cb() : Promise.resolve();
+          },
+          remove: (keys, cb) => {
+            for (const k of keys) delete syncStore[k];
+            cb ? cb() : Promise.resolve();
+          },
+        },
+      },
+      runtime: {
+        sendMessage: (msg, cb) => {
+          if (onSendMessage) {
+            onSendMessage(msg, cb);
+          } else if (cb) {
+            cb({ ok: true });
+          }
+        },
+      },
+      windows: { WINDOW_ID_CURRENT: -2 },
+      sidePanel: { open: async () => {} },
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(popupCode, sandbox);
+
+  return {
+    elements,
+    sandbox,
+    localStore,
+    syncStore,
+    ready: async () => {
+      for (const fn of docListeners["DOMContentLoaded"] || []) {
+        await fn();
+      }
+    },
+  };
+}
 
 // We create a mock environment to test background.js message handling and storage behavior.
 function createBackgroundContext(initialLocal = {}) {
@@ -124,34 +256,131 @@ test("cancelled sign-in flow persists error and removes pending draft", async ()
   assert.strictEqual(ctx.localStore.kfmPendingSave, undefined);
 });
 
-test("successful sign-in with fresh matching draft saves once; stale or foreign draft does not", () => {
-  const currentAttemptId = "att_current_123";
+test("isDraftFresh treats missing or non-numeric createdAt as stale and recent as fresh", () => {
+  const h = createPopupHarness();
+  assert.strictEqual(h.sandbox.isDraftFresh(null), false);
+  assert.strictEqual(h.sandbox.isDraftFresh({ url: "https://example.com" }), false);
+  assert.strictEqual(h.sandbox.isDraftFresh({ url: "https://example.com", createdAt: "recent" }), false);
+  assert.strictEqual(h.sandbox.isDraftFresh({ url: "https://example.com", createdAt: NaN }), false);
+  assert.strictEqual(h.sandbox.isDraftFresh({ url: "https://example.com", createdAt: Date.now() - 400000 }), false);
+  assert.strictEqual(h.sandbox.isDraftFresh({ url: "https://example.com", createdAt: Date.now() - 1000 }), true);
+});
 
-  // Case 1: Matching fresh draft
-  const draft1 = {
-    attemptId: currentAttemptId,
-    createdAt: Date.now() - 5000, // 5s ago
-    autoSave: true,
-  };
-  const isFresh1 = Date.now() - draft1.createdAt < 300000;
-  const shouldSave1 = isFresh1 && draft1.autoSave && draft1.attemptId === currentAttemptId;
-  assert.strictEqual(shouldSave1, true);
+test("popup 401 save path writes createdAt and attemptId", async () => {
+  const h = createPopupHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "expired-token",
+      },
+    },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      text: async () => "Unauthorized",
+    }),
+  });
+  await h.ready();
+  h.elements.get("url-input").value = "https://example.com/saveme";
+  await h.elements.get("save-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
 
-  // Case 2: Foreign draft (created by another attempt)
-  const draft2 = {
-    attemptId: "att_different_456",
-    createdAt: Date.now() - 5000,
-    autoSave: true,
-  };
-  const shouldSave2 = (Date.now() - draft2.createdAt < 300000) && draft2.autoSave && draft2.attemptId === currentAttemptId;
-  assert.strictEqual(shouldSave2, false);
+  assert.ok(h.localStore.kfmPendingSave, "kfmPendingSave should be written on 401");
+  assert.strictEqual(typeof h.localStore.kfmPendingSave.createdAt, "number");
+  assert.strictEqual(typeof h.localStore.kfmPendingSave.attemptId, "string");
+  assert.match(h.localStore.kfmPendingSave.attemptId, /^att_/);
+  assert.strictEqual(h.localStore.kfmPendingSave.autoSave, true);
+});
 
-  // Case 3: Stale draft (>5 min old)
-  const draft3 = {
-    attemptId: currentAttemptId,
-    createdAt: Date.now() - 400000, // > 6 min ago
-    autoSave: true,
-  };
-  const isFresh3 = Date.now() - draft3.createdAt < 300000;
-  assert.strictEqual(isFresh3, false);
+test("popup restore drops expired draft and leaves storage clean", async () => {
+  const h = createPopupHarness({
+    localStore: {
+      kfmPendingSave: {
+        url: "https://example.com/expired-draft",
+        title: "Expired Title",
+        createdAt: Date.now() - 400000,
+        autoSave: true,
+      },
+    },
+  });
+  await h.ready();
+  assert.notStrictEqual(h.elements.get("url-input").value, "https://example.com/expired-draft");
+  assert.strictEqual(h.localStore.kfmPendingSave, undefined);
+});
+
+test("popup sign-in success callback requires matching attemptId and ignores missing or foreign draft", async () => {
+  // Case A: Missing or foreign attemptId does not auto-save and gets removed
+  let saveCalled = false;
+  const hMismatched = createPopupHarness({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/mcp") || String(url).includes("/api/save")) {
+        saveCalled = true;
+      }
+      return { ok: true, status: 200, json: async () => ({ is_new: true }) };
+    },
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signin") {
+        hMismatched.localStore.kfmPendingSave = {
+          url: "https://example.com/foreign",
+          attemptId: "att_other_mismatch",
+          createdAt: Date.now(),
+          autoSave: true,
+        };
+        cb({ ok: true, user: "testuser" });
+      }
+    },
+  });
+  await hMismatched.ready();
+  await hMismatched.elements.get("signin-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(saveCalled, false, "save should not be called when draft attemptId is foreign");
+  assert.strictEqual(hMismatched.localStore.kfmPendingSave, undefined, "foreign draft should be removed");
+
+  // Case B: Matching attemptId with fresh draft auto-saves and removes pending draft
+  let matchSaved = false;
+  let sentAttemptId = null;
+  const hMatched = createPopupHarness({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/mcp") || String(url).includes("/api/save")) {
+        matchSaved = true;
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ is_new: true }) }],
+          },
+        }),
+      };
+    },
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signin") {
+        sentAttemptId = msg.attemptId;
+        hMatched.localStore.kfmOAuth = {
+          server: "https://app.keepfor.me",
+          accessToken: "mock-token",
+          user: "testuser",
+        };
+        hMatched.localStore.kfmPendingSave = {
+          url: "https://example.com/matched",
+          attemptId: msg.attemptId,
+          createdAt: Date.now(),
+          autoSave: true,
+        };
+        hMatched.elements.get("url-input").value = "https://example.com/matched";
+        cb({ ok: true, user: "testuser" });
+      }
+    },
+  });
+  await hMatched.ready();
+  await hMatched.elements.get("signin-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(sentAttemptId, "attemptId should be generated and sent");
+  assert.strictEqual(matchSaved, true, "save should be called when attemptId matches and draft is fresh");
+  assert.strictEqual(hMatched.localStore.kfmPendingSave, undefined, "fresh matching draft should be cleared after save");
 });

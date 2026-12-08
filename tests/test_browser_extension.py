@@ -1498,6 +1498,7 @@ function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
       url: "https://example.com/saved-draft",
       title: "Draft Title",
       tags: "tagA, tagB",
+      createdAt: Date.now(),
       autoSave: true,
     }},
   }};
