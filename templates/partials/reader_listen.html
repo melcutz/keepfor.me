@@ -94,7 +94,7 @@
 <div id="listen-feedback"
      role="status"
      aria-live="polite"
-     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg"></div>
+     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg cursor-pointer"></div>
 
 <style>
 .hidden {
@@ -190,6 +190,8 @@
   let headingTimer = null;
   let feedbackTimer = null;
   let availableVoices = [];
+  let retryCount = 0;
+  const MAX_RETRIES = 2;
 
   function storageGet(k) {
     try {
@@ -408,14 +410,23 @@
     return list;
   }
 
-  function showFeedback(msg) {
+  function showFeedback(msg, persistent = false) {
     if (!feedback) return;
+    clearTimeout(feedbackTimer);
     feedback.textContent = msg;
     feedback.classList.remove('hidden');
+    if (!persistent) {
+      feedbackTimer = setTimeout(() => {
+        feedback.classList.add('hidden');
+      }, 3000);
+    }
+  }
+
+  function hideFeedback() {
+    if (!feedback) return;
     clearTimeout(feedbackTimer);
-    feedbackTimer = setTimeout(() => {
-      feedback.classList.add('hidden');
-    }, 3000);
+    feedback.classList.add('hidden');
+    feedback.textContent = '';
   }
 
   function getTopVisibleUnitIndex() {
@@ -507,6 +518,7 @@
     const sentences = splitIntoSentences(unit.text);
 
     if (sentenceIdx >= sentences.length) {
+      retryCount = 0;
       if (unit.isHeading) {
         headingTimer = setTimeout(() => {
           if (token !== speechToken) return;
@@ -543,6 +555,7 @@
 
     utt.onend = function() {
       if (token !== speechToken) return;
+      retryCount = 0;
       speakCurrentUnit(sentenceIdx + 1);
     };
 
@@ -551,19 +564,32 @@
       if (e && (e.error === 'canceled' || e.error === 'interrupted')) return;
 
       const isBlocked = e && e.error === 'not-allowed';
-      const failedBeforeStart = !speechStarted && sentenceIdx === 0;
+      const failedBeforeStart = !speechStarted && sentenceIdx === 0 && retryCount === 0;
 
       if (isBlocked || failedBeforeStart) {
         isPlaying = false;
+        retryCount = 0;
         updatePlayPauseBtn();
-        showFeedback('Tap play to start');
+        showFeedback('Tap play to start', true);
         if ('mediaSession' in navigator) {
           navigator.mediaSession.playbackState = 'paused';
         }
         return;
       }
 
-      speakCurrentUnit(sentenceIdx + 1);
+      if (retryCount < MAX_RETRIES) {
+        retryCount++;
+        speakCurrentUnit(sentenceIdx);
+      } else {
+        isPlaying = false;
+        retryCount = 0;
+        cancelSpeech();
+        updatePlayPauseBtn();
+        showFeedback('Playback stopped. Tap play to continue', true);
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'paused';
+        }
+      }
     };
 
     try {
@@ -605,6 +631,7 @@
   }
 
   function play() {
+    retryCount = 0;
     if (!units.length) {
       units = extractUnits();
       if (!units.length) {
@@ -620,9 +647,7 @@
       navigator.mediaSession.playbackState = 'playing';
     }
 
-    if (feedback) {
-      feedback.classList.add('hidden');
-    }
+    hideFeedback();
     if (currentIndex >= units.length) {
       const savedPos = storageGet(storageKeyPos);
       if (savedPos !== null) {
@@ -646,6 +671,7 @@
   }
 
   function pause() {
+    retryCount = 0;
     isPlaying = false;
     updatePlayPauseBtn();
     if ('mediaSession' in navigator) {
@@ -668,6 +694,7 @@
 
   function prevParagraph() {
     if (currentIndex > 0) {
+      retryCount = 0;
       currentIndex--;
       isPlaying = true;
       updatePlayPauseBtn();
@@ -677,6 +704,7 @@
 
   function nextParagraph() {
     if (currentIndex < units.length - 1) {
+      retryCount = 0;
       currentIndex++;
       isPlaying = true;
       updatePlayPauseBtn();
@@ -685,10 +713,12 @@
   }
 
   function dismiss() {
+    retryCount = 0;
     isPlaying = false;
     cancelSpeech();
     updatePlayPauseBtn();
     clearHighlight();
+    hideFeedback();
     player.classList.add('hidden');
     listenBtn.setAttribute('aria-pressed', 'false');
     if ('mediaSession' in navigator) {
@@ -697,6 +727,7 @@
   }
 
   function openListen() {
+    retryCount = 0;
     units = extractUnits();
     if (!units.length) {
       showFeedback('Nothing to read aloud');
@@ -727,6 +758,10 @@
       dismiss();
     }
   });
+
+  if (feedback) {
+    feedback.addEventListener('click', hideFeedback);
+  }
 
   if (dismissBtn) {
     dismissBtn.addEventListener('click', dismiss);
