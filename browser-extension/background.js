@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-// Service worker: context menus -> single save + notification via chrome.notifications? No
-// notifications perm requested; use badge text + last-result in storage for popup/panel to show.
+import {
+  DEFAULT_SERVER,
+  CLIENT_CACHE_KEY_PREFIX,
+  normBase,
+  generateCodeVerifier,
+  generateCodeChallenge,
+  generateState,
+  buildAuthorizeUrl,
+  registerClient,
+  exchangeCode,
+  refreshToken,
+  revokeToken,
+  saveViaMcp,
+  getStoredAuth,
+  setStoredAuth,
+  clearStoredAuth,
+} from "./lib/auth.js";
+
 const HTTP_PATTERNS = ["http://*/*", "https://*/*"];
 let badgeTimer = null;
 
@@ -10,7 +26,7 @@ function isHttpUrl(url) {
   return /^https?:\/\//i.test(url || "");
 }
 
-function parseApiError(status, text) {
+export function parseApiError(status, text) {
   let detail = "";
   const raw = (text || "").trim();
   if (raw) {
@@ -46,16 +62,70 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-async function saveViaConfig(url) {
-  const { workerUrl, patToken } = await chrome.storage.sync.get(["workerUrl", "patToken"]);
-  if (!workerUrl || !patToken) throw new Error("Configure Worker URL + PAT first");
-  const base = workerUrl.trim().replace(/\/+$/, "");
+export async function saveViaConfig(url) {
+  let auth = await getStoredAuth();
+  if (auth?.accessToken) {
+    if (auth.refreshToken && auth.expiresAt && Date.now() > auth.expiresAt - 60000) {
+      try {
+        const refreshed = await refreshToken({
+          server: auth.server,
+          clientId: auth.clientId,
+          refreshToken: auth.refreshToken,
+        });
+        auth.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        await setStoredAuth(auth);
+      } catch {
+        // Attempt with current token if refresh fails
+      }
+    }
+
+    try {
+      return await saveViaMcp(auth.server, auth.accessToken, url, []);
+    } catch (err) {
+      if (err.status === 401 && auth.refreshToken) {
+        try {
+          const refreshed = await refreshToken({
+            server: auth.server,
+            clientId: auth.clientId,
+            refreshToken: auth.refreshToken,
+          });
+          auth.accessToken = refreshed.access_token;
+          if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
+          if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
+          await setStoredAuth(auth);
+          return await saveViaMcp(auth.server, auth.accessToken, url, []);
+        } catch {
+          await clearStoredAuth();
+          const signinErr = new Error("Signed out, sign in again");
+          signinErr.status = 401;
+          throw signinErr;
+        }
+      }
+      throw err;
+    }
+  }
+
+  const syncStore = globalThis.chrome?.storage?.sync ?? globalThis.browser?.storage?.sync;
+  const { workerUrl, patToken } = (await syncStore?.get(["workerUrl", "patToken"])) || {};
+  if (!workerUrl || !patToken) {
+    throw new Error("Configure Worker URL + PAT first");
+  }
+
+  const base = normBase(workerUrl);
   const res = await fetch(`${base}/api/save`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${patToken}` },
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${patToken}`,
+    },
     body: JSON.stringify({ url, tags: [] }),
   });
-  if (!res.ok) throw new Error(parseApiError(res.status, await res.text()));
+
+  if (!res.ok) {
+    throw new Error(parseApiError(res.status, await res.text()));
+  }
   return res.json();
 }
 
@@ -70,24 +140,177 @@ function setBadge(ok) {
     }, 4000);
   } catch {}
 }
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.menuItemId === "kfm-save-link" ? info.linkUrl : tab?.url;
   if (!url || !isHttpUrl(url)) return;
   try {
     const data = await saveViaConfig(url);
-    await chrome.storage.local.set({ kfmLast: { ok: true, url, is_new: data.is_new, at: Date.now() } });
+    await chrome.storage.local.set({
+      kfmLast: { ok: true, url, is_new: data.is_new, at: Date.now() },
+    });
     setBadge(true);
   } catch (e) {
-    await chrome.storage.local.set({ kfmLast: { ok: false, url, error: String(e.message || e), at: Date.now() } });
+    await chrome.storage.local.set({
+      kfmLast: { ok: false, url, error: String(e.message || e), at: Date.now() },
+    });
     setBadge(false);
   }
 });
 
-// Allow popup/panel "open side panel" button.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "kfm-signin") {
+    (async () => {
+      try {
+        const extApi = globalThis.browser ?? globalThis.chrome;
+        if (!extApi?.identity?.launchWebAuthFlow) {
+          throw new Error("Identity API is not available");
+        }
+        const redirectUri = extApi.identity.getRedirectURL();
+        const server = normBase(msg.server || DEFAULT_SERVER);
+
+        const cacheKey = `${CLIENT_CACHE_KEY_PREFIX}${server}:${redirectUri}`;
+        const cached = await extApi.storage.local.get([cacheKey]);
+        let clientId = cached?.[cacheKey];
+        if (!clientId) {
+          const reg = await registerClient(server, redirectUri);
+          clientId = reg.client_id;
+          await extApi.storage.local.set({ [cacheKey]: clientId });
+        }
+
+        const verifier = generateCodeVerifier();
+        const codeChallenge = await generateCodeChallenge(verifier);
+        const state = generateState();
+
+        const authUrl = buildAuthorizeUrl({
+          server,
+          clientId,
+          redirectUri,
+          codeChallenge,
+          state,
+          scope: "write offline_access",
+        });
+
+        const responseUrl = await extApi.identity.launchWebAuthFlow({
+          url: authUrl,
+          interactive: true,
+        });
+
+        if (!responseUrl) {
+          throw new Error("Authorization was cancelled or failed");
+        }
+
+        const resObj = new URL(responseUrl);
+        const code = resObj.searchParams.get("code");
+        const respState = resObj.searchParams.get("state");
+        const errParam = resObj.searchParams.get("error");
+        const errDesc = resObj.searchParams.get("error_description");
+
+        if (errParam) {
+          throw new Error(errDesc || errParam);
+        }
+        if (respState !== state) {
+          throw new Error("State mismatch in OAuth authorization response");
+        }
+        if (!code) {
+          throw new Error("Missing authorization code in response");
+        }
+
+        const tokenData = await exchangeCode({
+          server,
+          clientId,
+          redirectUri,
+          code,
+          codeVerifier: verifier,
+        });
+
+        const user = tokenData.sub || tokenData.email || "";
+        await setStoredAuth({
+          server,
+          clientId,
+          accessToken: tokenData.access_token,
+          refreshToken: tokenData.refresh_token,
+          expiresIn: tokenData.expires_in,
+          user,
+        });
+
+        sendResponse({ ok: true, user });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err.message || err) });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === "kfm-signout") {
+    (async () => {
+      try {
+        const auth = await getStoredAuth();
+        if (auth) {
+          if (auth.refreshToken) {
+            await revokeToken({
+              server: auth.server,
+              clientId: auth.clientId,
+              token: auth.refreshToken,
+              tokenTypeHint: "refresh_token",
+            }).catch(() => {});
+          } else if (auth.accessToken) {
+            await revokeToken({
+              server: auth.server,
+              clientId: auth.clientId,
+              token: auth.accessToken,
+              tokenTypeHint: "access_token",
+            }).catch(() => {});
+          }
+          await clearStoredAuth();
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err.message || err) });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === "kfm-status") {
+    (async () => {
+      try {
+        const auth = await getStoredAuth();
+        if (auth?.accessToken) {
+          sendResponse({
+            ok: true,
+            mode: "oauth",
+            server: auth.server,
+            user: auth.user || "Signed in",
+          });
+          return;
+        }
+        const syncStore = globalThis.chrome?.storage?.sync ?? globalThis.browser?.storage?.sync;
+        const syncData = await syncStore?.get(["workerUrl", "patToken"]);
+        if (syncData?.workerUrl && syncData?.patToken) {
+          sendResponse({
+            ok: true,
+            mode: "pat",
+            server: syncData.workerUrl,
+            user: "PAT",
+          });
+          return;
+        }
+        sendResponse({ ok: true, mode: "none" });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err.message || err) });
+      }
+    })();
+    return true;
+  }
+
   if (msg?.type === "kfm-open-panel") {
     (async () => {
       try {
+        if (!chrome.sidePanel?.open) {
+          sendResponse({ ok: false, error: "Side panel is not supported" });
+          return;
+        }
         const win = sender?.tab?.windowId ?? (await chrome.windows.getCurrent()).id;
         await chrome.sidePanel.open({ windowId: win });
         sendResponse({ ok: true });

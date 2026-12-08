@@ -839,58 +839,53 @@ function makeHarness({{
 
 
 def test_background_js_context_menu_and_error_badge_mocked():
-    bg_js_path = json.dumps(str(EXT_DIR / "background.js"))
+    bg_js_path = json.dumps((EXT_DIR / "background.js").as_uri())
     script = f"""
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
 
-const bgCode = fs.readFileSync({bg_js_path}, "utf8");
 const createdMenus = [];
 const badgeTexts = [];
 const badgeColors = [];
 const localWrites = [];
 let onClickedFn = null;
 let onInstalledFn = null;
+let onMessageFn = null;
 
-const sandbox = {{
-  console,
-  Date,
-  setTimeout: () => 1,
-  clearTimeout: () => {{}},
-  fetch: async () => ({{
-    ok: false,
-    status: 403,
-    text: async () => JSON.stringify({{ detail: "This token is read-only." }}),
-  }}),
-  chrome: {{
-    runtime: {{
-      onInstalled: {{ addListener: (fn) => {{ onInstalledFn = fn; }} }},
-      onMessage: {{ addListener: () => {{}} }},
+globalThis.fetch = async () => ({{
+  ok: false,
+  status: 403,
+  text: async () => JSON.stringify({{ detail: "This token is read-only." }}),
+}});
+
+globalThis.chrome = {{
+  runtime: {{
+    onInstalled: {{ addListener: (fn) => {{ onInstalledFn = fn; }} }},
+    onMessage: {{ addListener: (fn) => {{ onMessageFn = fn; }} }},
+  }},
+  contextMenus: {{
+    create: (opts) => createdMenus.push(opts),
+    onClicked: {{ addListener: (fn) => {{ onClickedFn = fn; }} }},
+  }},
+  action: {{
+    setBadgeText: (v) => badgeTexts.push(v.text),
+    setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
+  }},
+  storage: {{
+    sync: {{
+      get: async () => ({{
+        workerUrl: "https://app.keepfor.me",
+        patToken: "kfm_live_ro",
+      }}),
     }},
-    contextMenus: {{
-      create: (opts) => createdMenus.push(opts),
-      onClicked: {{ addListener: (fn) => {{ onClickedFn = fn; }} }},
-    }},
-    action: {{
-      setBadgeText: (v) => badgeTexts.push(v.text),
-      setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
-    }},
-    storage: {{
-      sync: {{
-        get: async () => ({{
-          workerUrl: "https://app.keepfor.me",
-          patToken: "kfm_live_ro",
-        }}),
-      }},
-      local: {{
-        set: async (obj) => localWrites.push(obj),
-      }},
+    local: {{
+      get: async () => ({{}}),
+      set: async (obj) => localWrites.push(obj),
+      remove: async () => {{}},
     }},
   }},
 }};
 
-vm.runInNewContext(bgCode, sandbox);
+await import({bg_js_path});
 onInstalledFn();
 
 const pageMenu = createdMenus.find((m) => m.id === "kfm-save-page");
@@ -918,6 +913,104 @@ assert.equal(localWrites.at(-1).kfmLast.error, "Error 403: This token is read-on
     res = _run_node(script, module=True)
     assert res.returncode == 0, (
         f"Background Node test failed:\n{res.stderr}\n{res.stdout}"
+    )
+
+
+def test_background_js_message_handlers_mocked():
+    bg_js_path = json.dumps((EXT_DIR / "background.js").as_uri())
+    script = f"""
+import assert from "node:assert/strict";
+
+let onMessageFn = null;
+const localStore = {{}};
+const syncStore = {{}};
+
+globalThis.fetch = async () => ({{
+  ok: true,
+  status: 200,
+  text: async () => "",
+  json: async () => ({{}}),
+}});
+
+globalThis.chrome = {{
+  runtime: {{
+    onInstalled: {{ addListener: () => {{}} }},
+    onMessage: {{ addListener: (fn) => {{ onMessageFn = fn; }} }},
+  }},
+  contextMenus: {{
+    create: () => {{}},
+    onClicked: {{ addListener: () => {{}} }},
+  }},
+  action: {{
+    setBadgeText: () => {{}},
+    setBadgeBackgroundColor: () => {{}},
+  }},
+  storage: {{
+    sync: {{
+      get: (keys, cb) => {{
+        const out = {{}};
+        for (const k of keys) if (k in syncStore) out[k] = syncStore[k];
+        if (cb) cb(out);
+        return Promise.resolve(out);
+      }},
+    }},
+    local: {{
+      get: (keys, cb) => {{
+        const out = {{}};
+        for (const k of keys) if (k in localStore) out[k] = localStore[k];
+        if (cb) cb(out);
+        return Promise.resolve(out);
+      }},
+      set: (obj, cb) => {{
+        Object.assign(localStore, obj);
+        if (cb) cb();
+        return Promise.resolve();
+      }},
+      remove: (keys, cb) => {{
+        for (const k of (Array.isArray(keys) ? keys : [keys])) delete localStore[k];
+        if (cb) cb();
+        return Promise.resolve();
+      }},
+    }},
+  }},
+}};
+
+await import({bg_js_path});
+
+// Status with nothing configured
+let statusRes = null;
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "none");
+
+// Status with PAT configured
+syncStore.workerUrl = "https://app.keepfor.me";
+syncStore.patToken = "kfm_live_test";
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "pat");
+
+// Status with OAuth configured
+localStore.kfmOAuth = {{
+  server: "https://app.keepfor.me",
+  accessToken: "at-test",
+  user: "user@keepfor.me",
+}};
+onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(statusRes.mode, "oauth");
+assert.equal(statusRes.user, "user@keepfor.me");
+
+// Signout clears OAuth storage
+let signoutRes = null;
+onMessageFn({{ type: "kfm-signout" }}, {{}}, (r) => {{ signoutRes = r; }});
+await new Promise((r) => setTimeout(r, 20));
+assert.equal(signoutRes.ok, true);
+assert.equal(localStore.kfmOAuth, undefined);
+"""
+    res = _run_node(script, module=True)
+    assert res.returncode == 0, (
+        f"Background message handler test failed:\n{res.stderr}\n{res.stdout}"
     )
 
 
