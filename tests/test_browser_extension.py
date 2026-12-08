@@ -1004,12 +1004,12 @@ assert.equal(statusRes.mode, "pat");
 localStore.kfmOAuth = {{
   server: "https://app.keepfor.me",
   accessToken: "at-test",
-  user: "user@keepfor.me",
+  user: "KeepforUser",
 }};
 onMessageFn({{ type: "kfm-status" }}, {{}}, (r) => {{ statusRes = r; }});
 await new Promise((r) => setTimeout(r, 20));
 assert.equal(statusRes.mode, "oauth");
-assert.equal(statusRes.user, "user@keepfor.me");
+assert.equal(statusRes.user, "KeepforUser");
 
 // Signout clears OAuth storage
 let signoutRes = null;
