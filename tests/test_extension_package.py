@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Claudiu Branzan
+
+import hashlib
+import json
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_extension.py"
+STORE_DIR = REPO_ROOT / "browser-extension" / "store"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_png_dimensions(path: Path) -> tuple[int, int]:
+    with open(path, "rb") as f:
+        hdr = f.read(24)
+        assert hdr[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG: {path}"
+        w, h = struct.unpack(">II", hdr[16:24])
+        return w, h
+
+
+def test_build_script_reproducibility():
+    """Building twice into separate output directories must produce identical hashes."""
+    with (
+        tempfile.TemporaryDirectory() as td1,
+        tempfile.TemporaryDirectory() as td2,
+    ):
+        res1 = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td1],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Built keepfor-chrome-0.3.0.zip" in res1.stdout
+        assert "Built keepfor-firefox-0.3.0.zip" in res1.stdout
+
+        res2 = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td2],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Built keepfor-chrome-0.3.0.zip" in res2.stdout
+        assert "Built keepfor-firefox-0.3.0.zip" in res2.stdout
+
+        chrome_hash1 = sha256_file(Path(td1) / "keepfor-chrome-0.3.0.zip")
+        chrome_hash2 = sha256_file(Path(td2) / "keepfor-chrome-0.3.0.zip")
+        assert chrome_hash1 == chrome_hash2, "Chrome zip is not reproducible"
+
+        firefox_hash1 = sha256_file(Path(td1) / "keepfor-firefox-0.3.0.zip")
+        firefox_hash2 = sha256_file(Path(td2) / "keepfor-firefox-0.3.0.zip")
+        assert firefox_hash1 == firefox_hash2, "Firefox zip is not reproducible"
+
+
+def test_chrome_package_manifest_and_contents():
+    """Chrome package must have exact permissions and exclude tests/store."""
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td],
+            check=True,
+        )
+        chrome_zip = Path(td) / "keepfor-chrome-0.3.0.zip"
+
+        with zipfile.ZipFile(chrome_zip, "r") as zf:
+            names = zf.namelist()
+            # Assert excluded files
+            for name in names:
+                assert not name.startswith("store/"), (
+                    f"Store asset shipped in zip: {name}"
+                )
+                assert not name.startswith("test/"), f"Test file shipped in zip: {name}"
+                assert not name.endswith(".test.mjs"), (
+                    f"Test file shipped in zip: {name}"
+                )
+                assert "/." not in name and not name.startswith("."), (
+                    f"Dotfile in zip: {name}"
+                )
+
+            manifest_bytes = zf.read("manifest.json")
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+            assert manifest.get("manifest_version") == 3
+            assert manifest.get("version") == "0.3.0"
+            assert manifest.get("homepage_url") == "https://keepfor.me"
+
+            expected_perms = [
+                "activeTab",
+                "storage",
+                "contextMenus",
+                "identity",
+                "sidePanel",
+            ]
+            assert manifest.get("permissions") == expected_perms
+            assert manifest.get("optional_permissions") == ["tabs", "history"]
+            assert manifest.get("host_permissions") == ["https://app.keepfor.me/*"]
+            assert manifest.get("optional_host_permissions") == [
+                "https://*/*",
+                "http://*/*",
+            ]
+
+            side_panel = manifest.get("side_panel")
+            assert isinstance(side_panel, dict)
+            assert side_panel.get("default_path") == "sidepanel.html"
+
+            bg = manifest.get("background")
+            assert isinstance(bg, dict)
+            assert bg.get("service_worker") == "background.js"
+
+
+def test_firefox_package_manifest_and_contents():
+    """Firefox package must use background.scripts, gecko settings, and no sidePanel."""
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td],
+            check=True,
+        )
+        firefox_zip = Path(td) / "keepfor-firefox-0.3.0.zip"
+
+        with zipfile.ZipFile(firefox_zip, "r") as zf:
+            manifest_bytes = zf.read("manifest.json")
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+            assert manifest.get("manifest_version") == 3
+            assert manifest.get("version") == "0.3.0"
+
+            gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
+            assert gecko.get("id") == "keepfor@keepfor.me"
+            assert gecko.get("strict_min_version") == "121.0"
+            assert gecko.get("data_collection_permissions") == {
+                "required": ["authenticationInfo", "websiteContent"]
+            }
+
+            # Firefox must not have side_panel or sidePanel permission
+            assert "side_panel" not in manifest
+            assert "sidePanel" not in manifest.get("permissions", [])
+
+            bg = manifest.get("background", {})
+            assert bg.get("scripts") == ["background.js"]
+            assert bg.get("type") == "module"
+            assert "service_worker" not in bg
+
+
+def test_packaged_js_security_and_safe_apis():
+    """Packaged JavaScript must not use eval, new Function, or remote scripts."""
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td],
+            check=True,
+        )
+        for zip_name in ["keepfor-chrome-0.3.0.zip", "keepfor-firefox-0.3.0.zip"]:
+            with zipfile.ZipFile(Path(td) / zip_name, "r") as zf:
+                for name in zf.namelist():
+                    if not name.endswith(".js"):
+                        continue
+                    code = zf.read(name).decode("utf-8")
+                    assert not re.search(r"\beval\s*\(", code), (
+                        f"eval found in {zip_name}:{name}"
+                    )
+                    assert not re.search(r"\bnew\s+Function\s*\(", code), (
+                        f"new Function found in {zip_name}:{name}"
+                    )
+                    assert not re.search(r"\bimportScripts\s*\(", code), (
+                        f"importScripts found in {zip_name}:{name}"
+                    )
+                    assert "http://localhost" not in code
+                    assert "http://127.0.0.1" not in code
+
+
+def test_store_listing_assets_complete():
+    """All store assets must be present, validly sized, and free of em/en dashes."""
+    assert STORE_DIR.is_dir(), f"Store directory missing: {STORE_DIR}"
+
+    # Icon validation
+    icon_path = STORE_DIR / "icon-128.png"
+    assert icon_path.exists(), "icon-128.png missing"
+    assert read_png_dimensions(icon_path) == (128, 128)
+
+    # Screenshots validation
+    for name in [
+        "screenshot-1-signin.png",
+        "screenshot-2-save.png",
+        "screenshot-3-settings.png",
+    ]:
+        p = STORE_DIR / name
+        assert p.exists(), f"Screenshot missing: {name}"
+        assert read_png_dimensions(p) == (1280, 800), f"{name} is not 1280x800"
+
+    # Descriptions validation
+    short_desc = (STORE_DIR / "description-short.txt").read_text(encoding="utf-8")
+    assert short_desc.strip(), "description-short.txt is empty"
+    assert len(short_desc.strip()) <= 132, (
+        f"description-short.txt exceeds 132 chars: {len(short_desc.strip())}"
+    )
+
+    long_desc = (STORE_DIR / "description-long.txt").read_text(encoding="utf-8")
+    assert len(long_desc.strip()) > 200, "description-long.txt is too short"
+
+    # Privacy practices validation
+    privacy = (STORE_DIR / "privacy-practices.md").read_text(encoding="utf-8")
+    assert "Single Purpose" in privacy
+    assert "activeTab" in privacy
+    assert "storage" in privacy
+    assert "identity" in privacy
+
+    # Listing guide validation
+    listing = (STORE_DIR / "listing.md").read_text(encoding="utf-8")
+    assert "Chrome Web Store" in listing
+    assert "Mozilla Add-ons" in listing
+
+    # No em or en dashes in any text file
+    for p in STORE_DIR.glob("*"):
+        if p.suffix == ".png":
+            continue
+        text = p.read_text(encoding="utf-8")
+        assert "\u2014" not in text, f"Em dash found in {p.name}"
+        assert "\u2013" not in text, f"En dash found in {p.name}"
+
+
+def test_auth_node_unit_tests():
+    """Run Node unit test suite for auth module and assert clean zero exit."""
+    test_path = REPO_ROOT / "browser-extension" / "test" / "auth.test.mjs"
+    assert test_path.exists(), f"Auth test file missing: {test_path}"
+
+    res = subprocess.run(
+        ["node", "--test", str(test_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"Node tests failed:\n{res.stdout}\n{res.stderr}"
+    assert "pass 12" in res.stdout or "ok " in res.stdout
