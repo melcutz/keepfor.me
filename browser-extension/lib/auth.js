@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Claudiu Branzan
+
+export const DEFAULT_SERVER = "https://app.keepfor.me";
+export const STORAGE_KEY = "kfmOAuth";
+export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
+
+export function normBase(u) {
+  return (u || "").trim().replace(/\/+$/, "");
+}
+
+function base64UrlEncode(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+export function generateCodeVerifier() {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export async function generateCodeChallenge(verifier) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(verifier);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return base64UrlEncode(digest);
+}
+
+export function generateState() {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return base64UrlEncode(bytes);
+}
+
+export function buildAuthorizeUrl({
+  server,
+  clientId,
+  redirectUri,
+  codeChallenge,
+  state,
+  scope = "write offline_access",
+}) {
+  const base = normBase(server || DEFAULT_SERVER);
+  const url = new URL(`${base}/oauth/authorize`);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("code_challenge", codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("state", state);
+  url.searchParams.set("scope", scope);
+  return url.toString();
+}
+
+export async function registerClient(server, redirectUri, fetchFn = fetch) {
+  const base = normBase(server || DEFAULT_SERVER);
+  const res = await fetchFn(`${base}/oauth/register`, {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Keepfor browser extension",
+      redirect_uris: [redirectUri],
+      grant_types: ["authorization_code", "refresh_token"],
+      token_endpoint_auth_method: "none",
+      scope: "write offline_access",
+    }),
+  });
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    throw new Error(`Failed to register OAuth client (${res.status}): ${raw || res.statusText}`);
+  }
+
+  return res.json();
+}
+
+export async function exchangeCode({
+  server,
+  clientId,
+  redirectUri,
+  code,
+  codeVerifier,
+  fetchFn = fetch,
+}) {
+  const base = normBase(server || DEFAULT_SERVER);
+  const params = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code,
+    code_verifier: codeVerifier,
+  });
+
+  const res = await fetchFn(`${base}/oauth/token`, {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params.toString(),
+  });
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    let msg = `Token exchange failed (${res.status})`;
+    try {
+      const data = JSON.parse(raw);
+      if (data.error_description) msg = data.error_description;
+      else if (data.error) msg = data.error;
+    } catch {
+      if (raw) msg = raw;
+    }
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+
+  return res.json();
+}
+
+const inFlightRefreshes = new Map();
+
+export async function refreshToken({
+  server,
+  clientId,
+  refreshToken: rToken,
+  fetchFn = fetch,
+}) {
+  const base = normBase(server || DEFAULT_SERVER);
+  const flightKey = `${base}:${clientId}:${rToken}`;
+
+  if (inFlightRefreshes.has(flightKey)) {
+    return inFlightRefreshes.get(flightKey);
+  }
+
+  const promise = (async () => {
+    try {
+      const params = new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: rToken,
+      });
+
+      const res = await fetchFn(`${base}/oauth/token`, {
+        method: "POST",
+        credentials: "omit",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: params.toString(),
+      });
+
+      if (!res.ok) {
+        const raw = await res.text().catch(() => "");
+        let msg = `Token refresh failed (${res.status})`;
+        try {
+          const data = JSON.parse(raw);
+          if (data.error_description) msg = data.error_description;
+          else if (data.error) msg = data.error;
+        } catch {
+          if (raw) msg = raw;
+        }
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+
+      return await res.json();
+    } finally {
+      inFlightRefreshes.delete(flightKey);
+    }
+  })();
+
+  inFlightRefreshes.set(flightKey, promise);
+  return promise;
+}
+
+export async function revokeToken({
+  server,
+  clientId,
+  token,
+  tokenTypeHint = "refresh_token",
+  fetchFn = fetch,
+}) {
+  const base = normBase(server || DEFAULT_SERVER);
+  const params = new URLSearchParams({
+    token,
+    client_id: clientId,
+    token_type_hint: tokenTypeHint,
+  });
+
+  const res = await fetchFn(`${base}/oauth/revoke`, {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params.toString(),
+  }).catch(() => null);
+
+  if (res && !res.ok && res.status !== 400 && res.status !== 404) {
+    const raw = await res.text().catch(() => "");
+    const err = new Error(`Token revocation failed (${res.status}): ${raw || res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+}
+
+export function parseMcpResult(payload) {
+  let data = payload;
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
+      const lines = trimmed.split("\n");
+      let dataLine = "";
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          dataLine = line.slice(5).trim();
+        }
+      }
+      data = JSON.parse(dataLine || trimmed);
+    } else {
+      data = JSON.parse(trimmed);
+    }
+  }
+
+  if (data?.error) {
+    const code = data.error.code;
+    const msg = data.error.message || `RPC Error ${code}`;
+    if (code === -32001 || code === 401) {
+      const err = new Error("Signed out, sign in again");
+      err.status = 401;
+      throw err;
+    }
+    const err = new Error(msg);
+    err.code = code;
+    throw err;
+  }
+
+  const result = data?.result ?? data;
+
+  if (Array.isArray(result?.content)) {
+    const textEntry = result.content.find((c) => c?.type === "text" && c?.text);
+    if (textEntry) {
+      try {
+        const item = JSON.parse(textEntry.text);
+        return {
+          id: item.id || "",
+          url: item.url || "",
+          status: item.status || "queued",
+          is_new: item.is_new ?? false,
+          message: item.message || (item.is_new ? "URL saved and enqueued for extraction." : "Existing URL updated with tags."),
+        };
+      } catch {
+        return {
+          id: "",
+          url: "",
+          status: "queued",
+          is_new: false,
+          message: textEntry.text,
+        };
+      }
+    }
+  }
+
+  return {
+    id: result?.id || "",
+    url: result?.url || "",
+    status: result?.status || "queued",
+    is_new: result?.is_new ?? false,
+    message: result?.message || "",
+  };
+}
+
+export function getExtApi() {
+  return globalThis.browser ?? globalThis.chrome;
+}
+
+async function callMcpSaveUrl(base, token, url, tags, fetchFn) {
+  const res = await fetchFn(`${base}/api/mcp`, {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "tools/call",
+      params: {
+        name: "save_url",
+        arguments: {
+          url,
+          tags,
+        },
+      },
+    }),
+  });
+
+  if (res.status === 401) {
+    const err = new Error("Signed out, sign in again");
+    err.status = 401;
+    throw err;
+  }
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    const err = new Error(`Error ${res.status}: ${raw || res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const text = await res.text();
+  return parseMcpResult(text);
+}
+
+export async function saveViaMcp(
+  server,
+  tokenOrAuth,
+  url,
+  tags = [],
+  fetchFn = fetch,
+  storageArea = null
+) {
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  let authObj =
+    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
+  let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
+
+  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
+    try {
+      const refreshed = await refreshToken({
+        server: base,
+        clientId: authObj.clientId || "",
+        refreshToken: authObj.refreshToken,
+        fetchFn,
+      });
+      authObj.accessToken = refreshed.access_token;
+      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+      token = authObj.accessToken;
+      await setStoredAuth(authObj, storageArea);
+    } catch {
+      // Fall through and try with existing access token
+    }
+  }
+
+  try {
+    return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+  } catch (err) {
+    if (err.status === 401 && authObj?.refreshToken) {
+      try {
+        const refreshed = await refreshToken({
+          server: base,
+          clientId: authObj.clientId || "",
+          refreshToken: authObj.refreshToken,
+          fetchFn,
+        });
+        authObj.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        token = authObj.accessToken;
+        await setStoredAuth(authObj, storageArea);
+      } catch {
+        await clearStoredAuth(storageArea);
+        const signinErr = new Error("Signed out, sign in again");
+        signinErr.status = 401;
+        throw signinErr;
+      }
+      try {
+        return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+      } catch (retryErr) {
+        if (retryErr.status === 401) {
+          await clearStoredAuth(storageArea);
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
+export async function callMcpSearch(base, token, query, limit = 20, fetchFn = fetch) {
+  const res = await fetchFn(`${base}/api/mcp`, {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: Date.now(),
+      method: "tools/call",
+      params: {
+        name: "search_library",
+        arguments: {
+          query,
+          limit,
+        },
+      },
+    }),
+  });
+
+  if (res.status === 401) {
+    const err = new Error("Signed out, sign in again");
+    err.status = 401;
+    throw err;
+  }
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => "");
+    const err = new Error(`Error ${res.status}: ${raw || res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const text = await res.text();
+  return parseMcpSearchResult(text);
+}
+
+export function parseMcpSearchResult(payload) {
+  let data = payload;
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
+      const lines = trimmed.split("\n");
+      let dataLine = "";
+      for (const line of lines) {
+        if (line.startsWith("data:")) {
+          dataLine = line.slice(5).trim();
+        }
+      }
+      data = JSON.parse(dataLine || trimmed);
+    } else {
+      data = JSON.parse(trimmed);
+    }
+  }
+
+  if (data?.error) {
+    const code = data.error.code;
+    const msg = data.error.message || `RPC Error ${code}`;
+    if (code === -32001 || code === 401) {
+      const err = new Error("Signed out, sign in again");
+      err.status = 401;
+      throw err;
+    }
+    const err = new Error(msg);
+    err.code = code;
+    throw err;
+  }
+
+  const result = data?.result ?? data;
+
+  if (Array.isArray(result?.content)) {
+    const textEntry = result.content.find((c) => c?.type === "text" && c?.text);
+    if (textEntry) {
+      try {
+        const parsed = JSON.parse(textEntry.text);
+        return Array.isArray(parsed) ? parsed : (parsed.items || []);
+      } catch {
+        return [];
+      }
+    }
+  }
+
+  return Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
+}
+
+export async function searchViaMcp(
+  server,
+  tokenOrAuth,
+  query,
+  limit = 20,
+  fetchFn = fetch,
+  storageArea = null
+) {
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  let authObj =
+    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
+  let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
+
+  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
+    try {
+      const refreshed = await refreshToken({
+        server: base,
+        clientId: authObj.clientId || "",
+        refreshToken: authObj.refreshToken,
+        fetchFn,
+      });
+      authObj.accessToken = refreshed.access_token;
+      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+      token = authObj.accessToken;
+      await setStoredAuth(authObj, storageArea);
+    } catch {
+      // Fall through and try with existing token
+    }
+  }
+
+  try {
+    return await callMcpSearch(base, token, query, limit, fetchFn);
+  } catch (err) {
+    if (err.status === 401 && authObj?.refreshToken) {
+      try {
+        const refreshed = await refreshToken({
+          server: base,
+          clientId: authObj.clientId || "",
+          refreshToken: authObj.refreshToken,
+          fetchFn,
+        });
+        authObj.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
+        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
+        token = authObj.accessToken;
+        await setStoredAuth(authObj, storageArea);
+      } catch {
+        await clearStoredAuth(storageArea);
+        const signinErr = new Error("Signed out, sign in again");
+        signinErr.status = 401;
+        throw signinErr;
+      }
+      try {
+        return await callMcpSearch(base, token, query, limit, fetchFn);
+      } catch (retryErr) {
+        if (retryErr.status === 401) {
+          await clearStoredAuth(storageArea);
+        }
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
+}
+
+function getStorage(area) {
+  if (area) return area;
+  const extApi = getExtApi();
+  if (extApi?.storage?.local) {
+    return extApi.storage.local;
+  }
+  return null;
+}
+
+export async function getStoredAuth(storageArea) {
+  const storage = getStorage(storageArea);
+  if (!storage) return null;
+
+  return new Promise((resolve) => {
+    const res = storage.get([STORAGE_KEY], (result) => {
+      resolve(result?.[STORAGE_KEY] || null);
+    });
+    if (res && typeof res.then === "function") {
+      res.then((r) => resolve(r?.[STORAGE_KEY] || null));
+    }
+  });
+}
+
+export async function setStoredAuth(data, storageArea) {
+  const storage = getStorage(storageArea);
+  if (!storage) return;
+
+  const authRecord = {
+    server: normBase(data.server || DEFAULT_SERVER),
+    clientId: data.clientId || "",
+    accessToken: data.accessToken || "",
+    refreshToken: data.refreshToken || "",
+    expiresAt: data.expiresAt || (data.expiresIn ? Date.now() + data.expiresIn * 1000 : 0),
+    user: data.user || "",
+  };
+
+  return new Promise((resolve) => {
+    const res = storage.set({ [STORAGE_KEY]: authRecord }, () => resolve());
+    if (res && typeof res.then === "function") {
+      res.then(() => resolve());
+    }
+  });
+}
+
+export async function clearStoredAuth(storageArea) {
+  const storage = getStorage(storageArea);
+  if (!storage) return;
+
+  return new Promise((resolve) => {
+    const res = storage.remove([STORAGE_KEY], () => resolve());
+    if (res && typeof res.then === "function") {
+      res.then(() => resolve());
+    }
+  });
+}

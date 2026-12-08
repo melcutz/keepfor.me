@@ -28,6 +28,7 @@ export function parseApiError(status, text) {
 async function req(base, path, { method = "GET", body, pat } = {}) {
   const res = await fetch(`${base}${path}`, {
     method,
+    credentials: "omit",
     headers: {
       "Content-Type": "application/json",
       ...(pat ? { Authorization: `Bearer ${pat}` } : {}),
@@ -43,7 +44,7 @@ export const saveOne = (base, pat, url, tags = []) =>
   req(base, "/api/save", { method: "POST", body: { url, tags }, pat });
 
 // Concurrency-limited batch. onProgress(done, total, item, ok, err).
-export async function saveMany(base, pat, items, { concurrency = 5, onProgress } = {}) {
+export async function saveMany(base, pat, items, { concurrency = 5, onProgress, saveFn } = {}) {
   const results = [];
   let done = 0;
   let i = 0;
@@ -51,7 +52,9 @@ export async function saveMany(base, pat, items, { concurrency = 5, onProgress }
     while (i < items.length) {
       const item = items[i++];
       try {
-        const data = await saveOne(base, pat, item.url, item.tags || []);
+        const data = saveFn
+          ? await saveFn(base, pat, item.url, item.tags || [])
+          : await saveOne(base, pat, item.url, item.tags || []);
         results.push({ url: item.url, ok: true, data });
         onProgress && onProgress(++done, items.length, item, true);
       } catch (err) {

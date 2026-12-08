@@ -423,11 +423,47 @@ bar. Click it on any page to open a quick-save dialog.
 > **Copy code**) as its URL, and name it `Keepfor.me`.
 
 ### 4. Browser Extension (Manifest V3)
-1. Open Chrome/Brave/Edge and navigate to `chrome://extensions/`.
-2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select the `keepfor.me/browser-extension` folder.
-4. Click the extension icon, enter your Worker URL and PAT token once in Settings
-   (`⚙️`), then save any tab with `Alt+S`.
+
+Install from the Chrome Web Store or Firefox Add-ons once listed. Official store links will be published here as soon as the listings are approved and live.
+
+#### Sign in with one click
+1. Click the Keepfor extension icon in your browser toolbar.
+2. Click **Sign in to Keepfor** to connect securely via OAuth.
+3. Save any active page with **Save Link** or press `Alt+S` (`Option+S` on macOS).
+4. Right-click links or pages to save via the **Save to Keepfor.me** context menu.
+
+#### Development & Self-Hosted Setup
+
+##### Load unpacked (Chrome, Brave, Edge)
+1. Navigate to `chrome://extensions/`.
+2. Enable **Developer mode** (top right toggle).
+3. Click **Load unpacked** and select the `browser-extension` directory from this repository.
+
+##### Load temporary add-on (Firefox)
+1. Navigate to `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on...** and select `manifest.json` from the `browser-extension` directory (or build a Firefox zip first).
+
+##### Self-hosted / manual setup (Personal Access Token)
+If you self-host Keepfor or prefer using a Personal Access Token:
+1. Open the extension popup and click **Self-hosted? Change server** (or click the Settings gear icon `⚙️`).
+2. Enter your Worker URL (e.g. `https://your-domain.workers.dev` or custom domain) and your Personal Access Token (`kfm_live_...`).
+3. Click **Save Settings**. The extension requests runtime permission for your custom host and verifies your token.
+
+##### Building extension packages
+Generate reproducible distribution packages for Chrome and Firefox using Python's standard library:
+
+```bash
+python3 scripts/build_extension.py --out dist/extension
+```
+
+This creates deterministic packages `keepfor-chrome-<version>.zip` and `keepfor-firefox-<version>.zip` in `dist/extension/` and displays their SHA-256 checksums.
+
+To lint the Firefox package with Mozilla's official linter:
+
+```bash
+unzip -q dist/extension/keepfor-firefox-0.3.0.zip -d /tmp/keepfor-firefox
+npx --yes web-ext lint --source-dir /tmp/keepfor-firefox
+```
 
 ---
 

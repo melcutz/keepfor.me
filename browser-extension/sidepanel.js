@@ -2,98 +2,284 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
+import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
+
 const $ = (id) => document.getElementById(id);
+
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
   document.querySelectorAll("section").forEach((s) => s.classList.remove("active"));
   b.classList.add("active");
   $("tab-" + b.dataset.tab).classList.add("active");
 }));
+
 let tabRows = [], scope = "win";
+
+async function storageGet(area, keys) {
+  if (typeof chrome === "undefined" || !chrome.storage?.[area]?.get) return {};
+  try {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const maybePromise = chrome.storage[area].get(keys, (out) => {
+        if (!settled) {
+          settled = true;
+          resolve(out || {});
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then((out) => {
+          if (!settled) {
+            settled = true;
+            resolve(out || {});
+          }
+        }).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve({});
+          }
+        });
+      }
+    });
+  } catch {
+    return {};
+  }
+}
+
+async function getAuth() {
+  const local = await storageGet("local", ["kfmOAuth", "workerUrl", "patToken"]);
+  if (local?.kfmOAuth?.accessToken) {
+    return {
+      mode: "oauth",
+      server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
+      token: local.kfmOAuth.accessToken,
+      oauth: local.kfmOAuth,
+    };
+  }
+  if (local?.workerUrl && local?.patToken) {
+    return {
+      mode: "pat",
+      server: local.workerUrl.trim().replace(/\/+$/, ""),
+      token: local.patToken,
+    };
+  }
+  return { mode: "none" };
+}
+
+async function hasTabsPermission() {
+  if (typeof chrome === "undefined" || !chrome.permissions?.contains) return true;
+  try {
+    return await chrome.permissions.contains({ permissions: ["tabs"] });
+  } catch {
+    return true;
+  }
+}
+
+async function requestTabsPermission() {
+  if (typeof chrome === "undefined" || !chrome.permissions?.request) return true;
+  try {
+    return await chrome.permissions.request({ permissions: ["tabs"] });
+  } catch {
+    return false;
+  }
+}
+
+async function hasHistoryPermission() {
+  if (typeof chrome === "undefined" || !chrome.permissions?.contains) return true;
+  try {
+    return await chrome.permissions.contains({ permissions: ["history"] });
+  } catch {
+    return true;
+  }
+}
+
+async function requestHistoryPermission() {
+  if (typeof chrome === "undefined" || !chrome.permissions?.request) return true;
+  try {
+    return await chrome.permissions.request({ permissions: ["history"] });
+  } catch {
+    return false;
+  }
+}
+
 async function loadTabs() {
+  const permitted = await hasTabsPermission();
+  if (!permitted) {
+    tabRows = [];
+    const countEl = $("tabs-count");
+    if (countEl) countEl.textContent = "";
+    const listEl = $("tabs-list");
+    if (listEl) {
+      listEl.innerHTML = `
+        <div style="padding: 16px; text-align: center;">
+          <p style="font-size: 12px; color: var(--muted); margin: 0 0 10px;">Reading open tabs requires permission.</p>
+          <button id="grant-tabs-btn" class="btn" style="width: auto; padding: 6px 14px; margin: 0 auto; display: inline-block;">Grant Permission</button>
+        </div>`;
+      $("grant-tabs-btn")?.addEventListener("click", async () => {
+        const granted = await requestTabsPermission();
+        if (granted) {
+          await loadTabs();
+        } else {
+          listEl.innerHTML = `<div class="item err">Tab permission was denied.</div>`;
+        }
+      });
+    }
+    updateSaveLabels();
+    return;
+  }
+
   const wins = scope === "all" ? await chrome.tabs.query({}) : await chrome.tabs.query({ currentWindow: true });
   tabRows = dedupeByUrl(wins.filter((t) => t.url && !isSkippableUrl(t.url))
     .map((t) => ({ url: t.url, title: t.title || t.url, fav: t.favIconUrl || "" })));
   renderTabs($("tabs-filter")?.value || "");
 }
+
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
+
 function hostOf(url) {
   try { return new URL(url).host || url; } catch { return url; }
 }
+
 function checkedCount(listId) {
-  return [...$(listId).querySelectorAll("input")].filter((c) => c.checked).length;
+  const el = $(listId);
+  return el ? [...el.querySelectorAll("input")].filter((c) => c.checked).length : 0;
 }
+
 function updateSaveLabels() {
-  const tTotal = $("tabs-list").querySelectorAll("input").length;
-  const tChecked = checkedCount("tabs-list");
-  $("tabs-save").textContent = `Save selected (${tChecked}/${tTotal})`;
-  $("tabs-save").disabled = tChecked === 0;
-  const hTotal = $("hist-list").querySelectorAll("input").length;
-  const hChecked = checkedCount("hist-list");
-  $("hist-save").textContent = `Save selected (${hChecked}/${hTotal})`;
-  $("hist-save").disabled = hChecked === 0;
+  const tabsList = $("tabs-list");
+  if (tabsList) {
+    const tTotal = tabsList.querySelectorAll("input").length;
+    const tChecked = checkedCount("tabs-list");
+    const tabsSave = $("tabs-save");
+    if (tabsSave) {
+      tabsSave.textContent = `Save selected (${tChecked}/${tTotal})`;
+      tabsSave.disabled = tChecked === 0;
+    }
+  }
+
+  const histList = $("hist-list");
+  if (histList) {
+    const hTotal = histList.querySelectorAll("input").length;
+    const hChecked = checkedCount("hist-list");
+    const histSave = $("hist-save");
+    if (histSave) {
+      histSave.textContent = `Save selected (${hChecked}/${hTotal})`;
+      histSave.disabled = hChecked === 0;
+    }
+  }
 }
+
 function renderTabs(f) {
   const q = (f || "").toLowerCase();
   const rows = tabRows.filter((r) => !q || r.title.toLowerCase().includes(q) || r.url.toLowerCase().includes(q));
-  $("tabs-count").textContent = `${rows.length} tabs`;
-  $("tabs-list").innerHTML = rows.map((r, i) =>
-    `<label class="item"><input type="checkbox" data-i="${i}" checked><img src="${esc(r.fav)}" onerror="this.remove()"><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(hostOf(r.url))}</span></span></label>`).join("");
-  $("tabs-list").querySelectorAll("input").forEach((c) => c._row = rows[+c.dataset.i]);
+  const countEl = $("tabs-count");
+  if (countEl) countEl.textContent = `${rows.length} tabs`;
+  const listEl = $("tabs-list");
+  if (listEl) {
+    listEl.innerHTML = rows.map((r, i) =>
+      `<label class="item"><input type="checkbox" data-i="${i}" checked><img src="${esc(r.fav)}"><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(hostOf(r.url))}</span></span></label>`).join("");
+    listEl.querySelectorAll("img").forEach((img) => {
+      img.addEventListener("error", () => img.remove());
+    });
+    listEl.querySelectorAll("input").forEach((c) => c._row = rows[+c.dataset.i]);
+  }
   updateSaveLabels();
 }
-$("tabs-filter").addEventListener("input", (e) => renderTabs(e.target.value));
-$("tabs-all").addEventListener("click", () => { $("tabs-list").querySelectorAll("input").forEach((c) => c.checked = true); updateSaveLabels(); });
-$("tabs-none").addEventListener("click", () => { $("tabs-list").querySelectorAll("input").forEach((c) => c.checked = false); updateSaveLabels(); });
-$("tabs-list").addEventListener("change", updateSaveLabels);
-$("hist-list").addEventListener("change", updateSaveLabels);
-$("scope-win").addEventListener("click", () => { scope = "win"; loadTabs(); });
-$("scope-all").addEventListener("click", () => { scope = "all"; loadTabs(); });
+
+$("tabs-filter")?.addEventListener("input", (e) => renderTabs(e.target.value));
+$("tabs-all")?.addEventListener("click", () => { $("tabs-list")?.querySelectorAll("input").forEach((c) => c.checked = true); updateSaveLabels(); });
+$("tabs-none")?.addEventListener("click", () => { $("tabs-list")?.querySelectorAll("input").forEach((c) => c.checked = false); updateSaveLabels(); });
+$("tabs-list")?.addEventListener("change", updateSaveLabels);
+$("hist-list")?.addEventListener("change", updateSaveLabels);
+
+$("scope-win")?.addEventListener("click", async () => {
+  scope = "win";
+  if (!(await hasTabsPermission())) {
+    await requestTabsPermission();
+  }
+  loadTabs();
+});
+
+$("scope-all")?.addEventListener("click", async () => {
+  scope = "all";
+  if (!(await hasTabsPermission())) {
+    await requestTabsPermission();
+  }
+  loadTabs();
+});
+
 function markSaved(listId, okUrls) {
   const ok = new Set(okUrls);
-  [...$(listId).querySelectorAll("input")].forEach((c) => {
+  const el = $(listId);
+  if (!el) return;
+  [...el.querySelectorAll("input")].forEach((c) => {
     if (c._row && ok.has(c._row.url)) {
       const label = c.closest("label");
       if (label && !label.querySelector(".saved-tick")) {
         const s = document.createElement("span");
         s.className = "saved-tick";
-        s.textContent = " ✓";
+        s.textContent = " \u2713";
         s.style.color = "var(--brand-accent, #2563eb)";
         label.querySelector(".t")?.appendChild(s);
       }
     }
   });
 }
-$("tabs-save").addEventListener("click", async () => {
-  const boxes = [...$("tabs-list").querySelectorAll("input")];
+
+$("tabs-save")?.addEventListener("click", async () => {
+  const tabsList = $("tabs-list");
+  const boxes = tabsList ? [...tabsList.querySelectorAll("input")] : [];
   const checked = boxes.filter((c) => c.checked).map((c) => c._row);
-  if (!checked.length) { $("tabs-prog").textContent = "Select at least one tab first."; return; }
+  const progEl = $("tabs-prog");
+  const errEl = $("tabs-err");
+  const saveBtn = $("tabs-save");
+
+  if (!checked.length) {
+    if (progEl) progEl.textContent = "Select at least one tab first.";
+    return;
+  }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
-  const { workerUrl, patToken } = await chrome.storage.sync.get(["workerUrl", "patToken"]);
-  const base = (workerUrl || "").trim().replace(/\/+$/, "");
-  if (!base || !patToken) { $("tabs-prog").textContent = "Configure Worker URL + PAT first (extension popup → Settings)."; return; }
-  const tags = $("tabs-tags").value.split(",").map((t) => t.trim()).filter(Boolean);
+
+  const auth = await getAuth();
+  if (auth.mode === "none") {
+    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
+    return;
+  }
+
+  const tagsInput = $("tabs-tags");
+  const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
   const items = checked.map((r) => ({ url: r.url, tags }));
-  $("tabs-save").disabled = true; $("tabs-err").textContent = "";
-  $("tabs-prog").textContent = `Saving 0/${items.length}…`;
-  const res = await saveMany(base, patToken, items, {
-    onProgress: (d, t) => { $("tabs-prog").textContent = `Saving ${d}/${t}…`; },
+
+  if (saveBtn) saveBtn.disabled = true;
+  if (errEl) errEl.textContent = "";
+  if (progEl) progEl.textContent = `Saving 0/${items.length}...`;
+
+  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
+  const res = await saveMany(auth.server, auth.token, items, {
+    saveFn,
+    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
   });
+
   const fails = res.filter((r) => !r.ok);
   const done = res.length - fails.length;
-  $("tabs-prog").textContent = done === res.length ? `Saved ${done}/${res.length} ✓` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-  $("tabs-prog").style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-  $("tabs-err").textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  if (progEl) {
+    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
+    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+  }
+  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
   markSaved("tabs-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
+  if (saveBtn) saveBtn.disabled = false;
 });
+
 loadTabs().catch((e) => {
-  $("tabs-list").innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+  const listEl = $("tabs-list");
+  if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
   updateSaveLabels();
 });
 updateSaveLabels();
+
 let tabRefreshTimer = null;
 function scheduleTabRefresh() {
   clearTimeout(tabRefreshTimer);
@@ -104,70 +290,134 @@ function scheduleTabRefresh() {
 chrome.tabs?.onCreated?.addListener?.(scheduleTabRefresh);
 chrome.tabs?.onRemoved?.addListener?.(scheduleTabRefresh);
 chrome.tabs?.onUpdated?.addListener?.(scheduleTabRefresh);
-$("hist-go").addEventListener("click", async () => {
-  const range = +$("hist-range").value, max = +$("hist-max").value, text = $("hist-q").value || "";
+
+$("hist-go")?.addEventListener("click", async () => {
+  if (!(await hasHistoryPermission())) {
+    const granted = await requestHistoryPermission();
+    if (!granted) {
+      const listEl = $("hist-list");
+      if (listEl) listEl.innerHTML = `<div class="item err">History permission was denied.</div>`;
+      return;
+    }
+  }
+
+  const rangeEl = $("hist-range");
+  const maxEl = $("hist-max");
+  const qEl = $("hist-q");
+  const range = rangeEl ? +rangeEl.value : 604800000;
+  const max = maxEl ? +maxEl.value : 500;
+  const text = qEl ? qEl.value || "" : "";
   const startTime = range ? Date.now() - range : 0;
+
   const raw = await chrome.history.search({ text, startTime, maxResults: max });
   const rows = dedupeByUrl(raw.filter((h) => h.url && !isSkippableUrl(h.url))
     .map((h) => ({ url: h.url, title: h.title || h.url })));
-  $("hist-list").innerHTML = rows.map((r, i) =>
-    `<label class="item"><input type="checkbox" data-i="${i}" checked><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(r.url)}</span></span></label>`).join("");
-  $("hist-list").querySelectorAll("input").forEach((c) => c._row = rows[+c.dataset.i]);
+  const listEl = $("hist-list");
+  if (listEl) {
+    listEl.innerHTML = rows.map((r, i) =>
+      `<label class="item"><input type="checkbox" data-i="${i}" checked><span><span class="t">${esc(r.title)}</span><br><span class="u">${esc(r.url)}</span></span></label>`).join("");
+    listEl.querySelectorAll("input").forEach((c) => c._row = rows[+c.dataset.i]);
+    if (!rows.length) listEl.innerHTML = `<div class="item">No history in range.</div>`;
+  }
   updateSaveLabels();
-  if (!rows.length) $("hist-list").innerHTML = `<div class="item">No history in range.</div>`;
 });
-$("hist-save").addEventListener("click", async () => {
-  const checked = [...$("hist-list").querySelectorAll("input")].filter((c) => c.checked).map((c) => c._row);
-  if (!checked.length) { $("hist-prog").textContent = "Select at least one item first."; return; }
+
+$("hist-save")?.addEventListener("click", async () => {
+  const histList = $("hist-list");
+  const boxes = histList ? [...histList.querySelectorAll("input")] : [];
+  const checked = boxes.filter((c) => c.checked).map((c) => c._row);
+  const progEl = $("hist-prog");
+  const errEl = $("hist-err");
+  const saveBtn = $("hist-save");
+
+  if (!checked.length) {
+    if (progEl) progEl.textContent = "Select at least one item first.";
+    return;
+  }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
-  const { workerUrl, patToken } = await chrome.storage.sync.get(["workerUrl", "patToken"]);
-  const base = (workerUrl || "").trim().replace(/\/+$/, "");
-  if (!base || !patToken) { $("hist-prog").textContent = "Configure Worker URL + PAT first (extension popup → Settings)."; return; }
-  const tags = $("hist-tags").value.split(",").map((t) => t.trim()).filter(Boolean);
-  $("hist-save").disabled = true; $("hist-err").textContent = "";
-  $("hist-prog").textContent = `Saving 0/${checked.length}…`;
-  const res = await saveMany(base, patToken, checked.map((r) => ({ url: r.url, tags })), {
-    onProgress: (d, t) => { $("hist-prog").textContent = `Saving ${d}/${t}…`; },
+
+  const auth = await getAuth();
+  if (auth.mode === "none") {
+    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
+    return;
+  }
+
+  const tagsInput = $("hist-tags");
+  const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
+  if (saveBtn) saveBtn.disabled = true;
+  if (errEl) errEl.textContent = "";
+  if (progEl) progEl.textContent = `Saving 0/${checked.length}...`;
+
+  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
+  const res = await saveMany(auth.server, auth.token, checked.map((r) => ({ url: r.url, tags })), {
+    saveFn,
+    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
   });
+
   const fails = res.filter((r) => !r.ok);
   const done = res.length - fails.length;
-  $("hist-prog").textContent = done === res.length ? `Saved ${done}/${res.length} ✓` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-  $("hist-prog").style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-  $("hist-err").textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  if (progEl) {
+    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
+    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+  }
+  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
   markSaved("hist-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
+  if (saveBtn) saveBtn.disabled = false;
 });
-async function cfg() {
-  const { workerUrl, patToken } = await chrome.storage.sync.get(["workerUrl", "patToken"]);
-  return { base: (workerUrl || "").trim().replace(/\/+$/, ""), pat: patToken };
-}
+
 async function runSearch() {
-  const { base, pat } = await cfg();
-  const q = $("s-q").value.trim();
-  if (!q) { $("s-list").innerHTML = `<div class="item">Type a query first, then press Go or Enter.</div>`; return; }
-  if (!base || !pat) { $("s-list").innerHTML = `<div class="item err">Configure Worker URL + PAT first (extension popup → Settings).</div>`; return; }
-  $("s-list").innerHTML = `<div class="item">Searching…</div>`;
+  const auth = await getAuth();
+  const qEl = $("s-q");
+  const listEl = $("s-list");
+  const q = qEl ? qEl.value.trim() : "";
+
+  if (!q) {
+    if (listEl) listEl.innerHTML = `<div class="item">Type a query first, then press Go or Enter.</div>`;
+    return;
+  }
+  if (auth.mode === "none") {
+    if (listEl) listEl.innerHTML = `<div class="item err">Sign in or configure settings in extension popup first.</div>`;
+    return;
+  }
+
+  if (listEl) listEl.innerHTML = `<div class="item">Searching...</div>`;
   try {
-    const items = await searchLib(base, pat, q, 20);
-    const arr = Array.isArray(items) ? items : items.items || [];
-    $("s-list").innerHTML = arr.length ? arr.map((it) => {
-      const isNote = it.item_type === "note" || (it.url || "").startsWith("urn:note:");
-      const href = isNote ? `${base}/items/${encodeURIComponent(it.id)}` : it.url;
-      const title = it.title || (isNote ? "Untitled note" : it.url);
-      const sub = isNote ? "Personal note" : it.url;
-      return `<div class="item"><span><a href="${esc(href)}" target="_blank" rel="noopener">${esc(title)}</a><br><span class="u">${esc(sub)}</span></span></div>`;
-    }).join("")
-      : `<div class="item">0 results (search may have degraded).</div>`;
-  } catch (e) { $("s-list").innerHTML = `<div class="item err">${esc(e.message || e)}</div>`; }
+    let arr = [];
+    if (auth.mode === "oauth") {
+      const storageArea = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+      const res = await searchViaMcp(auth.server, auth.oauth, q, 20, fetch, storageArea);
+      arr = Array.isArray(res) ? res : res?.items || [];
+    } else {
+      const items = await searchLib(auth.server, auth.token, q, 20);
+      arr = Array.isArray(items) ? items : items?.items || [];
+    }
+
+    if (listEl) {
+      listEl.innerHTML = arr.length ? arr.map((it) => {
+        const isNote = it.item_type === "note" || (it.url || "").startsWith("urn:note:");
+        const href = isNote ? `${auth.server}/items/${encodeURIComponent(it.id)}` : it.url;
+        const title = it.title || (isNote ? "Untitled note" : it.url);
+        const sub = isNote ? "Personal note" : it.url;
+        return `<div class="item"><span><a href="${esc(href)}" target="_blank" rel="noopener">${esc(title)}</a><br><span class="u">${esc(sub)}</span></span></div>`;
+      }).join("")
+        : `<div class="item">0 results (search may have degraded).</div>`;
+    }
+  } catch (e) {
+    if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+  }
 }
-$("s-go").addEventListener("click", runSearch);
-$("s-q").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
-$("hist-q").addEventListener("keydown", (e) => { if (e.key === "Enter") $("hist-go").click(); });
-$("tabs-filter").addEventListener("keydown", (e) => { if (e.key === "Enter") e.preventDefault(); });
-if (window.LanguageModel || window.ai?.canCreateTextSession) {
+
+$("s-go")?.addEventListener("click", runSearch);
+$("s-q")?.addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+$("hist-q")?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("hist-go")?.click(); });
+$("tabs-filter")?.addEventListener("keydown", (e) => { if (e.key === "Enter") e.preventDefault(); });
+
+if (typeof window !== "undefined" && (window.LanguageModel || window.ai?.canCreateTextSession)) {
   const b = document.createElement("button");
   b.textContent = "Suggest tags (on-device)";
-  b.className = "btn"; b.style.background = "#334155";
+  b.className = "btn";
+  b.style.background = "#334155";
   b.addEventListener("click", async () => {
     try {
       const titles = tabRows.slice(0, 5).map((r) => r.title).join("; ");
@@ -178,9 +428,18 @@ if (window.LanguageModel || window.ai?.canCreateTextSession) {
           expectedOutputs: [{ type: "text", languages: ["en"] }],
         });
         out = await s.prompt(`Suggest 5 comma-separated lowercase tags for these tabs: ${titles}`);
-      } else { const s = await window.ai.createTextSession(); out = await s.prompt(`Suggest tags: ${titles}`); }
-      $("tabs-tags").value = out.split(/[,\n]/).map((t) => t.trim().toLowerCase()).filter(Boolean).slice(0, 8).join(", ");
-    } catch (e) { $("tabs-err").textContent = `On-device AI unavailable: ${e.message}`; }
+      } else {
+        const s = await window.ai.createTextSession();
+        out = await s.prompt(`Suggest tags: ${titles}`);
+      }
+      const tagsEl = $("tabs-tags");
+      if (tagsEl) {
+        tagsEl.value = out.split(/[,\n]/).map((t) => t.trim().toLowerCase()).filter(Boolean).slice(0, 8).join(", ");
+      }
+    } catch (e) {
+      const errEl = $("tabs-err");
+      if (errEl) errEl.textContent = `On-device AI unavailable: ${e.message}`;
+    }
   });
-  $("tab-tabs").appendChild(b);
+  $("tab-tabs")?.appendChild(b);
 }

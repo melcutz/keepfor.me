@@ -518,7 +518,7 @@ def test_extension_declares_host_permissions():
         manifest = json.load(f)
     hosts = manifest.get("host_permissions") or []
     assert any("keepfor.me" in h for h in hosts), hosts
-    assert any("workers.dev" in h for h in hosts), hosts
+    assert manifest.get("optional_host_permissions") == ["https://*/*", "http://*/*"]
 
 
 @pytest.mark.asyncio
