@@ -254,6 +254,17 @@ window.__mockSpeech = {
     { name: 'Alice', lang: 'en-GB' },
     { name: 'Amelie', lang: 'fr-FR' }
   ],
+  fireStart: function(index) {
+    const idx = (typeof index === 'number')
+      ? index
+      : (this.activeUtterances.length - 1);
+    if (idx >= 0 && idx < this.activeUtterances.length) {
+      const utt = this.activeUtterances[idx];
+      if (utt && typeof utt.onstart === 'function') {
+        utt.onstart({ type: 'start' });
+      }
+    }
+  },
   fireEnd: function(index) {
     const idx = (typeof index === 'number')
       ? index
@@ -306,6 +317,7 @@ class MockSpeechSynthesisUtterance {
     this.onend = null;
     this.onerror = null;
     this.onboundary = null;
+    this.onstart = null;
   }
 }
 
@@ -353,7 +365,8 @@ Object.defineProperty(window, 'SpeechSynthesisUtterance', {
 
 window.__mockMediaSession = {
   metadata: null,
-  handlers: {}
+  handlers: {},
+  playbackState: 'none'
 };
 if (!('mediaSession' in navigator)) {
   navigator.mediaSession = {};
@@ -364,6 +377,10 @@ navigator.mediaSession.setActionHandler = function(action, handler) {
 Object.defineProperty(navigator.mediaSession, 'metadata', {
   get: function() { return window.__mockMediaSession.metadata; },
   set: function(val) { window.__mockMediaSession.metadata = val; }
+});
+Object.defineProperty(navigator.mediaSession, 'playbackState', {
+  get: function() { return window.__mockMediaSession.playbackState; },
+  set: function(val) { window.__mockMediaSession.playbackState = val; }
 });
 """
 
@@ -1011,3 +1028,240 @@ def test_generic_feedback_still_autohides(pw_context):
     # Wait 3.5s and verify it auto-hid
     page.wait_for_timeout(3500)
     assert feedback.is_hidden()
+
+
+def test_mid_utterance_error_retries_same_sentence(pw_context):
+    """Verify mid-utterance error retries the same sentence without advancing."""
+    body = "<p>First paragraph content.</p><p>Second paragraph content.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="retry-item",
+        title="Retry Article",
+        body=body,
+    )
+    page.click("#reader-listen-btn")
+
+    # Title is spoken
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 1
+    assert spoken[0]["text"] == "Retry Article"
+
+    # Finish title
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # First paragraph starts
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == "First paragraph content."
+
+    # Mid-utterance error on first paragraph after onstart
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireError(1, 'network')")
+    page.wait_for_timeout(100)
+
+    # Position did not advance to second paragraph; same text is retried
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "First paragraph content."
+
+    # Progress still shows Paragraph 2 of 3 (did not advance to Paragraph 3)
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 2 of 3" in progress_text
+
+
+def test_retry_succeeds_resets_counter_for_later_errors(pw_context):
+    """Verify counter resets on completion so later errors still get retried."""
+    body = "<p>Para 1.</p><p>Para 2.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="reset-counter-item",
+        title="Reset Article",
+        body=body,
+    )
+    page.click("#reader-listen-btn")
+
+    # Finish title
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # Para 1 starts (utterance 1), fire error after start
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireError(1, 'network')")
+    page.wait_for_timeout(100)
+
+    # Retry of Para 1 is utterance 2; finish it normally
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert spoken[2]["text"] == "Para 1."
+
+    page.evaluate("window.__mockSpeech.fireStart(2)")
+    page.evaluate("window.__mockSpeech.fireEnd(2)")
+    page.wait_for_timeout(100)
+
+    # Para 2 starts (utterance 3)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 4
+    assert spoken[3]["text"] == "Para 2."
+
+    # Mid-utterance error on Para 2 should also retry because counter was reset
+    page.evaluate("window.__mockSpeech.fireStart(3)")
+    page.evaluate("window.__mockSpeech.fireError(3, 'synthesis-failed')")
+    page.wait_for_timeout(100)
+
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 5
+    assert spoken[4]["text"] == "Para 2."
+
+
+def test_retries_exhausted_falls_back_to_paused_state(pw_context):
+    """Verify retries beyond bound stop in paused state with persistent feedback."""
+    body = "<p>Unstable speech paragraph.</p><p>Next paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="exhaust-item",
+        title="Exhaust Article",
+        body=body,
+    )
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+    page.check("#listen-auto-play-next")
+
+    # Finish title (utterance 0)
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # Initial attempt of paragraph (utterance 1) -> error 1 (retry 1 triggered)
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireError(1, 'network')")
+    page.wait_for_timeout(100)
+
+    # Retry 1 (utterance 2) -> error 2 (retry 2 triggered)
+    page.evaluate("window.__mockSpeech.fireStart(2)")
+    page.evaluate("window.__mockSpeech.fireError(2, 'network')")
+    page.wait_for_timeout(100)
+
+    # Retry 2 (utterance 3) -> error 3 (retries exhausted, stop playback)
+    page.evaluate("window.__mockSpeech.fireStart(3)")
+    page.evaluate("window.__mockSpeech.fireError(3, 'network')")
+    page.wait_for_timeout(100)
+
+    # Verify no more utterances were queued
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 4  # title, attempt 1, retry 1, retry 2
+
+    # Player is in paused state
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Play"
+    assert page.evaluate("window.__mockMediaSession.playbackState") == "paused"
+
+    # Feedback shows persistent message
+    feedback = page.query_selector("#listen-feedback")
+    assert feedback is not None
+    assert not feedback.is_hidden()
+    assert "Playback stopped. Tap play to continue" in feedback.inner_text()
+
+    # Message stays visible beyond 3.0s
+    page.wait_for_timeout(3500)
+    assert not feedback.is_hidden()
+    assert "Playback stopped. Tap play to continue" in feedback.inner_text()
+
+    # Did not advance: still on Paragraph 2 of 3
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 2 of 3" in progress_text
+
+    # Did not mark read or request next unread
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Resuming via play button hides feedback and restarts current paragraph
+    page.click("#listen-play-pause-btn")
+    page.wait_for_timeout(100)
+    assert feedback.is_hidden()
+    spoken_after_play = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken_after_play) == 5
+    assert spoken_after_play[-1]["text"] == "Unstable speech paragraph."
+
+
+def test_cancel_skip_dismiss_does_not_retry(pw_context):
+    """Verify skip, prev, dismiss, and pause cancel speech without triggering retry."""
+    body = "<p>First paragraph.</p><p>Second paragraph.</p><p>Third paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="skip-item",
+        title="Skip Article",
+        body=body,
+    )
+    page.click("#reader-listen-btn")
+
+    # Finish title
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+    # Paragraph 1 is speaking (utterance 1)
+
+    # Clicking next paragraph skips to Paragraph 2
+    page.click("#listen-next-btn")
+    page.wait_for_timeout(100)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "Second paragraph."
+
+    # Clicking prev paragraph moves to Paragraph 1
+    page.click("#listen-prev-btn")
+    page.wait_for_timeout(100)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "First paragraph."
+
+    # Dismissing the player stops speech with no subsequent utterances
+    page.click("#listen-dismiss-btn")
+    page.wait_for_timeout(100)
+    count_after_dismiss = len(page.evaluate("window.__mockSpeech.spoken"))
+    page.wait_for_timeout(200)
+    assert len(page.evaluate("window.__mockSpeech.spoken")) == count_after_dismiss
+
+
+def test_multi_sentence_mid_utterance_error_retries_current_sentence(pw_context):
+    """Verify in a multi-sentence paragraph, only the failing sentence is retried."""
+    # A paragraph longer than 200 chars to trigger splitIntoSentences
+    sent1 = "The first sentence explains the general idea of this paragraph in detail."
+    sent2 = "The second sentence provides crucial context and supporting evidence."
+    sent3 = "The third sentence concludes the thought with a clear final summary."
+    body = f"<p>{sent1} {sent2} {sent3}</p>"
+    page = _make_page(
+        pw_context,
+        item_id="multi-sent-item",
+        title="Multi Sentence Article",
+        body=body,
+    )
+    page.click("#reader-listen-btn")
+
+    # Finish title (utterance 0)
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # Sentence 1 starts (utterance 1)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+    assert sent1 in spoken[1]["text"]
+
+    # Sentence 1 finishes normally
+    page.evaluate("window.__mockSpeech.fireStart(1)")
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    page.wait_for_timeout(100)
+
+    # Sentence 2 starts (utterance 2)
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 3
+    assert sent2 in spoken[2]["text"]
+
+    # Error during Sentence 2
+    page.evaluate("window.__mockSpeech.fireStart(2)")
+    page.evaluate("window.__mockSpeech.fireError(2, 'network')")
+    page.wait_for_timeout(100)
+
+    # Sentence 2 should be retried (utterance 3), NOT skipped to Sentence 3
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 4
+    assert sent2 in spoken[3]["text"]
