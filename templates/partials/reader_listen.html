@@ -192,6 +192,20 @@
   let availableVoices = [];
   let retryCount = 0;
   const MAX_RETRIES = 2;
+  let watchdogTimer = null;
+  let lastProgressAt = 0;
+  let silentSince = null;
+  let currentSentenceIdx = 0;
+  let currentChunkLength = 0;
+  let currentRate = 1.0;
+
+  const WATCHDOG_INTERVAL_MS = 1000;
+  const SILENT_GRACE_MS = 2000;
+  // Bounds for the no-progress timeout when speaking stays true without events.
+  const NO_PROGRESS_MIN_MS = 15000;
+  const NO_PROGRESS_MAX_MS = 60000;
+  const NO_PROGRESS_BASE_MS = 10000;
+  const NO_PROGRESS_PER_CHAR_MS = 150;
 
   function storageGet(k) {
     try {
@@ -251,7 +265,8 @@
     speedSelect.addEventListener('change', () => {
       storageSet(storageKeySpeed, speedSelect.value);
       if (isPlaying) {
-        speakCurrentUnit();
+        retryCount = 0;
+        speakCurrentUnit(currentSentenceIdx);
       }
     });
   }
@@ -357,7 +372,8 @@
     voiceSelect.addEventListener('change', () => {
       storageSet(storageKeyVoice, voiceSelect.value);
       if (isPlaying) {
-        speakCurrentUnit();
+        retryCount = 0;
+        speakCurrentUnit(currentSentenceIdx);
       }
     });
   }
@@ -492,9 +508,89 @@
     return chunks.length > 0 ? chunks : [text];
   }
 
+  function getNoProgressTimeoutMs(chunkLength, rate) {
+    // Some voices never fire onboundary, so scale the stall timeout by chunk
+    // length and playback rate (plus a base buffer) to avoid false triggers.
+    const safeRate = (rate && rate > 0) ? rate : 1.0;
+    const estimated = NO_PROGRESS_BASE_MS + (chunkLength * NO_PROGRESS_PER_CHAR_MS) / safeRate;
+    return Math.max(NO_PROGRESS_MIN_MS, Math.min(NO_PROGRESS_MAX_MS, Math.round(estimated)));
+  }
+
+  function stopWatchdog() {
+    if (watchdogTimer !== null) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    silentSince = null;
+  }
+
+  function noteProgress() {
+    lastProgressAt = Date.now();
+    silentSince = null;
+  }
+
+  function stopOnFailure() {
+    isPlaying = false;
+    retryCount = 0;
+    cancelSpeech();
+    updatePlayPauseBtn();
+    showFeedback('Playback stopped. Tap play to continue', true);
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+  }
+
+  function handleWatchdogStall(sentenceIdx) {
+    stopWatchdog();
+    if (retryCount < MAX_RETRIES) {
+      retryCount++;
+      speakCurrentUnit(sentenceIdx);
+    } else {
+      stopOnFailure();
+    }
+  }
+
+  function startWatchdog(token, sentenceIdx) {
+    stopWatchdog();
+    if (!isPlaying || token !== speechToken) return;
+    noteProgress();
+    watchdogTimer = setInterval(() => {
+      if (!isPlaying || token !== speechToken) {
+        stopWatchdog();
+        return;
+      }
+
+      const synth = window.speechSynthesis;
+      if (!synth) {
+        stopWatchdog();
+        return;
+      }
+
+      const now = Date.now();
+      const isPaused = Boolean(synth.paused);
+      const isActive = Boolean(synth.speaking) || Boolean(synth.pending);
+
+      if (!isPaused && !isActive) {
+        if (silentSince === null) {
+          silentSince = now;
+        } else if (now - silentSince >= SILENT_GRACE_MS) {
+          handleWatchdogStall(sentenceIdx);
+          return;
+        }
+      } else {
+        silentSince = null;
+      }
+
+      if (!isPaused && now - lastProgressAt >= getNoProgressTimeoutMs(currentChunkLength, currentRate)) {
+        handleWatchdogStall(sentenceIdx);
+      }
+    }, WATCHDOG_INTERVAL_MS);
+  }
+
   function cancelSpeech() {
     speechToken++;
     clearTimeout(headingTimer);
+    stopWatchdog();
     try {
       window.speechSynthesis.cancel();
     } catch (_) {}
@@ -519,9 +615,10 @@
 
     if (sentenceIdx >= sentences.length) {
       retryCount = 0;
+      currentSentenceIdx = 0;
       if (unit.isHeading) {
         headingTimer = setTimeout(() => {
-          if (token !== speechToken) return;
+          if (!isPlaying || token !== speechToken) return;
           currentIndex++;
           speakCurrentUnit(0);
         }, 500);
@@ -535,10 +632,12 @@
     const chunkText = sentences[sentenceIdx];
     const utt = new SpeechSynthesisUtterance(chunkText);
     let speechStarted = false;
+    const rate = speedSelect ? (parseFloat(speedSelect.value) || 1.0) : 1.0;
 
-    if (speedSelect) {
-      utt.rate = parseFloat(speedSelect.value) || 1.0;
-    }
+    utt.rate = rate;
+    currentSentenceIdx = sentenceIdx;
+    currentChunkLength = chunkText.length;
+    currentRate = rate;
 
     if (voiceSelect && voiceSelect.value) {
       const chosen = availableVoices.find(v => v.name === voiceSelect.value);
@@ -546,16 +645,21 @@
     }
 
     utt.onstart = function() {
+      if (token !== speechToken) return;
       speechStarted = true;
+      noteProgress();
     };
 
     utt.onboundary = function() {
+      if (token !== speechToken) return;
       speechStarted = true;
+      noteProgress();
     };
 
     utt.onend = function() {
       if (token !== speechToken) return;
       retryCount = 0;
+      noteProgress();
       speakCurrentUnit(sentenceIdx + 1);
     };
 
@@ -569,6 +673,7 @@
       if (isBlocked || failedBeforeStart) {
         isPlaying = false;
         retryCount = 0;
+        stopWatchdog();
         updatePlayPauseBtn();
         showFeedback('Tap play to start', true);
         if ('mediaSession' in navigator) {
@@ -581,17 +686,11 @@
         retryCount++;
         speakCurrentUnit(sentenceIdx);
       } else {
-        isPlaying = false;
-        retryCount = 0;
-        cancelSpeech();
-        updatePlayPauseBtn();
-        showFeedback('Playback stopped. Tap play to continue', true);
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused';
-        }
+        stopOnFailure();
       }
     };
 
+    startWatchdog(token, sentenceIdx);
     try {
       window.speechSynthesis.speak(utt);
     } catch (_) {}
@@ -601,6 +700,8 @@
 
   function handleArticleFinished() {
     isPlaying = false;
+    currentSentenceIdx = 0;
+    stopWatchdog();
     storageRemove(storageKeyPos);
     updatePlayPauseBtn();
     clearHighlight();
@@ -649,6 +750,7 @@
 
     hideFeedback();
     if (currentIndex >= units.length) {
+      currentSentenceIdx = 0;
       const savedPos = storageGet(storageKeyPos);
       if (savedPos !== null) {
         const parsed = parseInt(savedPos, 10);
@@ -664,15 +766,17 @@
     if (window.speechSynthesis.paused) {
       try {
         window.speechSynthesis.resume();
+        startWatchdog(speechToken, currentSentenceIdx);
         return;
       } catch (_) {}
     }
-    speakCurrentUnit();
+    speakCurrentUnit(currentSentenceIdx);
   }
 
   function pause() {
     retryCount = 0;
     isPlaying = false;
+    stopWatchdog();
     updatePlayPauseBtn();
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
@@ -695,25 +799,28 @@
   function prevParagraph() {
     if (currentIndex > 0) {
       retryCount = 0;
+      currentSentenceIdx = 0;
       currentIndex--;
       isPlaying = true;
       updatePlayPauseBtn();
-      speakCurrentUnit();
+      speakCurrentUnit(0);
     }
   }
 
   function nextParagraph() {
     if (currentIndex < units.length - 1) {
       retryCount = 0;
+      currentSentenceIdx = 0;
       currentIndex++;
       isPlaying = true;
       updatePlayPauseBtn();
-      speakCurrentUnit();
+      speakCurrentUnit(0);
     }
   }
 
   function dismiss() {
     retryCount = 0;
+    currentSentenceIdx = 0;
     isPlaying = false;
     cancelSpeech();
     updatePlayPauseBtn();
@@ -728,6 +835,7 @@
 
   function openListen() {
     retryCount = 0;
+    currentSentenceIdx = 0;
     units = extractUnits();
     if (!units.length) {
       showFeedback('Nothing to read aloud');
