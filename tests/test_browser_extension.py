@@ -1295,8 +1295,11 @@ globalThis.fetch = async (url, init) => {{
   const parsedBody = JSON.parse(init?.body || "{{}}");
   mcpCalls.push({{ url: String(url), body: parsedBody }});
   const isSearch = parsedBody?.params?.name === "search_library";
+  const searchItems = [
+    {{ id: "item-1", title: "Item One", url: "https://example.com/one" }}
+  ];
   const contentText = isSearch
-    ? JSON.stringify({{ items: [{{ id: "item-1", title: "Item One", url: "https://example.com/one" }}] }})
+    ? JSON.stringify({{ items: searchItems }})
     : JSON.stringify({{ is_new: true, url: "https://example.com/one" }});
   return {{
     ok: true,

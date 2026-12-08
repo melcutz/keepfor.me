@@ -96,7 +96,9 @@ def test_chrome_package_manifest_and_contents():
             assert manifest.get("version") == "0.3.0"
             assert manifest.get("homepage_url") == "https://keepfor.me"
             assert "key" in manifest
-            assert manifest["key"].startswith("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Xw")
+            assert manifest["key"].startswith(
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Xw"
+            )
 
             expected_perms = [
                 "activeTab",
@@ -214,11 +216,22 @@ def test_store_listing_assets_complete():
     # Privacy practices validation
     privacy = (STORE_DIR / "privacy-practices.md").read_text(encoding="utf-8")
     assert "Single Purpose" in privacy
-    for perm in ["activeTab", "storage", "contextMenus", "identity", "sidePanel", "tabs", "history"]:
+    for perm in [
+        "activeTab",
+        "storage",
+        "contextMenus",
+        "identity",
+        "sidePanel",
+        "tabs",
+        "history",
+    ]:
         assert perm in privacy, f"Missing permission {perm} in privacy sheet"
     assert "no notes are sent" in privacy
     assert "and notes are transmitted" not in privacy
-    assert "credentials stay on this device" in privacy.lower() or "on the user's device" in privacy.lower()
+    assert (
+        "credentials stay on this device" in privacy.lower()
+        or "on the user's device" in privacy.lower()
+    )
 
     # Listing guide validation
     listing = (STORE_DIR / "listing.md").read_text(encoding="utf-8")
@@ -235,7 +248,7 @@ def test_store_listing_assets_complete():
 
 
 def test_chrome_extension_id_derivation_from_key():
-    """Chrome extension ID must equal nnmjlnpeefkmoleblnmfelakaelbbcoh derived from key."""
+    """Chrome extension ID must equal nnmjlnpeefkmoleblnmfelakaelbbcoh."""
     import base64
 
     key_file = STORE_DIR / "chrome-public-key.txt"
@@ -271,16 +284,20 @@ def test_all_shipped_fetches_have_credentials_set():
             start = match.start()
             # Grab the snippet around fetch call (next ~300 chars)
             snippet = content[start : start + 350]
-            assert "credentials" in snippet, (
-                f"fetch call site at {js_path.name}:{start} missing credentials setting:\n{snippet}"
+            msg_missing = (
+                f"fetch at {js_path.name}:{start} missing credentials:\n{snippet}"
             )
-            assert 'credentials: "omit"' in snippet or "credentials: 'omit'" in snippet, (
-                f"fetch call site at {js_path.name}:{start} does not omit credentials:\n{snippet}"
+            assert "credentials" in snippet, msg_missing
+            msg_omit = (
+                f"fetch at {js_path.name}:{start} does not omit credentials:\n{snippet}"
             )
+            assert (
+                'credentials: "omit"' in snippet or "credentials: 'omit'" in snippet
+            ), msg_omit
 
 
 def test_no_inline_event_handlers_or_javascript_urls():
-    """No shipped HTML or JS file may contain inline event attributes or javascript: URLs."""
+    """No shipped HTML or JS file may contain inline event attributes."""
     html_and_js_files = [
         p
         for p in (REPO_ROOT / "browser-extension").rglob("*")
@@ -297,12 +314,16 @@ def test_no_inline_event_handlers_or_javascript_urls():
         for line_idx, line in enumerate(content.splitlines(), 1):
             if inline_attr_re.search(line):
                 # Ensure no HTML inline event attribute
-                assert False, f"Inline event handler found in {rel}:{line_idx} -> {line.strip()}"
+                assert False, (
+                    f"Inline event handler found in {rel}:{line_idx} -> {line.strip()}"
+                )
             if js_url_re.search(line):
                 # Exclude the test regexes / safe checks inside api.js isSkippableUrl
                 if "isSkippableUrl" in line:
                     continue
-                assert False, f"javascript: URL found in {rel}:{line_idx} -> {line.strip()}"
+                assert False, (
+                    f"javascript: URL found in {rel}:{line_idx} -> {line.strip()}"
+                )
 
 
 def test_auth_node_unit_tests():
