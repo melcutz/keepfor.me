@@ -276,6 +276,17 @@ window.__mockSpeech = {
       }
     }
   },
+  fireError: function(index, errorName) {
+    const idx = (typeof index === 'number')
+      ? index
+      : (this.activeUtterances.length - 1);
+    if (idx >= 0 && idx < this.activeUtterances.length) {
+      const utt = this.activeUtterances[idx];
+      if (utt && typeof utt.onerror === 'function') {
+        utt.onerror({ type: 'error', error: errorName || 'not-allowed' });
+      }
+    }
+  },
   fireVoicesChanged: function() {
     if (window.speechSynthesis &&
         typeof window.speechSynthesis.onvoiceschanged === 'function') {
@@ -299,6 +310,7 @@ class MockSpeechSynthesisUtterance {
 }
 
 const mockSpeech = {
+  onvoiceschanged: null,
   get speaking() { return window.__mockSpeech.speaking; },
   get paused() { return window.__mockSpeech.paused; },
   getVoices: function() { return window.__mockSpeech.voices; },
@@ -753,3 +765,172 @@ def test_media_session_registered(pw_context):
     # Calling pause handler pauses speech
     page.evaluate("window.__mockMediaSession.handlers.pause()")
     assert page.evaluate("window.__mockSpeech.paused") is True
+
+
+def test_blocked_autoplay_stops_immediately_on_not_allowed(pw_context):
+    """Verify blocked autoplay with not-allowed stops without skipping or requesting."""
+    body = "<p id='p1'>Paragraph 1</p><p id='p2'>Paragraph 2</p>"
+    page = _make_page(
+        pw_context,
+        item_id="blocked-item",
+        title="Blocked Article",
+        body=body,
+        url="/items/blocked-item?listen=1",
+    )
+
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    # Player should be open from ?listen=1
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    page.check("#listen-mark-read")
+    page.check("#listen-auto-play-next")
+
+    # Fire not-allowed error on the initial utterance
+    page.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page.wait_for_timeout(200)
+
+    # Position should not advance: still on first unit (0)
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 1 of 3" in progress_text
+
+    # localStorage position unchanged
+    saved_pos = page.evaluate("localStorage.getItem('kfm_listen_blocked-item')")
+    assert saved_pos == "0"
+
+    # Player is visible, paused, and feedback shows "Tap play to start"
+    assert not page.query_selector("#reader-listen-player").is_hidden()
+    assert page.evaluate("window.__mockSpeech.paused") is False  # isPlaying set false
+    play_btn_label = page.get_attribute("#listen-play-pause-btn", "aria-label")
+    assert play_btn_label == "Play"
+
+    feedback = page.inner_text("#listen-feedback")
+    assert "Tap play to start" in feedback
+
+    # No requests to read route or next-unread endpoint
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Clicking play retries from the same paragraph and clears feedback message
+    page.click("#listen-play-pause-btn")
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Pause"
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    # Spoken items: first was blocked, second is retry of same text
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == spoken[0]["text"] == "Blocked Article"
+    assert page.query_selector("#listen-feedback").is_hidden()
+
+
+def test_blocked_autoplay_normal_start_not_allowed(pw_context):
+    """Verify normal start when speak() fails before starting stops and prompts play."""
+    body = "<p id='p1'>Paragraph 1</p>"
+    page = _make_page(
+        pw_context,
+        item_id="normal-start-blocked",
+        title="Normal Blocked",
+        body=body,
+    )
+
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
+
+    page.click("#reader-listen-btn")
+    page.check("#listen-mark-read")
+
+    # Fire not-allowed error
+    page.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page.wait_for_timeout(200)
+
+    # Position did not advance
+    progress_text = page.inner_text("#listen-progress")
+    assert "Paragraph 1 of 2" in progress_text
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Play"
+    assert "Tap play to start" in page.inner_text("#listen-feedback")
+
+    for r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+    # Resuming via play button clears feedback and plays same paragraph
+    page.click("#listen-play-pause-btn")
+    assert page.get_attribute("#listen-play-pause-btn", "aria-label") == "Pause"
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) == 2
+    assert spoken[1]["text"] == spoken[0]["text"] == "Normal Blocked"
+
+
+def test_voice_selection_from_article_language(pw_browser):
+    """Verify voice auto-selects matching language of article over page default."""
+    context = pw_browser.new_context()
+    custom_script = MOCK_SPEECH_INIT_SCRIPT.replace(
+        """  voices: [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Alice', lang: 'en-GB' },
+    { name: 'Amelie', lang: 'fr-FR' }
+  ],""",
+        """  voices: [
+    { name: 'Alex', lang: 'en-US' },
+    { name: 'Amelie', lang: 'fr-FR' },
+    { name: 'Maged', lang: 'ar-EG' }
+  ],""",
+    )
+    context.add_init_script(custom_script)
+
+    # French article body lang="fr"
+    fr_body = "<div lang='fr'><p>Bonjour tout le monde.</p></div>"
+    page_fr = _make_page(context, title="Article Francais", body=fr_body)
+    voice_val = page_fr.evaluate("document.getElementById('listen-voice').value")
+    assert voice_val == "Amelie"
+    page_fr.close()
+
+    # Arabic article body lang="ar"
+    ar_body = "<div lang='ar'><p>مرحبا بكم في المقال.</p></div>"
+    page_ar = _make_page(context, title="مقالة عربية", body=ar_body)
+    voice_val_ar = page_ar.evaluate("document.getElementById('listen-voice').value")
+    assert voice_val_ar == "Maged"
+    page_ar.close()
+
+    # Saved user choice in localStorage still wins
+    page_saved = _make_page(context, title="Article Francais", body=fr_body)
+    page_saved.evaluate("localStorage.setItem('kfm_listen_voice', 'Alex')")
+    # Trigger voice repopulation
+    page_saved.evaluate("window.__mockSpeech.fireVoicesChanged()")
+    voice_val_saved = page_saved.evaluate(
+        "document.getElementById('listen-voice').value"
+    )
+    assert voice_val_saved == "Alex"
+    page_saved.close()
+    context.close()
+
+
+def test_clears_saved_position_when_finished(pw_context):
+    """Verify saved speech position is cleared when article completes."""
+    body = "<p>Final paragraph.</p>"
+    page = _make_page(
+        pw_context,
+        item_id="finish-item",
+        title="Finish Article",
+        body=body,
+    )
+
+    page.click("#reader-listen-btn")
+    # Title is unit 0, paragraph is unit 1
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+
+    # Saved pos is currently 1
+    assert page.evaluate("localStorage.getItem('kfm_listen_finish-item')") == "1"
+
+    # Finish paragraph
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+    page.wait_for_timeout(200)
+
+    # Position key in localStorage is removed
+    saved_after = page.evaluate("localStorage.getItem('kfm_listen_finish-item')")
+    assert saved_after is None
+
+    # Restarting Listen (e.g. from play button or after dismiss) begins at start
+    page.click("#listen-play-pause-btn")
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert spoken[-1]["text"] == "Finish Article"
