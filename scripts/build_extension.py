@@ -73,6 +73,8 @@ def security_scan_js(rel_path: str, content: str) -> list[str]:
 def build_firefox_manifest(chrome_manifest: dict) -> dict:
     """Derive Firefox MV3 manifest from Chrome MV3 manifest."""
     fx = json.loads(json.dumps(chrome_manifest))
+    # Firefox does not accept the Chrome public key
+    fx.pop("key", None)
     # Replace sidePanel permission and side_panel key
     if "permissions" in fx:
         fx["permissions"] = [p for p in fx["permissions"] if p != "sidePanel"]
@@ -90,7 +92,7 @@ def build_firefox_manifest(chrome_manifest: dict) -> dict:
             "id": "keepfor@keepfor.me",
             "strict_min_version": "121.0",
             "data_collection_permissions": {
-                "required": ["authenticationInfo", "websiteContent"]
+                "required": ["browsingActivity"]
             },
         }
     }
@@ -294,8 +296,32 @@ def run_build(source_dir: Path, out_dir: Path, check_only: bool = False) -> int:
 
     version = chrome_manifest.get("version", "0.0.0")
 
+    # Read and validate Chrome public key for stable extension ID
+    key_file = source_dir / "store" / "chrome-public-key.txt"
+    if not key_file.exists():
+        print(f"Error: Chrome public key file missing: {key_file}", file=sys.stderr)
+        return 1
+    key_b64 = key_file.read_text("utf-8").strip()
+    try:
+        import base64
+        der_bytes = base64.b64decode(key_b64, validate=True)
+        if len(der_bytes) < 32:
+            raise ValueError("Key too short")
+        # Validate derived extension ID
+        h = hashlib.sha256(der_bytes).digest()[:16]
+        ext_id = "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0x0F)) for b in h)
+        if ext_id != "nnmjlnpeefkmoleblnmfelakaelbbcoh":
+            raise ValueError(f"Extension ID mismatch: got {ext_id}, expected nnmjlnpeefkmoleblnmfelakaelbbcoh")
+    except Exception as e:
+        print(f"Error: Invalid Chrome public key: {e}", file=sys.stderr)
+        return 1
+
+    chrome_manifest_with_key = json.loads(json.dumps(chrome_manifest))
+    chrome_manifest_with_key["key"] = key_b64
+
     # 3. Collect files and write zips
     chrome_files = collect_extension_files(source_dir, "chrome", firefox_manifest)
+    chrome_files["manifest.json"] = json.dumps(chrome_manifest_with_key, indent=2).encode("utf-8")
     firefox_files = collect_extension_files(source_dir, "firefox", firefox_manifest)
 
     chrome_zip = out_dir / f"keepfor-chrome-{version}.zip"

@@ -95,6 +95,8 @@ def test_chrome_package_manifest_and_contents():
             assert manifest.get("manifest_version") == 3
             assert manifest.get("version") == "0.3.0"
             assert manifest.get("homepage_url") == "https://keepfor.me"
+            assert "key" in manifest
+            assert manifest["key"].startswith("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Xw")
 
             expected_perms = [
                 "activeTab",
@@ -140,10 +142,11 @@ def test_firefox_package_manifest_and_contents():
             assert gecko.get("id") == "keepfor@keepfor.me"
             assert gecko.get("strict_min_version") == "121.0"
             assert gecko.get("data_collection_permissions") == {
-                "required": ["authenticationInfo", "websiteContent"]
+                "required": ["browsingActivity"]
             }
 
-            # Firefox must not have side_panel or sidePanel permission
+            # Firefox must not have key, side_panel or sidePanel permission
+            assert "key" not in manifest
             assert "side_panel" not in manifest
             assert "sidePanel" not in manifest.get("permissions", [])
 
@@ -227,6 +230,23 @@ def test_store_listing_assets_complete():
         text = p.read_text(encoding="utf-8")
         assert "\u2014" not in text, f"Em dash found in {p.name}"
         assert "\u2013" not in text, f"En dash found in {p.name}"
+
+
+def test_chrome_extension_id_derivation_from_key():
+    """Chrome extension ID must equal nnmjlnpeefkmoleblnmfelakaelbbcoh derived from key."""
+    import base64
+
+    key_file = STORE_DIR / "chrome-public-key.txt"
+    assert key_file.exists(), "chrome-public-key.txt missing"
+    key_b64 = key_file.read_text("utf-8").strip()
+    der_bytes = base64.b64decode(key_b64, validate=True)
+    assert len(der_bytes) >= 32
+
+    h = hashlib.sha256(der_bytes).digest()[:16]
+    derived_id = "".join(
+        chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0x0F)) for b in h
+    )
+    assert derived_id == "nnmjlnpeefkmoleblnmfelakaelbbcoh"
 
 
 def test_auth_node_unit_tests():
