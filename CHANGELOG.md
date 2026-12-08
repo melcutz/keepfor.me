@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Opt-in CSRF exemptions for OAuth public-client endpoints** (GitHub issue #175):
+  - `SecurityHeadersMiddleware` and `create_app` accept `csrf_exempt_paths` to allow cross-origin mutating requests with session cookies on specific public endpoints that never authenticate with the session cookie (RFC 7591, RFC 6749, RFC 7009).
+  - Exact-path matching only; default remains empty so core behavior is unchanged.
 - **Listen in the Reader** (GitHub issue #176): browser-based text-to-speech audio player in the Reader toolbar powered by the Web Speech API.
   - Floating player with play/pause, paragraph skip (previous/next), speed adjustments (0.8x to 2x), and language-aware OS voice selection.
   - Saves speech position per item in localStorage (`kfm_listen_<itemId>`) to resume playback by paragraph.
