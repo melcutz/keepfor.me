@@ -107,4 +107,566 @@
 .theme-dark .listen-highlight {
   background-color: rgba(161, 98, 7, 0.35);
 }
+.theme-dark #reader-listen-player {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #f1f5f9;
+}
+.theme-dark #reader-listen-player .border-slate-100 {
+  border-color: #334155;
+}
+.theme-dark #reader-listen-player .text-slate-500,
+.theme-dark #reader-listen-player .text-slate-600 {
+  color: #94a3b8;
+}
+.theme-dark #reader-listen-player .bg-slate-100 {
+  background-color: #334155;
+  color: #f1f5f9;
+  border-color: #475569;
+}
+.theme-dark #reader-listen-player .hover\:bg-slate-100:hover {
+  background-color: #334155;
+}
+.theme-sepia #reader-listen-player {
+  background-color: #fbf0d9;
+  border-color: #e2d1b3;
+  color: #433422;
+}
+.theme-sepia #reader-listen-player .border-slate-100 {
+  border-color: #e2d1b3;
+}
+.theme-sepia #reader-listen-player .bg-slate-100 {
+  background-color: #f3e2c3;
+  color: #433422;
+  border-color: #d8c4a0;
+}
+.theme-sepia #reader-listen-player .text-slate-500,
+.theme-sepia #reader-listen-player .text-slate-600 {
+  color: #6e5841;
+}
 </style>
+
+<script>
+(function() {
+  const listenBtn = document.getElementById('reader-listen-btn');
+  const player = document.getElementById('reader-listen-player');
+  const feedback = document.getElementById('listen-feedback');
+  if (!listenBtn || !player) return;
+
+  if (!('speechSynthesis' in window)) {
+    listenBtn.classList.add('hidden');
+    return;
+  }
+
+  const progressEl = document.getElementById('listen-progress');
+  const speedSelect = document.getElementById('listen-speed');
+  const voiceSelect = document.getElementById('listen-voice');
+  const dismissBtn = document.getElementById('listen-dismiss-btn');
+  const prevBtn = document.getElementById('listen-prev-btn');
+  const playPauseBtn = document.getElementById('listen-play-pause-btn');
+  const playIcon = document.getElementById('listen-play-icon');
+  const pauseIcon = document.getElementById('listen-pause-icon');
+  const nextBtn = document.getElementById('listen-next-btn');
+  const followAlongCheckbox = document.getElementById('listen-follow-along');
+  const autoPlayNextCheckbox = document.getElementById('listen-auto-play-next');
+  const markReadCheckbox = document.getElementById('listen-mark-read');
+
+  const itemId = player.dataset.itemId || '';
+  const storageKeyPos = 'kfm_listen_' + itemId;
+  const storageKeySpeed = 'kfm_listen_speed';
+  const storageKeyVoice = 'kfm_listen_voice';
+  const storageKeyFollow = 'kfm_listen_follow_along';
+  const storageKeyAuto = 'kfm_listen_auto_play';
+  const storageKeyMarkRead = 'kfm_listen_mark_read';
+
+  let units = [];
+  let currentIndex = 0;
+  let isPlaying = false;
+  let speechToken = 0;
+  let headingTimer = null;
+  let feedbackTimer = null;
+  let availableVoices = [];
+
+  if (followAlongCheckbox) {
+    const savedFollow = localStorage.getItem(storageKeyFollow);
+    if (savedFollow !== null) {
+      followAlongCheckbox.checked = savedFollow === 'true';
+    }
+    followAlongCheckbox.addEventListener('change', () => {
+      localStorage.setItem(storageKeyFollow, followAlongCheckbox.checked.toString());
+    });
+  }
+
+  if (autoPlayNextCheckbox) {
+    const savedAuto = localStorage.getItem(storageKeyAuto);
+    if (savedAuto !== null) {
+      autoPlayNextCheckbox.checked = savedAuto === 'true';
+    }
+    autoPlayNextCheckbox.addEventListener('change', () => {
+      localStorage.setItem(storageKeyAuto, autoPlayNextCheckbox.checked.toString());
+    });
+  }
+
+  if (markReadCheckbox) {
+    const savedMarkRead = localStorage.getItem(storageKeyMarkRead);
+    if (savedMarkRead !== null) {
+      markReadCheckbox.checked = savedMarkRead === 'true';
+    }
+    markReadCheckbox.addEventListener('change', () => {
+      localStorage.setItem(storageKeyMarkRead, markReadCheckbox.checked.toString());
+    });
+  }
+
+  if (speedSelect) {
+    const savedSpeed = localStorage.getItem(storageKeySpeed);
+    if (savedSpeed) {
+      speedSelect.value = savedSpeed;
+    }
+    speedSelect.addEventListener('change', () => {
+      localStorage.setItem(storageKeySpeed, speedSelect.value);
+      if (isPlaying) {
+        speakCurrentUnit();
+      }
+    });
+  }
+
+  function populateVoices() {
+    if (!voiceSelect || !('speechSynthesis' in window)) return;
+    try {
+      availableVoices = window.speechSynthesis.getVoices() || [];
+    } catch (_) {
+      availableVoices = [];
+    }
+    if (!availableVoices.length) return;
+
+    const docLang = (document.documentElement.lang || navigator.language || 'en').toLowerCase().split('-')[0];
+    const savedVoice = localStorage.getItem(storageKeyVoice);
+
+    voiceSelect.innerHTML = '';
+
+    const sorted = [...availableVoices].sort((a, b) => {
+      const aMatch = (a.lang || '').toLowerCase().startsWith(docLang);
+      const bMatch = (b.lang || '').toLowerCase().startsWith(docLang);
+      if (aMatch && !bMatch) return -1;
+      if (!aMatch && bMatch) return 1;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+
+    sorted.forEach(voice => {
+      const opt = document.createElement('option');
+      opt.value = voice.name;
+      opt.textContent = `${voice.name} (${voice.lang})`;
+      if (savedVoice && voice.name === savedVoice) {
+        opt.selected = true;
+      }
+      voiceSelect.appendChild(opt);
+    });
+
+    if (!voiceSelect.value && sorted.length > 0) {
+      voiceSelect.value = sorted[0].name;
+    }
+  }
+
+  if ('speechSynthesis' in window) {
+    populateVoices();
+    if (window.speechSynthesis.onvoiceschanged !== undefined) {
+      window.speechSynthesis.onvoiceschanged = populateVoices;
+    }
+  }
+
+  if (voiceSelect) {
+    voiceSelect.addEventListener('change', () => {
+      localStorage.setItem(storageKeyVoice, voiceSelect.value);
+      if (isPlaying) {
+        speakCurrentUnit();
+      }
+    });
+  }
+
+  function cleanUnitText(element) {
+    const clone = element.cloneNode(true);
+    const toRemove = clone.querySelectorAll('figcaption, pre, code, img, svg, script, style, noscript');
+    toRemove.forEach(n => n.remove());
+    return clone.textContent.replace(/\s+/g, ' ').trim();
+  }
+
+  function extractUnits() {
+    const list = [];
+    const titleEl = document.querySelector('header h1') || document.querySelector('h1');
+    if (titleEl) {
+      const titleText = cleanUnitText(titleEl);
+      if (titleText) {
+        list.push({ element: titleEl, text: titleText, isHeading: true });
+      }
+    }
+
+    const candidateSelector = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th';
+    const bodyEl = document.getElementById('article-body');
+    const allCandidates = bodyEl ? Array.from(bodyEl.querySelectorAll(candidateSelector)) : [];
+
+    const leafBlocks = allCandidates.filter(el => !el.querySelector(candidateSelector));
+
+    if (leafBlocks.length === 0) {
+      const noteBlocks = document.querySelectorAll('.reader-callout-notes p');
+      noteBlocks.forEach(p => {
+        if (!p.querySelector(candidateSelector)) leafBlocks.push(p);
+      });
+    }
+
+    if (leafBlocks.length === 0 && bodyEl) {
+      const rawText = cleanUnitText(bodyEl);
+      if (rawText) {
+        leafBlocks.push(bodyEl);
+      }
+    }
+
+    leafBlocks.forEach(el => {
+      const text = cleanUnitText(el);
+      if (text) {
+        const isHeading = /^H[1-6]$/i.test(el.tagName);
+        list.push({ element: el, text, isHeading });
+      }
+    });
+
+    return list;
+  }
+
+  function showFeedback(msg) {
+    if (!feedback) return;
+    feedback.textContent = msg;
+    feedback.classList.remove('hidden');
+    clearTimeout(feedbackTimer);
+    feedbackTimer = setTimeout(() => {
+      feedback.classList.add('hidden');
+    }, 3000);
+  }
+
+  function getTopVisibleUnitIndex() {
+    for (let i = 0; i < units.length; i++) {
+      const rect = units[i].element.getBoundingClientRect();
+      if (rect.bottom >= 100) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  function updateHighlight() {
+    units.forEach((u, idx) => {
+      if (idx === currentIndex) {
+        u.element.classList.add('listen-highlight');
+        if (followAlongCheckbox && followAlongCheckbox.checked) {
+          u.element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      } else {
+        u.element.classList.remove('listen-highlight');
+      }
+    });
+  }
+
+  function clearHighlight() {
+    units.forEach(u => u.element.classList.remove('listen-highlight'));
+  }
+
+  function updateProgress() {
+    if (progressEl) {
+      progressEl.textContent = `Paragraph ${currentIndex + 1} of ${units.length}`;
+    }
+  }
+
+  function updatePlayPauseBtn() {
+    if (!playPauseBtn || !playIcon || !pauseIcon) return;
+    if (isPlaying) {
+      playIcon.classList.add('hidden');
+      pauseIcon.classList.remove('hidden');
+      playPauseBtn.setAttribute('aria-label', 'Pause');
+      playPauseBtn.setAttribute('title', 'Pause (Space)');
+    } else {
+      playIcon.classList.remove('hidden');
+      pauseIcon.classList.add('hidden');
+      playPauseBtn.setAttribute('aria-label', 'Play');
+      playPauseBtn.setAttribute('title', 'Play (Space)');
+    }
+  }
+
+  function splitIntoSentences(text) {
+    if (text.length <= 200) return [text];
+    const chunks = [];
+    const regex = /([^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$)/g;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+      const part = match[0].trim();
+      if (part) chunks.push(part);
+    }
+    return chunks.length > 0 ? chunks : [text];
+  }
+
+  function cancelSpeech() {
+    speechToken++;
+    clearTimeout(headingTimer);
+    try {
+      window.speechSynthesis.cancel();
+    } catch (_) {}
+  }
+
+  function speakCurrentUnit(sentenceIdx = 0) {
+    cancelSpeech();
+    const token = speechToken;
+
+    if (currentIndex < 0) currentIndex = 0;
+    if (currentIndex >= units.length) {
+      handleArticleFinished();
+      return;
+    }
+
+    localStorage.setItem(storageKeyPos, currentIndex.toString());
+    updateHighlight();
+    updateProgress();
+
+    const unit = units[currentIndex];
+    const sentences = splitIntoSentences(unit.text);
+
+    if (sentenceIdx >= sentences.length) {
+      if (unit.isHeading) {
+        headingTimer = setTimeout(() => {
+          if (token !== speechToken) return;
+          currentIndex++;
+          speakCurrentUnit(0);
+        }, 500);
+      } else {
+        currentIndex++;
+        speakCurrentUnit(0);
+      }
+      return;
+    }
+
+    const chunkText = sentences[sentenceIdx];
+    const utt = new SpeechSynthesisUtterance(chunkText);
+
+    if (speedSelect) {
+      utt.rate = parseFloat(speedSelect.value) || 1.0;
+    }
+
+    if (voiceSelect && voiceSelect.value) {
+      const chosen = availableVoices.find(v => v.name === voiceSelect.value);
+      if (chosen) utt.voice = chosen;
+    }
+
+    utt.onend = function() {
+      if (token !== speechToken) return;
+      speakCurrentUnit(sentenceIdx + 1);
+    };
+
+    utt.onerror = function(e) {
+      if (token !== speechToken) return;
+      if (e && (e.error === 'canceled' || e.error === 'interrupted')) return;
+      speakCurrentUnit(sentenceIdx + 1);
+    };
+
+    try {
+      window.speechSynthesis.speak(utt);
+    } catch (_) {}
+
+    updateMediaSession();
+  }
+
+  function handleArticleFinished() {
+    isPlaying = false;
+    updatePlayPauseBtn();
+    clearHighlight();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+
+    if (markReadCheckbox && markReadCheckbox.checked && itemId) {
+      fetch('/items/' + itemId + '/read', {
+        method: 'POST',
+        headers: { 'hx-request': 'true' }
+      }).catch(() => {});
+    }
+
+    if (autoPlayNextCheckbox && autoPlayNextCheckbox.checked && itemId) {
+      const customUrl = player.dataset.nextUnreadUrl;
+      const ref = document.referrer ? '?from=' + encodeURIComponent(document.referrer) : '';
+      const nextEndpoint = customUrl || ('/items/' + itemId + '/next-unread' + ref);
+      fetch(nextEndpoint)
+        .then(res => res.json())
+        .then(data => {
+          if (data && data.next_item_id) {
+            window.location.href = '/items/' + data.next_item_id + '?listen=1';
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function play() {
+    if (!units.length) {
+      units = extractUnits();
+      if (!units.length) {
+        showFeedback('Nothing to read aloud');
+        return;
+      }
+    }
+    isPlaying = true;
+    updatePlayPauseBtn();
+    player.classList.remove('hidden');
+    listenBtn.setAttribute('aria-pressed', 'true');
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'playing';
+    }
+
+    if (window.speechSynthesis.paused) {
+      try {
+        window.speechSynthesis.resume();
+        return;
+      } catch (_) {}
+    }
+    speakCurrentUnit();
+  }
+
+  function pause() {
+    isPlaying = false;
+    updatePlayPauseBtn();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
+    try {
+      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+        window.speechSynthesis.pause();
+      }
+    } catch (_) {}
+  }
+
+  function togglePlayPause() {
+    if (isPlaying) {
+      pause();
+    } else {
+      play();
+    }
+  }
+
+  function prevParagraph() {
+    if (currentIndex > 0) {
+      currentIndex--;
+      isPlaying = true;
+      updatePlayPauseBtn();
+      speakCurrentUnit();
+    }
+  }
+
+  function nextParagraph() {
+    if (currentIndex < units.length - 1) {
+      currentIndex++;
+      isPlaying = true;
+      updatePlayPauseBtn();
+      speakCurrentUnit();
+    }
+  }
+
+  function dismiss() {
+    isPlaying = false;
+    cancelSpeech();
+    updatePlayPauseBtn();
+    clearHighlight();
+    player.classList.add('hidden');
+    listenBtn.setAttribute('aria-pressed', 'false');
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'none';
+    }
+  }
+
+  function openListen() {
+    units = extractUnits();
+    if (!units.length) {
+      showFeedback('Nothing to read aloud');
+      return;
+    }
+
+    const savedPos = localStorage.getItem(storageKeyPos);
+    if (savedPos !== null) {
+      const parsed = parseInt(savedPos, 10);
+      if (!isNaN(parsed) && parsed >= 0 && parsed < units.length) {
+        currentIndex = parsed;
+      } else {
+        currentIndex = getTopVisibleUnitIndex();
+      }
+    } else {
+      currentIndex = getTopVisibleUnitIndex();
+    }
+
+    player.classList.remove('hidden');
+    listenBtn.setAttribute('aria-pressed', 'true');
+    play();
+  }
+
+  listenBtn.addEventListener('click', () => {
+    if (player.classList.contains('hidden')) {
+      openListen();
+    } else {
+      dismiss();
+    }
+  });
+
+  if (dismissBtn) {
+    dismissBtn.addEventListener('click', dismiss);
+  }
+
+  if (playPauseBtn) {
+    playPauseBtn.addEventListener('click', togglePlayPause);
+  }
+
+  if (prevBtn) {
+    prevBtn.addEventListener('click', prevParagraph);
+  }
+
+  if (nextBtn) {
+    nextBtn.addEventListener('click', nextParagraph);
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const active = document.activeElement;
+    const tag = (active && active.tagName) || '';
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || (active && active.isContentEditable)) {
+      return;
+    }
+
+    if (e.key === 'l' || e.key === 'L') {
+      e.preventDefault();
+      if (player.classList.contains('hidden')) {
+        openListen();
+      } else {
+        dismiss();
+      }
+      return;
+    }
+
+    if ((e.key === ' ' || e.key === 'Spacebar') && player.contains(active)) {
+      e.preventDefault();
+      togglePlayPause();
+    }
+  });
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    const title = (units[0] && units[0].text) || document.title || 'Reader';
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: title,
+        artist: 'Keepfor',
+        album: 'Reader'
+      });
+      navigator.mediaSession.setActionHandler('play', () => play());
+      navigator.mediaSession.setActionHandler('pause', () => pause());
+      navigator.mediaSession.setActionHandler('previoustrack', () => prevParagraph());
+      navigator.mediaSession.setActionHandler('nexttrack', () => nextParagraph());
+    } catch (_) {}
+  }
+
+  const searchParams = new URLSearchParams(window.location.search);
+  if (searchParams.get('listen') === '1') {
+    openListen();
+  }
+})();
+</script>
