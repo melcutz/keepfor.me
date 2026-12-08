@@ -37,8 +37,8 @@ SCREENSHOTS = [
     },
     {
         "filename": "screenshot-3-settings.png",
-        "caption": "Self-hosted server and access token configuration",
-        "auth_mode": "settings",
+        "caption": "Instant retry and recovery on network or save errors",
+        "auth_mode": "error_retry",
     },
 ]
 
@@ -79,59 +79,65 @@ def make_wrapper_html(popup_path: str, caption: str) -> str:
       align-items: center;
       justify-content: center;
       background: radial-gradient(circle at 50% 35%, #f8fafc 0%, #e2e8f0 100%);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       box-sizing: border-box;
       overflow: hidden;
       user-select: none;
     }}
     .frame-card {{
       background: #ffffff;
-      border-radius: 12px;
-      box-shadow: 0 20px 25px -5px rgba(15, 23, 42, 0.12),
-                  0 8px 10px -6px rgba(15, 23, 42, 0.08);
-      border: 1px solid #cbd5e1;
+      border-radius: 16px;
+      box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.25), 0 0 0 1px rgba(15, 23, 42, 0.08);
       overflow: hidden;
       display: flex;
       flex-direction: column;
     }}
     .frame-header {{
       background: #f1f5f9;
-      padding: 10px 14px;
+      padding: 12px 18px;
       border-bottom: 1px solid #e2e8f0;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
     }}
     .dots {{
       display: flex;
-      gap: 6px;
+      gap: 8px;
     }}
     .dot {{
-      width: 10px;
-      height: 10px;
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
     }}
     .dot-1 {{ background: #f87171; }}
     .dot-2 {{ background: #fbbf24; }}
     .dot-3 {{ background: #34d399; }}
     .title-bar {{
-      font-size: 11px;
+      font-size: 13px;
       color: #64748b;
-      font-weight: 500;
-      margin-left: 8px;
+      font-weight: 600;
+      margin-left: 10px;
+    }}
+    .iframe-container {{
+      width: 512px;
+      height: 576px;
+      overflow: hidden;
+      background: #fcfbf8;
     }}
     iframe {{
       width: 320px;
       height: 360px;
       border: none;
       display: block;
+      transform: scale(1.6);
+      transform-origin: 0 0;
     }}
     .caption {{
-      margin-top: 32px;
-      font-size: 22px;
-      font-weight: 600;
-      color: #1e293b;
-      letter-spacing: -0.01em;
+      margin-top: 36px;
+      font-size: 26px;
+      font-weight: 700;
+      color: #0f172a;
+      letter-spacing: -0.02em;
       text-align: center;
     }}
   </style>
@@ -146,7 +152,9 @@ def make_wrapper_html(popup_path: str, caption: str) -> str:
       </div>
       <div class="title-bar">Keepfor.me Extension</div>
     </div>
-    <iframe id="popup-iframe" src="file://{popup_path}"></iframe>
+    <div class="iframe-container">
+      <iframe id="popup-iframe" src="file://{popup_path}"></iframe>
+    </div>
   </div>
   <div class="caption">{caption}</div>
 </body>
@@ -194,7 +202,7 @@ def generate_screenshots() -> None:
                           sidePanel: { open: () => {} }
                         };
                     """
-                elif mode == "save":
+                elif mode in ("save", "error_retry"):
                     init_script = """
                         window.chrome = {
                           tabs: {
@@ -219,27 +227,6 @@ def generate_screenshots() -> None:
                           sidePanel: { open: () => {} }
                         };
                     """
-                elif mode == "settings":
-                    init_script = """
-                        window.chrome = {
-                          tabs: {
-                            query: (q, cb) => cb([
-                              { url: 'https://example.com/article', title: 'Example' }
-                            ])
-                          },
-                          storage: {
-                            local: { get: (k, cb) => cb({}) },
-                            sync: {
-                              get: (k, cb) => cb({
-                                workerUrl: 'https://app.keepfor.me',
-                                patToken: 'kfm_live_mock_token'
-                              })
-                            }
-                          },
-                          runtime: { sendMessage: () => {} },
-                          sidePanel: { open: () => {} }
-                        };
-                    """
                 else:
                     raise ValueError(f"Unknown auth mode: {mode}")
 
@@ -257,18 +244,30 @@ def generate_screenshots() -> None:
                 frame = page.frame_locator("#popup-iframe")
 
                 if mode == "save":
-                    frame.locator("#tags-input").fill("reading, engineering")
+                    frame.locator("#tags-input").fill("reading, architecture")
                     frame.locator("#status").evaluate(
                         """el => {
-                            el.textContent = 'Saved to Keepfor';
+                            el.textContent = 'Saved & Queued!';
                             el.className = 'status success';
                         }"""
                     )
-                elif mode == "settings":
-                    frame.locator("#toggle-config").click()
-                    frame.locator("#worker-url").fill("https://app.keepfor.me")
-                    frame.locator("#pat-token").fill(
-                        "kfm_live_••••••••••••••••••••••••"
+                elif mode == "error_retry":
+                    frame.locator("#tags-input").fill("reading, architecture")
+                    frame.locator("#status").evaluate(
+                        """el => {
+                            el.textContent = 'Save failed: network timeout';
+                            el.className = 'status error';
+                        }"""
+                    )
+                    frame.locator("#retry-btn").evaluate(
+                        """el => {
+                            el.style.display = 'inline-flex';
+                        }"""
+                    )
+                    frame.locator("#retry-actions").evaluate(
+                        """el => {
+                            el.classList.add('active');
+                        }"""
                     )
 
                 page.wait_for_timeout(100)

@@ -12,8 +12,9 @@ This directory contains metadata, descriptions, review answers, and screenshot a
 * `privacy-practices.md`: Single purpose justification, permission disclosures, and data safety answer sheet.
 * `listing.md`: Step-by-step submission guide for the Chrome Web Store and Mozilla Add-ons.
 * `screenshot-1-signin.png`: 1280x800 screenshot showing the one-click sign-in state.
-* `screenshot-2-save.png`: 1280x800 screenshot showing the active page save state with tags.
-* `screenshot-3-settings.png`: 1280x800 screenshot showing the self-hosted server and token configuration.
+* `screenshot-2-save.png`: 1280x800 screenshot showing the active page save state with tags and queue confirmation.
+* `screenshot-3-settings.png`: 1280x800 screenshot showing error handling with instant retry.
+* `chrome-public-key.txt`: Public key (base64 DER) used to ensure a stable Chrome extension ID (`nnmjlnpeefkmoleblnmfelakaelbbcoh`). The build script injects this key into the Chrome build manifest so the extension ID remains stable across package builds and store updates. The repository source manifest (`browser-extension/manifest.json`) remains without it so unpacked developer builds are unaffected.
 
 ## Regenerating Screenshots
 
