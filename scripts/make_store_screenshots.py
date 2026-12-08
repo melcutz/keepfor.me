@@ -87,7 +87,9 @@ def make_wrapper_html(popup_path: str, caption: str) -> str:
     .frame-card {{
       background: #ffffff;
       border-radius: 16px;
-      box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.25), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      box-shadow:
+        0 25px 50px -12px rgba(15, 23, 42, 0.25),
+        0 0 0 1px rgba(15, 23, 42, 0.08);
       overflow: hidden;
       display: flex;
       flex-direction: column;
