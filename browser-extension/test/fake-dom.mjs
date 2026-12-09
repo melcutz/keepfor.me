@@ -30,6 +30,12 @@ export function createFakeDocument() {
   const byId = new Map();
   const doc = {};
 
+  function unregisterIds(node) {
+    if (!node) return;
+    if (node.id && byId.get(node.id) === node) byId.delete(node.id);
+    for (const c of node.children || []) unregisterIds(c);
+  }
+
   function makeElement(tagName = "div") {
     const attrs = new Map();
     const listeners = {};
@@ -138,6 +144,7 @@ export function createFakeDocument() {
         if (idx !== -1) {
           el.children.splice(idx, 1);
           child.parentNode = null;
+          unregisterIds(child);
         }
         return child;
       },
@@ -159,6 +166,7 @@ export function createFakeDocument() {
       },
       set innerHTML(val) {
         rawHtml = String(val || "");
+        for (const child of el.children) unregisterIds(child);
         el.children = [];
         parseHtmlInto(el, rawHtml);
       },

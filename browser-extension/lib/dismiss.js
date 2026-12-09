@@ -21,7 +21,7 @@ function findDismissButton(el) {
 
 export function createDismissButton({
   doc,
-  onDismiss,
+  onDismiss: handler,
   className = "msg-dismiss",
   id,
 } = {}) {
@@ -40,14 +40,14 @@ export function createDismissButton({
   btn.className = className;
   if (id) btn.id = id;
   btn.textContent = "\u00d7";
-  btn._onDismiss = typeof onDismiss === "function" ? onDismiss : null;
+  btn._dismissHandler = typeof handler === "function" ? handler : null;
 
   if (typeof btn.addEventListener === "function") {
     btn._dismissBound = true;
     btn.addEventListener("click", (e) => {
       e?.preventDefault?.();
       e?.stopPropagation?.();
-      btn._onDismiss?.();
+      btn._dismissHandler?.();
     });
   }
   return btn;
@@ -55,7 +55,7 @@ export function createDismissButton({
 
 export function attachDismiss(
   el,
-  { onDismiss, doc, className = "msg-dismiss", button } = {}
+  { onDismiss: handler, doc, className = "msg-dismiss", button } = {}
 ) {
   if (!el) return null;
   const d = resolveDoc(el, doc);
@@ -71,13 +71,13 @@ export function attachDismiss(
     btn.ariaLabel = DISMISS_LABEL;
     btn.title = DISMISS_LABEL;
     if (!btn.textContent) btn.textContent = "\u00d7";
-    btn._onDismiss = typeof onDismiss === "function" ? onDismiss : null;
+    btn._dismissHandler = typeof handler === "function" ? handler : null;
     if (!btn._dismissBound && typeof btn.addEventListener === "function") {
       btn._dismissBound = true;
       btn.addEventListener("click", (e) => {
         e?.preventDefault?.();
         e?.stopPropagation?.();
-        btn._onDismiss?.();
+        btn._dismissHandler?.();
       });
     }
     if (btn.style) btn.style.display = "inline-flex";
@@ -85,7 +85,7 @@ export function attachDismiss(
   }
 
   if (typeof el.appendChild !== "function") return null;
-  btn = createDismissButton({ doc: d, onDismiss, className });
+  btn = createDismissButton({ doc: d, onDismiss: handler, className });
   if (!btn) return null;
   el.appendChild(btn);
   if (btn.style) btn.style.display = "inline-flex";

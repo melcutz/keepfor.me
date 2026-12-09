@@ -3,8 +3,10 @@
 
 import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
 import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 
 const $ = (id) => document.getElementById(id);
+const TABS_BANNER_DISMISSED_KEY = "kfmSidepanelTabsBannerDismissed";
 
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
@@ -42,6 +44,66 @@ async function storageGet(area, keys) {
     });
   } catch {
     return {};
+  }
+}
+
+async function storageSet(area, items) {
+  if (typeof chrome === "undefined" || !chrome.storage?.[area]?.set) return;
+  try {
+    await new Promise((resolve) => {
+      let settled = false;
+      const maybePromise = chrome.storage[area].set(items, () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+      }
+    });
+  } catch {
+    // Non-fatal storage error
+  }
+}
+
+async function storageRemove(area, keys) {
+  if (typeof chrome === "undefined" || !chrome.storage?.[area]?.remove) return;
+  try {
+    await new Promise((resolve) => {
+      let settled = false;
+      const maybePromise = chrome.storage[area].remove(keys, () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+      }
+    });
+  } catch {
+    // Non-fatal storage error
   }
 }
 
@@ -101,6 +163,47 @@ async function requestHistoryPermission() {
   }
 }
 
+function renderListDeniedMessage(listEl, text) {
+  if (!listEl) return;
+  if (typeof document.createElement === "function" && typeof listEl.appendChild === "function") {
+    const probe = document.createElement("div");
+    if (typeof probe?.querySelector === "function" && typeof probe?.appendChild === "function") {
+      listEl.innerHTML = "";
+      listEl.appendChild(probe);
+      setMessage(probe, text, {
+        className: "item err",
+        dismissible: true,
+        onDismiss: () => {
+          listEl.innerHTML = "";
+        },
+      });
+      return;
+    }
+  }
+  listEl.innerHTML = `<div class="item err">${esc(text)}</div>`;
+}
+
+async function handleGrantTabsClick(listEl) {
+  const granted = await requestTabsPermission();
+  if (granted) {
+    await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
+    await loadTabs();
+  } else {
+    renderListDeniedMessage(listEl, "Tab permission was denied.");
+  }
+}
+
+function renderTabsNeutralNotice(listEl) {
+  if (!listEl) return;
+  listEl.innerHTML = `
+    <div id="tabs-off-notice" class="tabs-off-notice">
+      <span>Tab list is off. Grant permission to list open tabs.</span>
+      <button id="grant-tabs-btn" type="button" class="btn-inline">Grant permission</button>
+    </div>`;
+  const grantBtn = listEl.querySelector?.("#grant-tabs-btn") || $("grant-tabs-btn");
+  grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl));
+}
+
 async function loadTabs() {
   const permitted = await hasTabsPermission();
   if (!permitted) {
@@ -109,19 +212,25 @@ async function loadTabs() {
     if (countEl) countEl.textContent = "";
     const listEl = $("tabs-list");
     if (listEl) {
-      listEl.innerHTML = `
-        <div style="padding: 16px; text-align: center;">
-          <p style="font-size: 12px; color: var(--muted); margin: 0 0 10px;">Reading open tabs requires permission.</p>
-          <button id="grant-tabs-btn" class="btn" style="width: auto; padding: 6px 14px; margin: 0 auto; display: inline-block;">Grant Permission</button>
-        </div>`;
-      $("grant-tabs-btn")?.addEventListener("click", async () => {
-        const granted = await requestTabsPermission();
-        if (granted) {
-          await loadTabs();
-        } else {
-          listEl.innerHTML = `<div class="item err">Tab permission was denied.</div>`;
-        }
-      });
+      const stored = await storageGet("local", [TABS_BANNER_DISMISSED_KEY]);
+      if (stored?.[TABS_BANNER_DISMISSED_KEY]) {
+        renderTabsNeutralNotice(listEl);
+      } else {
+        listEl.innerHTML = `
+          <div id="tabs-perm-banner" class="perm-banner">
+            <p style="font-size: 12px; color: var(--muted); margin: 0 0 10px;">Reading open tabs requires permission.</p>
+            <button id="grant-tabs-btn" class="btn" type="button" style="width: auto; padding: 6px 14px; margin: 0 auto; display: inline-block;">Grant Permission</button>
+          </div>`;
+        const bannerEl = listEl.querySelector?.("#tabs-perm-banner") || $("tabs-perm-banner");
+        attachDismiss(bannerEl, {
+          onDismiss: async () => {
+            await storageSet("local", { [TABS_BANNER_DISMISSED_KEY]: true });
+            renderTabsNeutralNotice(listEl);
+          },
+        });
+        const grantBtn = listEl.querySelector?.("#grant-tabs-btn") || $("grant-tabs-btn");
+        grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl));
+      }
     }
     updateSaveLabels();
     return;
@@ -236,14 +345,17 @@ $("tabs-save")?.addEventListener("click", async () => {
   const saveBtn = $("tabs-save");
 
   if (!checked.length) {
-    if (progEl) progEl.textContent = "Select at least one tab first.";
+    setMessage(progEl, "Select at least one tab first.", { className: "prog", dismissible: true });
     return;
   }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
 
   const auth = await getAuth();
   if (auth.mode === "none") {
-    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
+    setMessage(progEl, "Sign in or configure settings in the extension popup first.", {
+      className: "prog",
+      dismissible: true,
+    });
     return;
   }
 
@@ -252,22 +364,32 @@ $("tabs-save")?.addEventListener("click", async () => {
   const items = checked.map((r) => ({ url: r.url, tags }));
 
   if (saveBtn) saveBtn.disabled = true;
-  if (errEl) errEl.textContent = "";
-  if (progEl) progEl.textContent = `Saving 0/${items.length}...`;
+  clearMessage(errEl);
+  setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
   const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
-    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
+    onProgress: (d, t) => {
+      setMessage(progEl, `Saving ${d}/${t}...`, { className: "prog", dismissible: false });
+    },
   });
 
   const fails = res.filter((r) => !r.ok);
   const done = res.length - fails.length;
   if (progEl) {
-    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
+    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
     progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+    setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
-  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  if (fails.length) {
+    setMessage(errEl, fails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
+      className: "err",
+      dismissible: true,
+    });
+  } else {
+    clearMessage(errEl);
+  }
   markSaved("tabs-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
   if (saveBtn) saveBtn.disabled = false;
@@ -275,7 +397,7 @@ $("tabs-save")?.addEventListener("click", async () => {
 
 loadTabs().catch((e) => {
   const listEl = $("tabs-list");
-  if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+  if (listEl) renderListDeniedMessage(listEl, String(e.message || e));
   updateSaveLabels();
 });
 updateSaveLabels();
@@ -296,7 +418,7 @@ $("hist-go")?.addEventListener("click", async () => {
     const granted = await requestHistoryPermission();
     if (!granted) {
       const listEl = $("hist-list");
-      if (listEl) listEl.innerHTML = `<div class="item err">History permission was denied.</div>`;
+      renderListDeniedMessage(listEl, "History permission was denied.");
       return;
     }
   }
@@ -331,36 +453,49 @@ $("hist-save")?.addEventListener("click", async () => {
   const saveBtn = $("hist-save");
 
   if (!checked.length) {
-    if (progEl) progEl.textContent = "Select at least one item first.";
+    setMessage(progEl, "Select at least one item first.", { className: "prog", dismissible: true });
     return;
   }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
 
   const auth = await getAuth();
   if (auth.mode === "none") {
-    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
+    setMessage(progEl, "Sign in or configure settings in the extension popup first.", {
+      className: "prog",
+      dismissible: true,
+    });
     return;
   }
 
   const tagsInput = $("hist-tags");
   const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
   if (saveBtn) saveBtn.disabled = true;
-  if (errEl) errEl.textContent = "";
-  if (progEl) progEl.textContent = `Saving 0/${checked.length}...`;
+  clearMessage(errEl);
+  setMessage(progEl, `Saving 0/${checked.length}...`, { className: "prog", dismissible: false });
 
   const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
   const res = await saveMany(auth.server, auth.token, checked.map((r) => ({ url: r.url, tags })), {
     saveFn,
-    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
+    onProgress: (d, t) => {
+      setMessage(progEl, `Saving ${d}/${t}...`, { className: "prog", dismissible: false });
+    },
   });
 
   const fails = res.filter((r) => !r.ok);
   const done = res.length - fails.length;
   if (progEl) {
-    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
+    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
     progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+    setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
-  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
+  if (fails.length) {
+    setMessage(errEl, fails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
+      className: "err",
+      dismissible: true,
+    });
+  } else {
+    clearMessage(errEl);
+  }
   markSaved("hist-list", res.filter((r) => r.ok).map((r) => r.url));
   updateSaveLabels();
   if (saveBtn) saveBtn.disabled = false;
@@ -377,7 +512,7 @@ async function runSearch() {
     return;
   }
   if (auth.mode === "none") {
-    if (listEl) listEl.innerHTML = `<div class="item err">Sign in or configure settings in extension popup first.</div>`;
+    renderListDeniedMessage(listEl, "Sign in or configure settings in extension popup first.");
     return;
   }
 
@@ -404,7 +539,7 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
-    if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+    renderListDeniedMessage(listEl, String(e.message || e));
   }
 }
 
@@ -437,8 +572,10 @@ if (typeof window !== "undefined" && (window.LanguageModel || window.ai?.canCrea
         tagsEl.value = out.split(/[,\n]/).map((t) => t.trim().toLowerCase()).filter(Boolean).slice(0, 8).join(", ");
       }
     } catch (e) {
-      const errEl = $("tabs-err");
-      if (errEl) errEl.textContent = `On-device AI unavailable: ${e.message}`;
+      setMessage($("tabs-err"), `On-device AI unavailable: ${e.message}`, {
+        className: "err",
+        dismissible: true,
+      });
     }
   });
   $("tab-tabs")?.appendChild(b);
