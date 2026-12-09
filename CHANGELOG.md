@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tenant-scoped: users only see and manage their own highlights
 
 ### Fixed
+- **Listen skips image-only items and strips image syntax, URLs, and generic labels** (#176): Listen now strips image tags, markdown image syntax, bare URLs, file names, and the generic `Personal Knowledge Note` heading before speaking, treats items with no readable body text as unreadable with a dismissible and auto-clearing "Nothing to read aloud" message, and skips unreadable items on `?listen=1` auto-play without marking them read (bounded to 20 consecutive skips).
 - **Browser extension auth-error banner dismiss and auto-clear** (GitHub issue #175): added a keyboard-accessible dismiss button to the sign-in error banner and cleared it automatically on OAuth sign-in or PAT save.
 - **Exempt existing user tags from short-token and generic URL filtering** (GitHub issue #110):
   - A user's existing tags (e.g. `ai`, `ux`, `css`, `may`, `archive`) are exempt from short-token (<=2 chars) and generic/stopword rules when relevant to an item.
