@@ -330,3 +330,35 @@ test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err, and #s-list errors
   await searchDismiss.click();
   assert.strictEqual(s.el("s-list").innerHTML, "");
 });
+
+test("sidepanel search sanitizes javascript and data hrefs while keeping https links", async (t) => {
+  const s = await loadSidepanel(t, {
+    tag: "search_href_guard",
+    localStore: {
+      workerUrl: "https://keepfor.me/",
+      patToken: "test-pat",
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => [
+        { id: "note-1", item_type: "note", url: "urn:note:note-1", title: "Safe Note" },
+        { id: "bad-1", item_type: "link", url: "javascript:alert(1)", title: "Bad JS" },
+        { id: "bad-2", item_type: "link", url: "data:text/html,xss", title: "Bad Data" },
+        { id: "ok-1", item_type: "link", url: "https://example.com/post?a=1", title: "Safe Link" },
+      ],
+    }),
+  });
+
+  s.el("s-q").value = "test";
+  await s.el("s-go").click();
+  await flushMicrotasks();
+
+  const links = s.el("s-list").querySelectorAll("a");
+  assert.strictEqual(links.length, 4);
+  assert.strictEqual(links[0].getAttribute("href"), "https://keepfor.me/items/note-1");
+  assert.strictEqual(links[1].getAttribute("href"), "#");
+  assert.strictEqual(links[2].getAttribute("href"), "#");
+  assert.strictEqual(links[3].getAttribute("href"), "https://example.com/post?a=1");
+});

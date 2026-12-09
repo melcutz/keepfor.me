@@ -255,6 +255,20 @@ function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function toSafeHttpHref(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "#";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "#";
+    }
+    return parsed.href;
+  } catch {
+    return "#";
+  }
+}
+
 function hostOf(url) {
   try { return new URL(url).host || url; } catch { return url; }
 }
@@ -573,7 +587,8 @@ async function runSearch() {
     if (listEl) {
       listEl.innerHTML = arr.length ? arr.map((it) => {
         const isNote = it.item_type === "note" || (it.url || "").startsWith("urn:note:");
-        const href = isNote ? `${auth.server}/items/${encodeURIComponent(it.id)}` : it.url;
+        const rawHref = isNote ? `${auth.server}/items/${encodeURIComponent(it.id)}` : it.url;
+        const href = toSafeHttpHref(rawHref);
         const title = it.title || (isNote ? "Untitled note" : it.url);
         const sub = isNote ? "Personal note" : it.url;
         return `<div class="item"><span><a href="${esc(href)}" target="_blank" rel="noopener">${esc(title)}</a><br><span class="u">${esc(sub)}</span></span></div>`;

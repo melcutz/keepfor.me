@@ -75,7 +75,7 @@ test("PAT save falls back to library root when item id is missing", async (t) =>
   const h = createPopupDomHarness({
     localStore: {
       workerUrl: "https://keepfor.me/",
-      patToken: "kfm_live_test",
+      patToken: "test-pat",
     },
     fetchImpl: async () => ({
       ok: true,
@@ -453,4 +453,85 @@ test("dismiss buttons render and clear #status, #signin-status, #config-status, 
   assert.notStrictEqual(configDismiss.style.display, "none");
   await configDismiss.click();
   assert.strictEqual(configStatus.style.display, "none");
+});
+
+test("success-state link href uses <server>/items/<id> for https servers and blocks javascript/data schemes", async (t) => {
+  // 1. Valid self-hosted https server with trailing slash and item id sets href to <server>/items/<id>
+  const hHttps = createPopupDomHarness({
+    localStore: {
+      workerUrl: "https://keepfor.me/",
+      patToken: "test-pat",
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 202,
+      json: async () => ({ id: "item-42", is_new: true }),
+    }),
+  });
+  t.after(() => hHttps.clearTimers());
+
+  await hHttps.ready();
+  await hHttps.el("save-btn").click();
+  await flushMicrotasks();
+
+  const validLink = hHttps.el("status-open-library");
+  assert.strictEqual(validLink.href, "https://keepfor.me/items/item-42");
+  assert.strictEqual(validLink.getAttribute("href"), "https://keepfor.me/items/item-42");
+  assert.notStrictEqual(validLink.style.display, "none");
+
+  // 2. Stored server with javascript: or data: scheme never ends up in href or tabs.create
+  for (const badServer of ["javascript:alert(1)", "data:text/html,<script>alert(1)</script>"]) {
+    const hBadStored = createPopupDomHarness({
+      localStore: {
+        kfmOAuth: {
+          server: badServer,
+          accessToken: "tok",
+          user: "u",
+        },
+        kfmLast: {
+          ok: true,
+          id: "item-99",
+          is_new: true,
+          at: Date.now() - 1000,
+        },
+      },
+    });
+    t.after(() => hBadStored.clearTimers());
+
+    await hBadStored.ready();
+    await flushMicrotasks();
+
+    const badLink = hBadStored.el("status-open-library");
+    assert.strictEqual(badLink.href, "#");
+    assert.strictEqual(badLink.style.display, "none");
+    await badLink.click();
+    await hBadStored.el("open-library").click();
+    assert.strictEqual(hBadStored.createdTabs.length, 0);
+  }
+
+  // 3. Typing javascript: or data: into #worker-url is rejected on sign-in and PAT save
+  for (const badInput of ["javascript:alert(1)", "data:text/html,xss"]) {
+    let sentSignin = false;
+    const hInput = createPopupDomHarness({
+      localStore: {},
+      onSendMessage: (msg, cb) => {
+        if (msg.type === "kfm-signin") sentSignin = true;
+        cb?.({ ok: true });
+      },
+    });
+    t.after(() => hInput.clearTimers());
+
+    await hInput.ready();
+    hInput.el("worker-url").value = badInput;
+    await hInput.el("signin-btn").click();
+    await flushMicrotasks();
+    assert.strictEqual(sentSignin, false);
+    assert.strictEqual(hInput.el("signin-status").querySelector(".msg-text").textContent, "Enter a valid http(s) Worker URL.");
+
+    hInput.el("pat-token").value = "test-pat";
+    await hInput.el("save-config-btn").click();
+    await flushMicrotasks();
+    assert.strictEqual(hInput.el("config-status").querySelector(".msg-text").textContent, "Enter a valid http(s) Worker URL.");
+    assert.strictEqual(hInput.el("status-open-library").href, "#");
+  }
 });

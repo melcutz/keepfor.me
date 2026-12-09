@@ -25,10 +25,39 @@ function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
 }
 
+function toSafeServerUrl(server) {
+  const trimmed = normBase(server);
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    const normalized = new URL(`${parsed.origin}${basePath}`);
+    if (normalized.protocol !== "http:" && normalized.protocol !== "https:") {
+      return "";
+    }
+    return normalized.pathname === "/" ? normalized.origin : normalized.href;
+  } catch {
+    return "";
+  }
+}
+
 function buildItemUrl(server, itemId) {
-  const base = normBase(server || DEFAULT_SERVER) || DEFAULT_SERVER;
+  const base = toSafeServerUrl(server);
+  if (!base) return "";
   const id = typeof itemId === "string" ? itemId.trim() : String(itemId || "").trim();
-  return id ? `${base}/items/${encodeURIComponent(id)}` : base;
+  if (!id) return base;
+  try {
+    const itemUrl = new URL(`${base}/items/${encodeURIComponent(id)}`);
+    if (itemUrl.protocol !== "http:" && itemUrl.protocol !== "https:") {
+      return "";
+    }
+    return itemUrl.href;
+  } catch {
+    return "";
+  }
 }
 
 function isSkippableUrl(url) {
@@ -166,9 +195,24 @@ document.addEventListener("DOMContentLoaded", () => {
   ) {
     lastSavedItemId = showLibraryLink && itemId ? String(itemId).trim() : "";
     if (statusOpenLibrary) {
-      statusOpenLibrary.href = showLibraryLink ? buildItemUrl(activeServer, lastSavedItemId) : "#";
+      const candidateHref = showLibraryLink ? buildItemUrl(activeServer, lastSavedItemId) : "";
+      let safeHref = "#";
+      if (candidateHref) {
+        try {
+          const parsedHref = new URL(candidateHref);
+          if (parsedHref.protocol === "http:" || parsedHref.protocol === "https:") {
+            safeHref =
+              parsedHref.pathname === "/" && !lastSavedItemId
+                ? parsedHref.origin
+                : parsedHref.href;
+          }
+        } catch {
+          safeHref = "#";
+        }
+      }
+      statusOpenLibrary.href = safeHref;
       if (statusOpenLibrary.style) {
-        statusOpenLibrary.style.display = showLibraryLink ? "inline-flex" : "none";
+        statusOpenLibrary.style.display = safeHref !== "#" ? "inline-flex" : "none";
       }
     }
     setMessage(statusDiv, text, {
@@ -442,7 +486,8 @@ document.addEventListener("DOMContentLoaded", () => {
   function applyAuthState(mode, user, server) {
     const wasSignedOut = signedOutBy401;
     currentAuthMode = mode;
-    activeServer = normBase(server) || DEFAULT_SERVER;
+    const rawServer = normBase(server);
+    activeServer = rawServer ? toSafeServerUrl(rawServer) : DEFAULT_SERVER;
     if (mode === "oauth") {
       signedOutBy401 = false;
       hideAuthErrorBanner();
@@ -603,7 +648,19 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const customUrl = workerUrlInput ? normBase(workerUrlInput.value) : "";
-    const targetServer = customUrl || activeServer || DEFAULT_SERVER;
+    let targetServer = toSafeServerUrl(activeServer) || DEFAULT_SERVER;
+    if (customUrl) {
+      const safeCustom = toSafeServerUrl(customUrl);
+      if (!safeCustom) {
+        signinBtn.disabled = false;
+        setMessage(signinStatus, "Enter a valid http(s) Worker URL.", {
+          className: "status error",
+          dismissible: true,
+        });
+        return;
+      }
+      targetServer = safeCustom;
+    }
 
     if (targetServer !== DEFAULT_SERVER && chrome.permissions?.request) {
       try {
@@ -717,7 +774,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   saveConfigBtn?.addEventListener("click", async () => {
-    const rawUrl = workerUrlInput ? workerUrlInput.value.trim().replace(/\/+$/, "") : "";
+    const rawUrl = workerUrlInput ? normBase(workerUrlInput.value) : "";
     const patToken = patTokenInput ? patTokenInput.value.trim() : "";
     if (!rawUrl || !patToken) {
       setMessage(configStatus, "Enter both Worker URL and PAT.", {
@@ -727,24 +784,15 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(rawUrl);
-    } catch {
+    const workerUrl = toSafeServerUrl(rawUrl);
+    if (!workerUrl) {
       setMessage(configStatus, "Enter a valid http(s) Worker URL.", {
         className: "status error",
         dismissible: true,
       });
       return;
     }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      setMessage(configStatus, "Enter a valid http(s) Worker URL.", {
-        className: "status error",
-        dismissible: true,
-      });
-      return;
-    }
-    const workerUrl = rawUrl;
+    const parsedUrl = new URL(workerUrl);
 
     if (chrome.permissions?.request) {
       const granted = await chrome.permissions.request({ origins: [`${parsedUrl.origin}/*`] });
@@ -947,14 +995,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function openLibraryTab(e) {
     e?.preventDefault?.();
-    const dest = normBase(activeServer) || DEFAULT_SERVER;
-    chrome.tabs?.create({ url: dest });
+    const dest = toSafeServerUrl(activeServer);
+    if (dest) chrome.tabs?.create({ url: dest });
   }
 
   function openSavedItemTab(e) {
     e?.preventDefault?.();
     const dest = buildItemUrl(activeServer, lastSavedItemId);
-    chrome.tabs?.create({ url: dest });
+    if (dest) chrome.tabs?.create({ url: dest });
   }
 
   openLibraryBtn?.addEventListener("click", openLibraryTab);

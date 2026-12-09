@@ -197,6 +197,12 @@ export function createFakeDocument() {
       set ariaLabel(val) {
         attrs.set("aria-label", String(val));
       },
+      get href() {
+        return attrs.get("href") || "";
+      },
+      set href(val) {
+        attrs.set("href", String(val));
+      },
       get className() {
         return [...classes].join(" ");
       },
