@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import vm from "node:vm";
 import * as dismissLib from "../lib/dismiss.js";
+import * as offlineQueueLib from "../lib/offline-queue.js";
 
 const MAX_HTML_TOKENS = 20000;
 const MAX_ATTRS_PER_TAG = 200;
@@ -318,12 +319,12 @@ export function createFakeDocument() {
         (listeners[ev] ||= []).push(fn);
       },
       async click() {
-        for (const fn of listeners["click"] || []) {
+        for (const fn of [...(listeners["click"] || [])]) {
           await fn({ preventDefault: () => {}, stopPropagation: () => {}, target: el });
         }
       },
       async dispatch(ev, extra = {}) {
-        for (const fn of listeners[ev] || []) {
+        for (const fn of [...(listeners[ev] || [])]) {
           await fn({ preventDefault: () => {}, stopPropagation: () => {}, target: el, ...extra });
         }
       },
@@ -409,7 +410,7 @@ export function createFakeDocument() {
       body.innerHTML = bodyMatch ? bodyMatch[1] : html;
     },
     dispatchReady: async () => {
-      for (const fn of docListeners["DOMContentLoaded"] || []) {
+      for (const fn of [...(docListeners["DOMContentLoaded"] || [])]) {
         await fn();
       }
     },
@@ -431,6 +432,7 @@ export function createPopupDomHarness({
   onSendMessage,
   tabs = [{ url: "https://example.com/current", title: "Current Page" }],
   permissionsGranted = true,
+  isOnline = true,
   useRealTimers = false,
   clock = useRealTimers ? null : createFakeClock(),
 } = {}) {
@@ -441,6 +443,27 @@ export function createPopupDomHarness({
   const popupCode = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
   const createdTabs = [];
   let closeCalls = 0;
+  let online = isOnline;
+  const winListeners = {};
+  const winObj = {
+    close: () => {
+      closeCalls += 1;
+    },
+    addEventListener: (ev, fn) => {
+      (winListeners[ev] ||= []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!winListeners[ev]) return;
+      winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+    },
+    dispatchEvent: async (evOrType) => {
+      const evObj = typeof evOrType === "string" ? { type: evOrType } : evOrType;
+      const list = [...(winListeners[evObj.type] || [])];
+      for (const fn of list) {
+        await fn(evObj);
+      }
+    },
+  };
 
   const sandbox = {
     console,
@@ -450,16 +473,21 @@ export function createPopupDomHarness({
     Number,
     Map,
     Set,
+    navigator: {
+      get onLine() {
+        return online;
+      },
+    },
     __libs: {
       "dismiss.js": dismissLib,
+      "offline-queue.js": offlineQueueLib,
     },
     setTimeout: useRealTimers ? setTimeout : clock.setTimeout,
     clearTimeout: useRealTimers ? clearTimeout : clock.clearTimeout,
-    window: {
-      close: () => {
-        closeCalls += 1;
-      },
-    },
+    window: winObj,
+    addEventListener: winObj.addEventListener,
+    removeEventListener: winObj.removeEventListener,
+    dispatchEvent: winObj.dispatchEvent,
     document: doc,
     fetch: fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({}) })),
     chrome: {
@@ -543,6 +571,10 @@ export function createPopupDomHarness({
     timers: clock ? clock.timers : [],
     clearTimers: () => clock?.clearAll(),
     getCloseCalls: () => closeCalls,
+    setOnline: (v) => {
+      online = Boolean(v);
+    },
+    dispatchWindowEvent: (ev) => winObj.dispatchEvent(ev),
     el: (id) => doc.getElementById(id),
     ready: () => doc.dispatchReady(),
   };
