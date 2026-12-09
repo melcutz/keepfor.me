@@ -318,6 +318,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let signedOutBy401 = false;
   let showMainTimer = null;
   let queueNoticeDismissed = false;
+  let showingOfflineStatus = false;
 
   const isOnline = () =>
     isOnlineStatus(typeof navigator !== "undefined" ? navigator : undefined);
@@ -351,6 +352,7 @@ document.addEventListener("DOMContentLoaded", () => {
       className,
       dismissible,
       onDismiss: () => {
+        showingOfflineStatus = false;
         const keepReauth =
           keepReauthOnDismiss ||
           Boolean(reauthBtn && reauthBtn.style?.display && reauthBtn.style.display !== "none");
@@ -361,6 +363,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function clearStatus() {
+    showingOfflineStatus = false;
     hideStatusExtras();
     clearMessage(statusDiv);
   }
@@ -370,6 +373,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const count = Array.isArray(items) ? items.length : 0;
     if (count === 0) {
       queueNoticeDismissed = false;
+      clearMessage(queueStatusDiv);
+      return;
+    }
+    if (showingOfflineStatus && count <= 1) {
       clearMessage(queueStatusDiv);
       return;
     }
@@ -979,6 +986,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   function showSaveSuccess(isNew) {
+    showingOfflineStatus = false;
     const text = isNew ? "Saved" : "Updated tags!";
     setStatus(text, {
       className: "status success",
@@ -1009,6 +1017,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    showingOfflineStatus = false;
     hideStatusExtras();
     clearMessage(dupeDiv);
     setStatus("Saving...", { className: "status", dismissible: false });
@@ -1038,13 +1047,14 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (isNetworkError(err, { isOnline: isOnline() })) {
         const browserOnline = isOnline();
         queueNoticeDismissed = false;
-        await offlineQueue.enqueue({ url: rawUrl, title, tags });
-        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+        showingOfflineStatus = true;
         hideStatusExtras();
         setStatus(getFriendlyErrorMessage(err, { isOnline: browserOnline }), {
           className: "status",
           dismissible: true,
         });
+        await offlineQueue.enqueue({ url: rawUrl, title, tags });
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
       } else {
         setStatus(err.message || "Save failed", {
           className: "status error",

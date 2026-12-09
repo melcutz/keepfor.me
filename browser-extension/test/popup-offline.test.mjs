@@ -20,7 +20,7 @@ function mcpSaveResponse(isNew = true) {
   };
 }
 
-test("popup offline save queues item, shows friendly message, never Failed to fetch, and renders waiting line with x", async (t) => {
+test("popup offline save queues item, shows exactly one friendly message with x, never Failed to fetch, and hides duplicate waiting line", async (t) => {
   const h = createPopupDomHarness({
     isOnline: false,
     localStore: {
@@ -42,10 +42,12 @@ test("popup offline save queues item, shows friendly message, never Failed to fe
   await h.el("save-btn").click();
   await flushMicrotasks();
 
+  assert.strictEqual(h.el("status").style.display, "block");
   assert.strictEqual(
     h.el("status-text").textContent,
     "You're offline. Keepfor will save this when you're back online."
   );
+  assert.ok(h.el("status").querySelector('button[aria-label="Dismiss"]'));
   assert.strictEqual(h.el("retry-actions").classList.contains("active"), false);
   assert.strictEqual(h.doc.body.textContent.includes("Failed to fetch"), false);
 
@@ -55,6 +57,52 @@ test("popup offline save queues item, shows friendly message, never Failed to fe
   assert.deepStrictEqual(queue[0].tags, ["tech", "reading"]);
 
   const queueStatus = h.el("queue-status");
+  assert.strictEqual(queueStatus.style.display, "none");
+  assert.strictEqual(queueStatus.querySelector(".msg-text")?.textContent || "", "");
+  assert.strictEqual(
+    h.doc.body.textContent.includes("waiting for connection"),
+    false,
+    "exactly one offline message should be shown"
+  );
+});
+
+test("popup shows waiting-count line on later open and when count exceeds the just-saved item", async (t) => {
+  const sharedStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "valid-token",
+      user: "tester",
+    },
+  };
+  const h1 = createPopupDomHarness({
+    isOnline: false,
+    localStore: sharedStore,
+    tabs: [{ url: "https://example.com/first-offline", title: "First Offline" }],
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  t.after(() => h1.clearTimers());
+
+  await h1.ready();
+  await h1.el("save-btn").click();
+  await flushMicrotasks();
+  assert.strictEqual(h1.el("queue-status").style.display, "none");
+
+  // Reopen later with 1 queued item and no offline status message: waiting line appears with x
+  const h2 = createPopupDomHarness({
+    isOnline: false,
+    localStore: sharedStore,
+    tabs: [{ url: "https://example.com/second-offline", title: "Second Offline" }],
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  t.after(() => h2.clearTimers());
+
+  await h2.ready();
+  await flushMicrotasks();
+  const queueStatus = h2.el("queue-status");
   assert.strictEqual(queueStatus.style.display, "block");
   assert.strictEqual(
     queueStatus.querySelector(".msg-text").textContent,
@@ -64,7 +112,18 @@ test("popup offline save queues item, shows friendly message, never Failed to fe
   assert.ok(qDismiss);
   await qDismiss.click();
   assert.strictEqual(queueStatus.style.display, "none");
-  assert.strictEqual(h.localStore.kfmOfflineQueue.length, 1);
+  assert.strictEqual(sharedStore.kfmOfflineQueue.length, 1);
+
+  // Saving a second distinct URL while offline updates queue count > 1 and shows waiting line
+  await h2.el("save-btn").click();
+  await flushMicrotasks();
+  assert.strictEqual(sharedStore.kfmOfflineQueue.length, 2);
+  assert.strictEqual(h2.el("status").style.display, "block");
+  assert.strictEqual(queueStatus.style.display, "block");
+  assert.strictEqual(
+    queueStatus.querySelector(".msg-text").textContent,
+    "2 saves waiting for connection"
+  );
 });
 
 test("popup online-but-unreachable save queues item and shows automatic retry message", async (t) => {
@@ -90,6 +149,7 @@ test("popup online-but-unreachable save queues item and shows automatic retry me
     h.el("status-text").textContent,
     "Can't reach Keepfor right now. It will retry saving this automatically."
   );
+  assert.strictEqual(h.el("queue-status").style.display, "none");
   assert.strictEqual(h.doc.body.textContent.includes("Failed to fetch"), false);
   assert.strictEqual(h.localStore.kfmOfflineQueue.length, 1);
   assert.strictEqual(h.localStore.kfmOfflineQueue[0].url, "https://example.com/unreachable");
