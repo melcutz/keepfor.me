@@ -1586,3 +1586,465 @@ def test_watchdog_resets_on_paragraph_skip(pw_context):
     spoken = page.evaluate("window.__mockSpeech.spoken")
     assert len(spoken) == 3
     assert spoken[2]["text"] == "Second short paragraph."
+
+
+def test_listen_imageonly_url_item_with_heading_matching_alt(pw_context):
+    """Verify image URL item with alt matching heading shows message without speech."""
+    body = (
+        '<figure><img src="https://example.com/sunset-beach.png" '
+        'alt="sunset-beach"></figure>'
+    )
+    page = _make_page(
+        pw_context,
+        item_id="img-url-item",
+        title="sunset-beach",
+        body=body,
+    )
+    requests = []
+    page.on("request", lambda r: requests.append((r.method, r.url)))
+
+    page.click("#reader-listen-btn")
+    page.wait_for_timeout(100)
+
+    assert page.query_selector("#reader-listen-player").is_hidden()
+    feedback = page.query_selector("#listen-feedback")
+    assert feedback is not None
+    assert not feedback.is_hidden()
+    assert "Nothing to read aloud" in feedback.inner_text()
+    assert page.evaluate("window.__mockSpeech.spoken") == []
+    for method, r_url in requests:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
+
+
+def test_listen_imageonly_note_markdown_and_literal_img_tag(pw_context):
+    """Verify image-only notes with generic label never speak or open player."""
+    cases = [
+        "<p>![](https://example.com/x.png)</p>",
+        '<p>&lt;img src="https://example.com/x.png" alt=""&gt;</p>',
+        '<p>!<a href="https://example.com/x.png">https://example.com/x.png</a></p>',
+        '<figure><img src="https://example.com/x.png" alt=""></figure>',
+    ]
+    for idx, body in enumerate(cases):
+        page = _make_page(
+            pw_context,
+            item_id=f"img-note-{idx}",
+            title="Personal Knowledge Note",
+            body=body,
+        )
+        if idx == 3:
+            page.evaluate(
+                """
+                const notes = document.createElement('div');
+                notes.className = 'reader-callout-notes';
+                notes.innerHTML = '<p>Why I kept this</p>';
+                document.body.appendChild(notes);
+                """
+            )
+        requests = []
+        page.on("request", lambda r: requests.append((r.method, r.url)))
+
+        page.click("#reader-listen-btn")
+        page.wait_for_timeout(100)
+
+        assert page.query_selector("#reader-listen-player").is_hidden()
+        feedback = page.query_selector("#listen-feedback")
+        assert feedback is not None
+        assert not feedback.is_hidden()
+        assert "Nothing to read aloud" in feedback.inner_text()
+        spoken = page.evaluate("window.__mockSpeech.spoken")
+        assert spoken == []
+        for _, r_url in requests:
+            assert "/read" not in r_url
+            assert "/next-unread" not in r_url
+        page.close()
+
+
+def test_listen_imageonly_descriptive_alt_and_generic_label_behavior(pw_context):
+    """Verify descriptive alt speaks while filenames, URLs, and generic label do not."""
+    # 1. Image with real alt text inside otherwise empty body
+    page1 = _make_page(
+        pw_context,
+        item_id="img-alt-only",
+        title="Rainfall Report",
+        body=(
+            '<figure><img src="https://example.com/rain.png" '
+            'alt="A chart of monthly rainfall"></figure>'
+        ),
+    )
+    page1.click("#reader-listen-btn")
+    spoken1 = page1.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken1) == 1
+    assert spoken1[0]["text"] == "Rainfall Report"
+    page1.evaluate("window.__mockSpeech.fireEnd(0)")
+    page1.wait_for_timeout(600)
+    spoken1 = page1.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken1) == 2
+    assert spoken1[1]["text"] == "A chart of monthly rainfall"
+    page1.close()
+
+    # 2. Image inside paragraph with other text, markdown syntax, filenames, and URLs
+    body2 = (
+        "<p>Look at <img src='https://example.com/a.png' "
+        "alt='A chart of monthly rainfall'> "
+        "and ![diagram.png](https://example.com/diagram.png) "
+        "and ![Annual growth](https://example.com/growth.webp) "
+        "and !<a href='https://example.com/rain.avif?w=400'>Spring showers</a> "
+        "and &lt;img src='https://example.com/y.png' alt='Autumn leaves'&gt; "
+        "and https://example.com/raw.jpg and notes.pdf today.</p>"
+    )
+    page2 = _make_page(
+        pw_context,
+        item_id="img-alt-inline",
+        title="Summary Article",
+        body=body2,
+    )
+    page2.click("#reader-listen-btn")
+    page2.evaluate("window.__mockSpeech.fireEnd(0)")
+    page2.wait_for_timeout(600)
+    spoken2 = page2.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken2) == 2
+    assert spoken2[0]["text"] == "Summary Article"
+    body_text = spoken2[1]["text"]
+    assert "A chart of monthly rainfall" in body_text
+    assert "Annual growth" in body_text
+    assert "Spring showers" in body_text
+    assert "Autumn leaves" in body_text
+    assert "Look at" in body_text
+    assert "today." in body_text
+    for forbidden in ("a.png", "diagram.png", "raw.jpg", "notes.pdf", "https://", "!["):
+        assert forbidden not in body_text
+    page2.close()
+
+    # 3. Readable body under generic note label speaks body, never the label
+    page3 = _make_page(
+        pw_context,
+        item_id="note-readable",
+        title="Personal Knowledge Note",
+        body="<p>Actual note content worth reading.</p>",
+    )
+    page3.click("#reader-listen-btn")
+    spoken3 = page3.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken3) == 1
+    assert spoken3[0]["text"] == "Actual note content worth reading."
+    assert all("Personal Knowledge Note" not in s["text"] for s in spoken3)
+    page3.close()
+
+    # 4. Readable body under URL-only heading speaks body, never the URL
+    page4 = _make_page(
+        pw_context,
+        item_id="url-heading-readable",
+        title="https://example.com/article",
+        body="<p>Readable body text.</p>",
+    )
+    page4.click("#reader-listen-btn")
+    spoken4 = page4.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken4) == 1
+    assert spoken4[0]["text"] == "Readable body text."
+    page4.close()
+
+
+def test_listen_imageonly_feedback_dismiss_button_and_autoclear(pw_context):
+    """Verify feedback dismiss button (click + keyboard) and auto-clear timer."""
+    page = _make_page(
+        pw_context,
+        item_id="feedback-dismiss",
+        title="Personal Knowledge Note",
+        body="<p>![](https://example.com/x.png)</p>",
+        use_clock=True,
+    )
+
+    page.click("#reader-listen-btn")
+    feedback = page.query_selector("#listen-feedback")
+    dismiss_btn = page.query_selector("#listen-feedback-dismiss")
+    assert feedback is not None and not feedback.is_hidden()
+    assert dismiss_btn is not None and not dismiss_btn.is_hidden()
+    assert dismiss_btn.get_attribute("aria-label") == "Dismiss"
+    assert "Nothing to read aloud" in feedback.inner_text()
+
+    # Click dismiss x button hides feedback
+    page.click("#listen-feedback-dismiss")
+    assert feedback.is_hidden()
+
+    # Keyboard activation on dismiss button also hides feedback
+    page.click("#reader-listen-btn")
+    assert not feedback.is_hidden()
+    page.focus("#listen-feedback-dismiss")
+    page.keyboard.press("Enter")
+    assert feedback.is_hidden()
+
+    # Auto-clears after a few seconds
+    page.click("#reader-listen-btn")
+    assert not feedback.is_hidden()
+    page.clock.run_for(3500)
+    assert feedback.is_hidden()
+
+    # Dismiss button also works on persistent blocked-autoplay message
+    page_blocked = _make_page(
+        pw_context,
+        item_id="feedback-dismiss-persistent",
+        title="Readable Article",
+        body="<p>Body text.</p>",
+    )
+    page_blocked.click("#reader-listen-btn")
+    page_blocked.evaluate("window.__mockSpeech.fireError(0, 'not-allowed')")
+    page_blocked.wait_for_timeout(100)
+    fb_persistent = page_blocked.query_selector("#listen-feedback")
+    assert not fb_persistent.is_hidden()
+    assert "Tap play to start" in fb_persistent.inner_text()
+    page_blocked.click("#listen-feedback-dismiss")
+    assert fb_persistent.is_hidden()
+    page_blocked.close()
+
+
+def test_listen_imageonly_autoplay_skips_with_from_context(pw_context):
+    """Verify ?listen=1 on unreadable item skips using ?from= without marking read."""
+    captured_next_urls = []
+    read_calls = []
+
+    page = pw_context.new_page()
+    page.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page.route(
+        "https://testserver/items/img-skip-1/read",
+        lambda r: (read_calls.append(r.method), r.fulfill(status=200, body="")),
+    )
+
+    def handle_next_unread(route):
+        captured_next_urls.append(route.request.url)
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"next_item_id": "item-target-2"}',
+        )
+
+    page.route("https://testserver/items/img-skip-1/next-unread*", handle_next_unread)
+
+    partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": "img-skip-1"}
+    )
+    target_html = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": "item-target-2"}
+    )
+
+    def handle_page(route):
+        if "img-skip-1" in route.request.url:
+            html = (
+                "<!DOCTYPE html><html><head><title>Img</title></head><body>"
+                f"<div id='toolbar'>{partial_html}</div>"
+                "<header><h1>photo.png</h1></header>"
+                "<div id='article-body'>"
+                "<figure><img src='https://example.com/photo.png' alt=''></figure>"
+                "</div></body></html>"
+            )
+            route.fulfill(status=200, content_type="text/html", body=html)
+        elif "item-target-2" in route.request.url:
+            html = (
+                "<!DOCTYPE html><html><head><title>Target</title></head><body>"
+                f"<div id='toolbar'>{target_html}</div>"
+                "<header><h1>Readable Target</h1></header>"
+                "<div id='article-body'><p>Target paragraph.</p></div>"
+                "</body></html>"
+            )
+            route.fulfill(status=200, content_type="text/html", body=html)
+        else:
+            route.fulfill(status=200, content_type="text/html", body="<html></html>")
+
+    page.route("https://testserver/items/*", handle_page)
+    page.goto("https://testserver/items/img-skip-1?listen=1&from=%2F%3Ftag%3Dx")
+    page.wait_for_url("**/items/item-target-2?listen=1", timeout=5000)
+
+    assert len(captured_next_urls) == 1
+    assert "from=%2F%3Ftag%3Dx" in captured_next_urls[0]
+    assert read_calls == []
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) >= 1
+    assert spoken[0]["text"] == "Readable Target"
+
+
+def test_listen_imageonly_autoplay_reads_custom_next_unread_url_at_hop_time(pw_context):
+    """Verify data-next-unread-url set after partial is read at hop time."""
+    captured_custom_urls = []
+    read_calls = []
+
+    page = pw_context.new_page()
+    page.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page.route(
+        "https://testserver/items/img-custom/read",
+        lambda r: (read_calls.append(r.method), r.fulfill(status=200, body="")),
+    )
+    page.route(
+        "https://testserver/custom/next-unread*",
+        lambda r: (
+            captured_custom_urls.append(r.request.url),
+            r.fulfill(
+                status=200,
+                content_type="application/json",
+                body='{"next_item_id": "custom-target"}',
+            ),
+        ),
+    )
+
+    partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": "img-custom"}
+    )
+
+    def handle_page(route):
+        if "img-custom" in route.request.url:
+            html = (
+                "<!DOCTYPE html><html><head><title>Custom</title></head><body>"
+                f"<div id='toolbar'>{partial_html}</div>"
+                "<script>"
+                "document.getElementById('reader-listen-player')"
+                ".dataset.nextUnreadUrl = '/custom/next-unread?tag=cloud';"
+                "</script>"
+                "<header><h1>Personal Knowledge Note</h1></header>"
+                "<div id='article-body'>"
+                "<p>![](https://example.com/only.png)</p>"
+                "</div></body></html>"
+            )
+            route.fulfill(status=200, content_type="text/html", body=html)
+        else:
+            route.fulfill(status=200, content_type="text/html", body="<html></html>")
+
+    page.route("https://testserver/items/*", handle_page)
+    page.goto("https://testserver/items/img-custom?listen=1")
+    page.wait_for_url("**/items/custom-target?listen=1", timeout=5000)
+
+    assert captured_custom_urls == ["https://testserver/custom/next-unread?tag=cloud"]
+    assert read_calls == []
+
+
+def test_listen_imageonly_autoplay_no_next_item_and_skip_bound(pw_context):
+    """Verify stopping when no next unread exists and bounding consecutive skips."""
+    # Part A: No next unread item stops with feedback, no navigation, no mark-read
+    read_calls = []
+    next_calls = []
+    page_a = pw_context.new_page()
+    page_a.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page_a.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page_a.route(
+        "https://testserver/items/img-last/read",
+        lambda r: (read_calls.append(r.request.url), r.fulfill(status=200, body="")),
+    )
+    page_a.route(
+        "https://testserver/items/img-last/next-unread*",
+        lambda r: (
+            next_calls.append(r.request.url),
+            r.fulfill(
+                status=200,
+                content_type="application/json",
+                body='{"next_item_id": null}',
+            ),
+        ),
+    )
+    partial_last = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": "img-last"}
+    )
+    page_a.route(
+        "https://testserver/items/img-last*",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="text/html",
+            body=(
+                "<!DOCTYPE html><html><head><title>Last</title></head><body>"
+                f"<div id='toolbar'>{partial_last}</div>"
+                "<header><h1>Personal Knowledge Note</h1></header>"
+                "<div id='article-body'><p>![](https://example.com/a.png)</p></div>"
+                "</body></html>"
+            ),
+        ),
+    )
+    page_a.goto("https://testserver/items/img-last?listen=1")
+    page_a.wait_for_selector("#listen-feedback:not(.hidden)", timeout=3000)
+
+    assert "/items/img-last?listen=1" in page_a.url
+    assert page_a.query_selector("#reader-listen-player").is_hidden()
+    assert "Nothing to read aloud" in page_a.inner_text("#listen-feedback")
+    assert len(next_calls) == 1
+    assert read_calls == []
+    assert page_a.evaluate("window.__mockSpeech.spoken") == []
+
+    # Manual click on Listen button must NOT trigger another next-unread skip
+    page_a.click("#reader-listen-btn")
+    page_a.wait_for_timeout(150)
+    assert len(next_calls) == 1
+    page_a.close()
+
+    # Part B: Consecutive skip bound stops an infinite chain of unreadable items
+    chain_next_calls = []
+    chain_read_calls = []
+    page_b = pw_context.new_page()
+    page_b.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page_b.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page_b.route(
+        "https://testserver/items/*/read",
+        lambda r: (
+            chain_read_calls.append(r.request.url),
+            r.fulfill(status=200, body=""),
+        ),
+    )
+
+    def handle_chain_next(route):
+        url = route.request.url
+        chain_next_calls.append(url)
+        item_part = url.split("/items/")[1].split("/next-unread")[0]
+        idx = int(item_part.split("-")[1])
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=f'{{"next_item_id": "chain-{idx + 1}"}}',
+        )
+
+    def handle_chain_page(route):
+        url = route.request.url
+        item_part = url.split("/items/")[1].split("?")[0]
+        partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+            item={"id": item_part}
+        )
+        html = (
+            "<!DOCTYPE html><html><head><title>Chain</title></head><body>"
+            f"<div id='toolbar'>{partial_html}</div>"
+            "<header><h1>Personal Knowledge Note</h1></header>"
+            "<div id='article-body'><p>![](https://example.com/x.png)</p></div>"
+            "</body></html>"
+        )
+        route.fulfill(status=200, content_type="text/html", body=html)
+
+    page_b.route("https://testserver/items/*/next-unread*", handle_chain_next)
+    page_b.route("https://testserver/items/chain-*", handle_chain_page)
+
+    page_b.goto("https://testserver/items/chain-0?listen=1")
+    page_b.wait_for_selector("#listen-feedback:not(.hidden)", timeout=10000)
+
+    assert "Nothing to read aloud" in page_b.inner_text("#listen-feedback")
+    assert page_b.query_selector("#reader-listen-player").is_hidden()
+    assert len(chain_next_calls) == 20
+    assert chain_read_calls == []
+    assert page_b.evaluate("window.__mockSpeech.spoken") == []
+    page_b.close()
