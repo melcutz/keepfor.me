@@ -973,12 +973,12 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (err.status === 401 || err.message === "Signed out, sign in again") {
         markSignedOut({ saveDraft: true, url: rawUrl });
       } else if (isNetworkError(err, { isOnline: isOnline() })) {
-        const onlineNow = isOnline();
+        const browserOnline = isOnline();
         queueNoticeDismissed = false;
         await offlineQueue.enqueue({ url: rawUrl, title, tags });
         chrome.storage?.local?.remove?.(["kfmPendingSave"]);
         hideStatusExtras();
-        setStatus(getFriendlyErrorMessage(err, { isOnline: onlineNow }), {
+        setStatus(getFriendlyErrorMessage(err, { isOnline: browserOnline }), {
           className: "status",
           dismissible: true,
         });

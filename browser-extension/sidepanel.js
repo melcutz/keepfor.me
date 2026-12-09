@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
+import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
 import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
+import {
+  MSG_OFFLINE_BATCH,
+  createOfflineQueue,
+  isNetworkError,
+  isOnlineStatus,
+} from "./lib/offline-queue.js";
 
 const $ = (id) => document.getElementById(id);
 const TABS_BANNER_DISMISSED_KEY = "kfmSidepanelTabsBannerDismissed";
@@ -336,16 +342,47 @@ function markSaved(listId, okUrls) {
   });
 }
 
-$("tabs-save")?.addEventListener("click", async () => {
-  const tabsList = $("tabs-list");
-  const boxes = tabsList ? [...tabsList.querySelectorAll("input")] : [];
-  const checked = boxes.filter((c) => c.checked).map((c) => c._row);
-  const progEl = $("tabs-prog");
-  const errEl = $("tabs-err");
-  const saveBtn = $("tabs-save");
+async function saveQueuedItem(item) {
+  if (!isOnlineStatus()) {
+    const offlineErr = new Error("Offline");
+    offlineErr.isNetworkError = true;
+    throw offlineErr;
+  }
+  const auth = await getAuth();
+  if (auth.mode === "none") {
+    const err = new Error("Sign in or configure settings in the extension popup first.");
+    err.status = 401;
+    throw err;
+  }
+  if (auth.mode === "oauth") {
+    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || []);
+  }
+  return saveOne(auth.server, auth.token, item.url, item.tags || []);
+}
+
+const offlineQueue = createOfflineQueue({
+  storage: () => globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local,
+  isOnline: () => isOnlineStatus(),
+  now: () => Date.now(),
+  setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn: (id) => clearTimeout(id),
+  save: saveQueuedItem,
+  onItemSaved: (item) => {
+    markSaved("tabs-list", [item.url]);
+    markSaved("hist-list", [item.url]);
+  },
+});
+
+async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg }) {
+  const listEl = $(listId);
+  const boxes = listEl ? [...listEl.querySelectorAll("input")] : [];
+  const checked = boxes.filter((c) => c.checked).map((c) => c._row).filter(Boolean);
+  const progEl = $(progId);
+  const errEl = $(errId);
+  const saveBtn = $(saveBtnId);
 
   if (!checked.length) {
-    setMessage(progEl, "Select at least one tab first.", { className: "prog", dismissible: true });
+    setMessage(progEl, emptyMsg, { className: "prog", dismissible: true });
     return;
   }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
@@ -359,9 +396,19 @@ $("tabs-save")?.addEventListener("click", async () => {
     return;
   }
 
-  const tagsInput = $("tabs-tags");
+  const tagsInput = $(tagsId);
   const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
-  const items = checked.map((r) => ({ url: r.url, tags }));
+  const items = checked.map((r) => ({ url: r.url, title: r.title || "", tags }));
+
+  if (!isOnlineStatus()) {
+    await offlineQueue.enqueueMany(items);
+    clearMessage(errEl);
+    if (progEl) {
+      progEl.style.color = "";
+      setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
+    }
+    return;
+  }
 
   if (saveBtn) saveBtn.disabled = true;
   clearMessage(errEl);
@@ -375,25 +422,47 @@ $("tabs-save")?.addEventListener("click", async () => {
     },
   });
 
-  const fails = res.filter((r) => !r.ok);
-  const done = res.length - fails.length;
-  if (progEl) {
-    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+  const savedUrls = res.filter((r) => r.ok).map((r) => r.url);
+  const networkFails = res.filter((r) => !r.ok && r.network);
+  const httpFails = res.filter((r) => !r.ok && !r.network);
+
+  if (networkFails.length > 0) {
+    await offlineQueue.enqueueMany(
+      networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags }))
+    );
+    if (progEl) {
+      progEl.style.color = "";
+      setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
+    }
+  } else if (progEl) {
+    const done = savedUrls.length;
+    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${httpFails.length} failed`;
+    progEl.style.color = httpFails.length ? "" : "var(--brand-accent, #2563eb)";
     setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
-  if (fails.length) {
-    setMessage(errEl, fails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
+  if (httpFails.length) {
+    setMessage(errEl, httpFails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
       className: "err",
       dismissible: true,
     });
   } else {
     clearMessage(errEl);
   }
-  markSaved("tabs-list", res.filter((r) => r.ok).map((r) => r.url));
+  markSaved(listId, savedUrls);
   updateSaveLabels();
   if (saveBtn) saveBtn.disabled = false;
-});
+}
+
+$("tabs-save")?.addEventListener("click", () =>
+  runBatchSave({
+    listId: "tabs-list",
+    progId: "tabs-prog",
+    errId: "tabs-err",
+    saveBtnId: "tabs-save",
+    tagsId: "tabs-tags",
+    emptyMsg: "Select at least one tab first.",
+  })
+);
 
 loadTabs().catch((e) => {
   const listEl = $("tabs-list");
@@ -444,62 +513,16 @@ $("hist-go")?.addEventListener("click", async () => {
   updateSaveLabels();
 });
 
-$("hist-save")?.addEventListener("click", async () => {
-  const histList = $("hist-list");
-  const boxes = histList ? [...histList.querySelectorAll("input")] : [];
-  const checked = boxes.filter((c) => c.checked).map((c) => c._row);
-  const progEl = $("hist-prog");
-  const errEl = $("hist-err");
-  const saveBtn = $("hist-save");
-
-  if (!checked.length) {
-    setMessage(progEl, "Select at least one item first.", { className: "prog", dismissible: true });
-    return;
-  }
-  if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
-
-  const auth = await getAuth();
-  if (auth.mode === "none") {
-    setMessage(progEl, "Sign in or configure settings in the extension popup first.", {
-      className: "prog",
-      dismissible: true,
-    });
-    return;
-  }
-
-  const tagsInput = $("hist-tags");
-  const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
-  if (saveBtn) saveBtn.disabled = true;
-  clearMessage(errEl);
-  setMessage(progEl, `Saving 0/${checked.length}...`, { className: "prog", dismissible: false });
-
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
-  const res = await saveMany(auth.server, auth.token, checked.map((r) => ({ url: r.url, tags })), {
-    saveFn,
-    onProgress: (d, t) => {
-      setMessage(progEl, `Saving ${d}/${t}...`, { className: "prog", dismissible: false });
-    },
-  });
-
-  const fails = res.filter((r) => !r.ok);
-  const done = res.length - fails.length;
-  if (progEl) {
-    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-    setMessage(progEl, msg, { className: "prog", dismissible: true });
-  }
-  if (fails.length) {
-    setMessage(errEl, fails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
-      className: "err",
-      dismissible: true,
-    });
-  } else {
-    clearMessage(errEl);
-  }
-  markSaved("hist-list", res.filter((r) => r.ok).map((r) => r.url));
-  updateSaveLabels();
-  if (saveBtn) saveBtn.disabled = false;
-});
+$("hist-save")?.addEventListener("click", () =>
+  runBatchSave({
+    listId: "hist-list",
+    progId: "hist-prog",
+    errId: "hist-err",
+    saveBtnId: "hist-save",
+    tagsId: "hist-tags",
+    emptyMsg: "Select at least one item first.",
+  })
+);
 
 async function runSearch() {
   const auth = await getAuth();
@@ -513,6 +536,10 @@ async function runSearch() {
   }
   if (auth.mode === "none") {
     renderListDeniedMessage(listEl, "Sign in or configure settings in extension popup first.");
+    return;
+  }
+  if (!isOnlineStatus()) {
+    renderListDeniedMessage(listEl, "You're offline. Search requires a connection.");
     return;
   }
 
@@ -539,8 +566,26 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
-    renderListDeniedMessage(listEl, String(e.message || e));
+    const msg = isNetworkError(e, { isOnline: isOnlineStatus() })
+      ? "You're offline. Search requires a connection."
+      : String(e.message || e);
+    renderListDeniedMessage(listEl, msg);
   }
+}
+
+const panelEventHost =
+  typeof window !== "undefined" && typeof window.addEventListener === "function"
+    ? window
+    : globalThis;
+if (typeof panelEventHost?.addEventListener === "function") {
+  panelEventHost.addEventListener("online", () => {
+    offlineQueue.drain({ resetWake: true, respectBackoff: false }).catch(() => {});
+  });
+  panelEventHost.addEventListener("unload", () => offlineQueue.clearTimer());
+  panelEventHost.addEventListener("pagehide", () => offlineQueue.clearTimer());
+}
+if (isOnlineStatus()) {
+  offlineQueue.drain({ respectBackoff: true }).catch(() => {});
 }
 
 $("s-go")?.addEventListener("click", runSearch);

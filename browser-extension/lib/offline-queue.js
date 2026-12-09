@@ -564,13 +564,13 @@ export function createOfflineQueue({
 
           attempted += 1;
           failed += 1;
-          const onlineNow = isOnline();
-          const networkErr = isNetworkError(err, { isOnline: onlineNow });
+          const browserOnline = isOnline();
+          const networkErr = isNetworkError(err, { isOnline: browserOnline });
           const nextAttempts = (item.attempts || 0) + 1;
 
           if (nextAttempts >= maxAttempts) {
             await removeByIdUnderLock(item.id);
-            const errMsg = getFriendlyErrorMessage(err, { isOnline: onlineNow });
+            const errMsg = getFriendlyErrorMessage(err, { isOnline: browserOnline });
             await storageSet(storage, {
               [LAST_STORAGE_KEY]: {
                 ok: false,

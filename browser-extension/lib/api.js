@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
+import { isNetworkError, isOnlineStatus } from "./offline-queue.js";
+
 // Shared fetch helpers. workerUrl normalized (no trailing slash). All calls use Bearer PAT.
 export function normBase(u) { return (u || "").trim().replace(/\/+$/, ""); }
 
@@ -49,25 +51,73 @@ export const saveOne = (base, pat, url, tags = []) =>
 
 // Concurrency-limited batch. onProgress(done, total, item, ok, err).
 export async function saveMany(base, pat, items, { concurrency = 5, onProgress, saveFn } = {}) {
-  const results = [];
+  const results = new Array(items.length);
+  if (!isOnlineStatus()) {
+    return items.map((item) => ({
+      url: item.url,
+      title: item.title || "",
+      tags: item.tags || [],
+      ok: false,
+      network: true,
+      skipped: true,
+      error: "Network error",
+    }));
+  }
   let done = 0;
   let i = 0;
+  let networkAborted = false;
+  const processed = new Set();
   async function worker() {
-    while (i < items.length) {
-      const item = items[i++];
+    while (i < items.length && !networkAborted) {
+      const idx = i++;
+      const item = items[idx];
+      processed.add(idx);
       try {
         const data = saveFn
           ? await saveFn(base, pat, item.url, item.tags || [])
           : await saveOne(base, pat, item.url, item.tags || []);
-        results.push({ url: item.url, ok: true, data });
+        results[idx] = {
+          url: item.url,
+          title: item.title || "",
+          tags: item.tags || [],
+          ok: true,
+          data,
+        };
         onProgress && onProgress(++done, items.length, item, true);
       } catch (err) {
-        results.push({ url: item.url, ok: false, error: String(err.message || err) });
+        const network = isNetworkError(err, { isOnline: isOnlineStatus() });
+        if (network) {
+          networkAborted = true;
+        }
+        results[idx] = {
+          url: item.url,
+          title: item.title || "",
+          tags: item.tags || [],
+          ok: false,
+          network,
+          status: err?.status,
+          err,
+          error: network ? "Network error" : String(err.message || err),
+        };
         onProgress && onProgress(++done, items.length, item, false, err);
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  for (let idx = 0; idx < items.length; idx++) {
+    if (!processed.has(idx)) {
+      const item = items[idx];
+      results[idx] = {
+        url: item.url,
+        title: item.title || "",
+        tags: item.tags || [],
+        ok: false,
+        network: true,
+        skipped: true,
+        error: "Network error",
+      };
+    }
+  }
   return results;
 }
 

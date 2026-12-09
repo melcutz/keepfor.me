@@ -18,6 +18,15 @@ import {
   setStoredAuth,
   clearStoredAuth,
 } from "./lib/auth.js";
+import {
+  createOfflineQueue,
+  getFriendlyErrorMessage,
+  isNetworkError,
+  isOnlineStatus,
+  storageGet,
+  storageRemove,
+  storageSet,
+} from "./lib/offline-queue.js";
 
 const HTTP_PATTERNS = ["http://*/*", "https://*/*"];
 let badgeTimer = null;
@@ -79,8 +88,6 @@ export async function migrateSyncToLocal() {
   }
 }
 
-migrateSyncToLocal();
-
 chrome.runtime.onInstalled.addListener(() => {
   migrateSyncToLocal();
   chrome.contextMenus.create({
@@ -95,13 +102,21 @@ chrome.runtime.onInstalled.addListener(() => {
     contexts: ["link"],
     targetUrlPatterns: HTTP_PATTERNS,
   });
+  triggerBackgroundDrain({ respectBackoff: true });
 });
 
 chrome.runtime.onStartup?.addListener(() => {
   migrateSyncToLocal();
+  triggerBackgroundDrain({ respectBackoff: true });
 });
 
-export async function saveViaConfig(url) {
+export async function saveViaConfig(url, tags = [], title = "") {
+  if (!isOnlineStatus()) {
+    const offlineErr = new Error("Offline");
+    offlineErr.isNetworkError = true;
+    throw offlineErr;
+  }
+
   let auth = await getStoredAuth();
   if (auth?.accessToken) {
     if (auth.refreshToken && auth.expiresAt && Date.now() > auth.expiresAt - 60000) {
@@ -121,7 +136,7 @@ export async function saveViaConfig(url) {
     }
 
     try {
-      return await saveViaMcp(auth.server, auth.accessToken, url, []);
+      return await saveViaMcp(auth.server, auth.accessToken, url, tags);
     } catch (err) {
       if (err.status === 401 && auth.refreshToken) {
         try {
@@ -134,8 +149,11 @@ export async function saveViaConfig(url) {
           if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
           if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
           await setStoredAuth(auth);
-          return await saveViaMcp(auth.server, auth.accessToken, url, []);
-        } catch {
+          return await saveViaMcp(auth.server, auth.accessToken, url, tags);
+        } catch (refreshErr) {
+          if (isNetworkError(refreshErr, { isOnline: isOnlineStatus() })) {
+            throw refreshErr;
+          }
           await clearStoredAuth();
           const signinErr = new Error("Signed out, sign in again");
           signinErr.status = 401;
@@ -147,7 +165,7 @@ export async function saveViaConfig(url) {
   }
 
   const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
-  const { workerUrl, patToken } = (await localStore?.get(["workerUrl", "patToken"])) || {};
+  const { workerUrl, patToken } = (await storageGet(localStore, ["workerUrl", "patToken"])) || {};
   if (!workerUrl || !patToken) {
     throw new Error("Configure Worker URL + PAT first");
   }
@@ -160,45 +178,141 @@ export async function saveViaConfig(url) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${patToken}`,
     },
-    body: JSON.stringify({ url, tags: [] }),
+    body: JSON.stringify({
+      url,
+      ...(title ? { title } : {}),
+      tags,
+    }),
   });
 
   if (!res.ok) {
-    throw new Error(parseApiError(res.status, await res.text()));
+    const err = new Error(parseApiError(res.status, await res.text()));
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
 
-function setBadge(ok) {
+function setBadge(state) {
   try {
-    if (badgeTimer) clearTimeout(badgeTimer);
-    chrome.action.setBadgeText({ text: ok ? "✓" : "!" });
-    chrome.action.setBadgeBackgroundColor({ color: ok ? "#2563eb" : "#dc2626" });
+    const extApi = globalThis.browser ?? globalThis.chrome;
+    const actionApi = extApi?.action ?? extApi?.browserAction;
+    if (!actionApi) return;
+    if (badgeTimer) {
+      clearTimeout(badgeTimer);
+      badgeTimer = null;
+    }
+    if (state === "queued") {
+      actionApi.setBadgeText({ text: "\u2026" });
+      actionApi.setBadgeBackgroundColor({ color: "#64748b" });
+      return;
+    }
+    const ok = Boolean(state);
+    actionApi.setBadgeText({ text: ok ? "✓" : "!" });
+    actionApi.setBadgeBackgroundColor({ color: ok ? "#2563eb" : "#dc2626" });
     badgeTimer = setTimeout(() => {
       badgeTimer = null;
-      chrome.action.setBadgeText({ text: "" });
+      actionApi.setBadgeText({ text: "" });
     }, 4000);
   } catch {}
+}
+
+export const offlineQueue = createOfflineQueue({
+  storage: () => (globalThis.browser ?? globalThis.chrome)?.storage?.local,
+  isOnline: () => isOnlineStatus(),
+  now: () => Date.now(),
+  setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn: (id) => clearTimeout(id),
+  save: (item) => saveViaConfig(item.url, item.tags || [], item.title || ""),
+  onItemSaved: () => {
+    setBadge(true);
+  },
+  onItemDropped: () => {
+    setBadge(false);
+  },
+  onAuthError: async () => {
+    const extApi = globalThis.browser ?? globalThis.chrome;
+    await storageSet(extApi?.storage?.local, {
+      kfmLast: {
+        ok: false,
+        error: "Signed out, sign in again",
+        status: 401,
+        at: Date.now(),
+      },
+    });
+    setBadge(false);
+  },
+});
+
+function triggerBackgroundDrain({ resetWake = false, respectBackoff = true } = {}) {
+  return offlineQueue.drain({ resetWake, respectBackoff }).catch(() => null);
+}
+
+migrateSyncToLocal().then(() => {
+  triggerBackgroundDrain({ respectBackoff: true });
+});
+
+if (typeof globalThis.addEventListener === "function") {
+  globalThis.addEventListener("online", () => {
+    triggerBackgroundDrain({ resetWake: true, respectBackoff: false });
+  });
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.menuItemId === "kfm-save-link" ? info.linkUrl : tab?.url;
   if (!url || !isHttpUrl(url)) return;
+  const extApi = globalThis.browser ?? globalThis.chrome;
   try {
-    const data = await saveViaConfig(url);
-    await chrome.storage.local.set({
+    const data = await saveViaConfig(url, [], tab?.title || "");
+    await storageSet(extApi?.storage?.local, {
       kfmLast: { ok: true, url, is_new: data.is_new, at: Date.now() },
     });
     setBadge(true);
+    triggerBackgroundDrain({ respectBackoff: true });
   } catch (e) {
-    await chrome.storage.local.set({
-      kfmLast: { ok: false, url, error: String(e.message || e), at: Date.now() },
+    if (isNetworkError(e, { isOnline: isOnlineStatus() })) {
+      await offlineQueue.enqueue({
+        url,
+        title: tab?.title || "",
+        tags: [],
+      });
+      await storageRemove(extApi?.storage?.local, ["kfmLast"]);
+      setBadge("queued");
+      return;
+    }
+    const errMsg = getFriendlyErrorMessage(e, { isOnline: isOnlineStatus() });
+    await storageSet(extApi?.storage?.local, {
+      kfmLast: {
+        ok: false,
+        url,
+        error: errMsg,
+        ...(typeof e?.status === "number" ? { status: e.status } : {}),
+        at: Date.now(),
+      },
     });
     setBadge(false);
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "kfm-drain-queue") {
+    (async () => {
+      try {
+        const res = await offlineQueue.drain({
+          resetWake: true,
+          respectBackoff: Boolean(msg.respectBackoff),
+        });
+        sendResponse({ ok: true, ...res });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: getFriendlyErrorMessage(err, { isOnline: isOnlineStatus() }),
+        });
+      }
+    })();
+    return true;
+  }
+
   if (msg?.type === "kfm-signin") {
     (async () => {
       const attemptId = msg.attemptId || null;
@@ -284,6 +398,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await extApi.storage.local.remove(["kfmSignInResult"]).catch(() => {});
 
         sendResponse({ ok: true, user, attemptId });
+        triggerBackgroundDrain({ resetWake: true, respectBackoff: false });
       } catch (err) {
         const extApi = globalThis.browser ?? globalThis.chrome;
         const errMsg = String(err.message || err);
@@ -305,6 +420,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === "kfm-signout") {
+    offlineQueue.clearTimer();
     (async () => {
       try {
         const auth = await getStoredAuth();
@@ -335,6 +451,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === "kfm-status") {
+    triggerBackgroundDrain({ respectBackoff: true });
     (async () => {
       try {
         const auth = await getStoredAuth();
@@ -367,6 +484,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === "kfm-open-panel") {
+    triggerBackgroundDrain({ respectBackoff: true });
     (async () => {
       try {
         if (!chrome.sidePanel?.open) {

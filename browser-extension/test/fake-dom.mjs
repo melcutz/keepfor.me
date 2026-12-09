@@ -223,6 +223,11 @@ export function createFakeDocument() {
         attrs.set(k, v);
         if (k === "id") byId.set(v, el);
         if (k === "class") el.className = v;
+        if (k === "checked") el.checked = true;
+        if (k.startsWith("data-")) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          el.dataset[camel] = v;
+        }
       },
       getAttribute(name) {
         return attrs.has(String(name)) ? attrs.get(String(name)) : null;
