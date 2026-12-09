@@ -381,6 +381,9 @@ export async function saveViaMcp(
         throw retryErr;
       }
     }
+    if (err.status === 401) {
+      await clearStoredAuth(storageArea);
+    }
     throw err;
   }
 }
@@ -534,6 +537,9 @@ export async function searchViaMcp(
         }
         throw retryErr;
       }
+    }
+    if (err.status === 401) {
+      await clearStoredAuth(storageArea);
     }
     throw err;
   }

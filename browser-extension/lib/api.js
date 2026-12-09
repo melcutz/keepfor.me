@@ -35,7 +35,11 @@ async function req(base, path, { method = "GET", body, pat } = {}) {
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  if (!res.ok) throw new Error(parseApiError(res.status, await res.text()));
+  if (!res.ok) {
+    const err = new Error(parseApiError(res.status, await res.text()));
+    err.status = res.status;
+    throw err;
+  }
   const ct = res.headers.get("content-type") || "";
   return ct.includes("json") ? res.json() : res.text();
 }

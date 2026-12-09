@@ -574,3 +574,51 @@ test("MCP search request shape and result parsing with stub fetch", async () => 
   assert.strictEqual(results[0].title, "Test Item");
   assert.strictEqual(results[0].url, "https://example.com/test");
 });
+
+test("saveViaMcp and searchViaMcp clear stored auth on 401 without refreshToken", async () => {
+  const store = {
+    kfmOAuth: { server: "https://app.keepfor.me", accessToken: "stale" },
+  };
+  const mockStorage = {
+    get: async (keys) => ({ kfmOAuth: store.kfmOAuth }),
+    set: async (items) => Object.assign(store, items),
+    remove: async (keys) => {
+      for (const k of keys) delete store[k];
+    },
+  };
+  const fetch401 = async () => ({
+    ok: false,
+    status: 401,
+    statusText: "Unauthorized",
+    text: async () => "Unauthorized",
+  });
+
+  await assert.rejects(
+    () =>
+      saveViaMcp(
+        "https://app.keepfor.me",
+        store.kfmOAuth,
+        "https://example.com/1",
+        [],
+        fetch401,
+        mockStorage
+      ),
+    (err) => err.status === 401
+  );
+  assert.strictEqual(store.kfmOAuth, undefined);
+
+  store.kfmOAuth = { server: "https://app.keepfor.me", accessToken: "stale-2" };
+  await assert.rejects(
+    () =>
+      searchViaMcp(
+        "https://app.keepfor.me",
+        store.kfmOAuth,
+        "query",
+        10,
+        fetch401,
+        mockStorage
+      ),
+    (err) => err.status === 401
+  );
+  assert.strictEqual(store.kfmOAuth, undefined);
+});
