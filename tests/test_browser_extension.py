@@ -453,12 +453,12 @@ def test_popup_save_end_to_end_and_cleanup():
             ).json()
             match = [i for i in items if i["url"] == tab_url]
             assert match, "saved URL not found in library"
-            # dupe re-save through the popup shows the 'Updated tags!' path
+            # dupe re-save through the popup shows the 'Already in library' path
             load_popup(page, BASE_URL, token, tab_url, "Playwright E2E Page")
             page.fill("#tags-input", TEST_TAG)
             page.click("#save-btn")
             page.wait_for_selector("#status.success", timeout=20000)
-            assert "pdated" in page.inner_text("#status")
+            assert "Already in library" in page.inner_text("#status")
             ctx.request.delete(
                 f"{BASE_URL}/api/items/{match[0]['id']}",
                 headers={"Authorization": f"Bearer {token}"},

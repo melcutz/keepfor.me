@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { SIGNED_OUT_KEY, clearAuthOnUnauthorized, clearSignedOutState } from "./lib/auth.js";
+import {
+  SIGNED_OUT_KEY,
+  clearAuthOnUnauthorized,
+  clearSignedOutState,
+  saveViaMcp,
+} from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   createOfflineQueue,
@@ -9,6 +14,8 @@ import {
   getFriendlyErrorMessage,
   isNetworkError,
   isOnlineStatus,
+  normalizeQueueUrl,
+  resolveIsNew,
   storageGet,
 } from "./lib/offline-queue.js";
 
@@ -16,6 +23,12 @@ const DEFAULT_SERVER = "https://app.keepfor.me";
 
 function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
+}
+
+function buildItemUrl(server, itemId) {
+  const base = normBase(server || DEFAULT_SERVER) || DEFAULT_SERVER;
+  const id = typeof itemId === "string" ? itemId.trim() : String(itemId || "").trim();
+  return id ? `${base}/items/${encodeURIComponent(id)}` : base;
 }
 
 function isSkippableUrl(url) {
@@ -61,209 +74,6 @@ function generateAttemptId() {
 if (typeof globalThis !== "undefined") {
   globalThis.isDraftFresh = isDraftFresh;
   globalThis.generateAttemptId = generateAttemptId;
-}
-
-function parseMcpResult(payload) {
-  let data = payload;
-  if (typeof data === "string") {
-    const trimmed = data.trim();
-    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
-      const lines = trimmed.split("\n");
-      let dataLine = "";
-      for (const line of lines) {
-        if (line.startsWith("data:")) {
-          dataLine = line.slice(5).trim();
-        }
-      }
-      data = JSON.parse(dataLine || trimmed);
-    } else {
-      data = JSON.parse(trimmed);
-    }
-  }
-
-  if (data?.error) {
-    const code = data.error.code;
-    const msg = data.error.message || `RPC Error ${code}`;
-    if (code === -32001 || code === 401) {
-      const err = new Error("Signed out, sign in again");
-      err.status = 401;
-      throw err;
-    }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
-  }
-
-  const result = data?.result ?? data;
-  if (Array.isArray(result?.content)) {
-    const textEntry = result.content.find((c) => c?.type === "text" && c?.text);
-    if (textEntry) {
-      try {
-        const item = JSON.parse(textEntry.text);
-        return {
-          id: item.id || "",
-          url: item.url || "",
-          status: item.status || "queued",
-          is_new: item.is_new ?? false,
-          message: item.message || "",
-        };
-      } catch {
-        return { id: "", url: "", status: "queued", is_new: false, message: textEntry.text };
-      }
-    }
-  }
-
-  return {
-    id: result?.id || "",
-    url: result?.url || "",
-    status: result?.status || "queued",
-    is_new: result?.is_new ?? false,
-    message: result?.message || "",
-  };
-}
-
-const inFlightRefreshes = new Map();
-
-async function refreshToken({ server, clientId, refreshToken: rToken }) {
-  const base = normBase(server || DEFAULT_SERVER);
-  const flightKey = `${base}:${clientId}:${rToken}`;
-  if (inFlightRefreshes.has(flightKey)) {
-    return inFlightRefreshes.get(flightKey);
-  }
-  const promise = (async () => {
-    try {
-      const params = new URLSearchParams({
-        grant_type: "refresh_token",
-        client_id: clientId,
-        refresh_token: rToken,
-      });
-      const res = await fetch(`${base}/oauth/token`, {
-        method: "POST",
-        credentials: "omit",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: params.toString(),
-      });
-      if (!res.ok) {
-        const err = new Error(`Token refresh failed (${res.status})`);
-        err.status = res.status;
-        throw err;
-      }
-      return await res.json();
-    } finally {
-      inFlightRefreshes.delete(flightKey);
-    }
-  })();
-  inFlightRefreshes.set(flightKey, promise);
-  return promise;
-}
-
-async function callMcpSaveUrl(base, token, url, tags) {
-  const res = await fetch(`${base}/api/mcp`, {
-    method: "POST",
-    credentials: "omit",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method: "tools/call",
-      params: {
-        name: "save_url",
-        arguments: { url, tags },
-      },
-    }),
-  });
-
-  if (res.status === 401) {
-    const err = new Error("Signed out, sign in again");
-    err.status = 401;
-    throw err;
-  }
-
-  if (!res.ok) {
-    const raw = await res.text().catch(() => "");
-    const err = new Error(`Error ${res.status}: ${raw || res.statusText}`);
-    err.status = res.status;
-    throw err;
-  }
-
-  const text = await res.text();
-  return parseMcpResult(text);
-}
-
-async function saveViaMcp(server, tokenOrAuth, url, tags) {
-  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
-  const authObj =
-    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
-  let token = authObj ? authObj.accessToken || "" : String(tokenOrAuth || "");
-
-  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
-    try {
-      const refreshed = await refreshToken({
-        server: base,
-        clientId: authObj.clientId || "",
-        refreshToken: authObj.refreshToken,
-      });
-      authObj.accessToken = refreshed.access_token;
-      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
-      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
-      token = authObj.accessToken;
-      chrome.storage?.local?.set?.({ kfmOAuth: authObj });
-    } catch {
-      // Fall through and try with existing access token
-    }
-  }
-
-  try {
-    return await callMcpSaveUrl(base, token, url, tags);
-  } catch (err) {
-    if (err.status === 401 && authObj?.refreshToken) {
-      try {
-        const refreshed = await refreshToken({
-          server: base,
-          clientId: authObj.clientId || "",
-          refreshToken: authObj.refreshToken,
-        });
-        authObj.accessToken = refreshed.access_token;
-        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
-        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
-        token = authObj.accessToken;
-        chrome.storage?.local?.set?.({ kfmOAuth: authObj });
-      } catch {
-        await clearAuthOnUnauthorized({
-          local: chrome.storage?.local,
-          sync: chrome.storage?.sync,
-          mode: "oauth",
-        });
-        const signinErr = new Error("Signed out, sign in again");
-        signinErr.status = 401;
-        throw signinErr;
-      }
-      try {
-        return await callMcpSaveUrl(base, token, url, tags);
-      } catch (retryErr) {
-        if (retryErr.status === 401) {
-          await clearAuthOnUnauthorized({
-            local: chrome.storage?.local,
-            sync: chrome.storage?.sync,
-            mode: "oauth",
-          });
-        }
-        throw retryErr;
-      }
-    }
-    if (err.status === 401) {
-      await clearAuthOnUnauthorized({
-        local: chrome.storage?.local,
-        sync: chrome.storage?.sync,
-        mode: "oauth",
-      });
-    }
-    throw err;
-  }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -319,6 +129,10 @@ document.addEventListener("DOMContentLoaded", () => {
   let showMainTimer = null;
   let queueNoticeDismissed = false;
   let showingOfflineStatus = false;
+  let lastSavedItemId = "";
+  let inFlightSave = null;
+  let hasSavedInSession = false;
+  const inFlightSavesByUrl = new Map();
 
   const isOnline = () =>
     isOnlineStatus(typeof navigator !== "undefined" ? navigator : undefined);
@@ -328,7 +142,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function hideStatusExtras({ keepReauth = false } = {}) {
-    if (statusOpenLibrary?.style) statusOpenLibrary.style.display = "none";
+    lastSavedItemId = "";
+    if (statusOpenLibrary) {
+      statusOpenLibrary.href = "#";
+      if (statusOpenLibrary.style) statusOpenLibrary.style.display = "none";
+    }
     if (retryBtn) retryBtn.style.display = "none";
     if (!keepReauth) {
       if (retryActions) retryActions.classList.remove("active");
@@ -342,11 +160,16 @@ document.addEventListener("DOMContentLoaded", () => {
       className = "status",
       dismissible = true,
       showLibraryLink = false,
+      itemId = "",
       keepReauthOnDismiss = false,
     } = {}
   ) {
-    if (statusOpenLibrary?.style) {
-      statusOpenLibrary.style.display = showLibraryLink ? "inline-flex" : "none";
+    lastSavedItemId = showLibraryLink && itemId ? String(itemId).trim() : "";
+    if (statusOpenLibrary) {
+      statusOpenLibrary.href = showLibraryLink ? buildItemUrl(activeServer, lastSavedItemId) : "#";
+      if (statusOpenLibrary.style) {
+        statusOpenLibrary.style.display = showLibraryLink ? "inline-flex" : "none";
+      }
     }
     setMessage(statusDiv, text, {
       className,
@@ -390,7 +213,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  async function performSaveRequest({ url, title = "", tags = [] }) {
+  async function sendSaveRequest({ url, title = "", tags = [] }) {
     if (!isOnline()) {
       const offlineErr = new Error("Offline");
       offlineErr.isNetworkError = true;
@@ -400,7 +223,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const oauthRes = await storageGet(chrome.storage?.local, ["kfmOAuth"]);
     const oauth = oauthRes?.kfmOAuth;
     if (oauth?.accessToken) {
-      return saveViaMcp(oauth.server, oauth, url, tags);
+      return saveViaMcp(
+        oauth.server,
+        oauth,
+        url,
+        tags,
+        fetch,
+        chrome.storage?.local ?? null,
+        chrome.storage?.sync ?? null
+      );
     }
 
     const patRes = await storageGet(chrome.storage?.local, ["workerUrl", "patToken"]);
@@ -432,7 +263,27 @@ document.addEventListener("DOMContentLoaded", () => {
       throw err;
     }
 
-    return response.json();
+    const data = await response.json();
+    return {
+      ...data,
+      is_new: resolveIsNew(data),
+    };
+  }
+
+  function performSaveRequest({ url, title = "", tags = [] }) {
+    const key = normalizeQueueUrl(url) || String(url || "").trim();
+    if (key && inFlightSavesByUrl.has(key)) {
+      return inFlightSavesByUrl.get(key);
+    }
+    const reqPromise = sendSaveRequest({ url, title, tags }).finally(() => {
+      if (key && inFlightSavesByUrl.get(key) === reqPromise) {
+        inFlightSavesByUrl.delete(key);
+      }
+    });
+    if (key) {
+      inFlightSavesByUrl.set(key, reqPromise);
+    }
+    return reqPromise;
   }
 
   const offlineQueue = createOfflineQueue({
@@ -451,7 +302,7 @@ document.addEventListener("DOMContentLoaded", () => {
       renderQueueBanner(items);
     },
     onItemSaved: (_item, data) => {
-      showSaveSuccess(data?.is_new ?? true);
+      showSaveSuccess(resolveIsNew(data), data?.id || "");
     },
     onAuthError: () => {
       markSignedOut({ showStatus: true });
@@ -670,6 +521,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         applyAuthState("oauth", oauth.user, oauth.server);
         if (draft?.autoSave && isDraftFresh(draft)) {
+          hasSavedInSession = true;
+          if (saveBtn) saveBtn.disabled = true;
           chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
             executeSave().finally(() => refreshQueueAndDrain());
           });
@@ -985,87 +838,94 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  function showSaveSuccess(isNew) {
+  function showSaveSuccess(isNew, itemId = "") {
     showingOfflineStatus = false;
-    const text = isNew ? "Saved" : "Updated tags!";
+    clearMessage(dupeDiv);
+    const text = isNew === false ? "Already in library" : "Saved";
     setStatus(text, {
       className: "status success",
       dismissible: true,
       showLibraryLink: true,
+      itemId,
     });
-    if (!isNew) {
-      setMessage(dupeDiv, "Already in library - open it from the library link above.", {
-        className: "status",
-        dismissible: true,
-      });
-    }
   }
 
   async function executeSave() {
-    const rawUrl = urlInput ? urlInput.value.trim() : "";
-    if (!rawUrl || isSkippableUrl(rawUrl)) {
-      hideStatusExtras();
-      setStatus("Cannot save this browser page", {
-        className: "status error",
-        dismissible: true,
-      });
-      return;
+    if (inFlightSave) {
+      return inFlightSave;
     }
-
-    if (signedOutBy401 && currentAuthMode === "none") {
-      await markSignedOut({ saveDraft: true, url: rawUrl });
-      return;
-    }
-
-    showingOfflineStatus = false;
-    hideStatusExtras();
-    clearMessage(dupeDiv);
-    setStatus("Saving...", { className: "status", dismissible: false });
-    if (saveBtn) saveBtn.disabled = true;
-
-    const tags = tagsInput
-      ? tagsInput.value
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean)
-      : [];
-    const title = titleInput ? titleInput.value.trim() : "";
-
-    try {
-      const data = await performSaveRequest({ url: rawUrl, title, tags });
-      showSaveSuccess(data.is_new);
-      chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-    } catch (err) {
-      if (err.unconfigured) {
-        setStatus("Configure settings first!", {
-          className: "status error",
-          dismissible: true,
-        });
-        showConfig();
-      } else if (err.status === 401 || err.message === "Signed out, sign in again") {
-        await markSignedOut({ saveDraft: true, url: rawUrl });
-      } else if (isNetworkError(err, { isOnline: isOnline() })) {
-        const browserOnline = isOnline();
-        queueNoticeDismissed = false;
-        showingOfflineStatus = true;
+    hasSavedInSession = true;
+    inFlightSave = (async () => {
+      const rawUrl = urlInput ? urlInput.value.trim() : "";
+      if (!rawUrl || isSkippableUrl(rawUrl)) {
         hideStatusExtras();
-        setStatus(getFriendlyErrorMessage(err, { isOnline: browserOnline }), {
-          className: "status",
-          dismissible: true,
-        });
-        await offlineQueue.enqueue({ url: rawUrl, title, tags });
-        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-      } else {
-        setStatus(err.message || "Save failed", {
+        setStatus("Cannot save this browser page", {
           className: "status error",
           dismissible: true,
         });
-        if (retryBtn) retryBtn.style.display = "inline-flex";
-        if (retryActions) retryActions.classList.add("active");
+        return;
       }
-    } finally {
-      if (saveBtn) saveBtn.disabled = false;
-    }
+
+      if (signedOutBy401 && currentAuthMode === "none") {
+        await markSignedOut({ saveDraft: true, url: rawUrl });
+        return;
+      }
+
+      showingOfflineStatus = false;
+      hideStatusExtras();
+      clearMessage(dupeDiv);
+      chrome.storage?.local?.remove?.(["kfmLast"]);
+      setStatus("Saving...", { className: "status", dismissible: false });
+      if (saveBtn) saveBtn.disabled = true;
+
+      const tags = tagsInput
+        ? tagsInput.value
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : [];
+      const title = titleInput ? titleInput.value.trim() : "";
+
+      try {
+        const data = await performSaveRequest({ url: rawUrl, title, tags });
+        showSaveSuccess(resolveIsNew(data), data?.id || "");
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+        await offlineQueue.remove(rawUrl);
+      } catch (err) {
+        if (err.unconfigured) {
+          setStatus("Configure settings first!", {
+            className: "status error",
+            dismissible: true,
+          });
+          showConfig();
+        } else if (err.status === 401 || err.message === "Signed out, sign in again") {
+          await markSignedOut({ saveDraft: true, url: rawUrl });
+        } else if (isNetworkError(err, { isOnline: isOnline() })) {
+          const browserOnline = isOnline();
+          queueNoticeDismissed = false;
+          showingOfflineStatus = true;
+          hideStatusExtras();
+          setStatus(getFriendlyErrorMessage(err, { isOnline: browserOnline }), {
+            className: "status",
+            dismissible: true,
+          });
+          await offlineQueue.enqueue({ url: rawUrl, title, tags });
+          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+        } else {
+          setStatus(err.message || "Save failed", {
+            className: "status error",
+            dismissible: true,
+          });
+          if (retryBtn) retryBtn.style.display = "inline-flex";
+          if (retryActions) retryActions.classList.add("active");
+        }
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    })().finally(() => {
+      inFlightSave = null;
+    });
+    return inFlightSave;
   }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -1087,12 +947,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function openLibraryTab(e) {
     e?.preventDefault?.();
-    const dest = activeServer || DEFAULT_SERVER;
+    const dest = normBase(activeServer) || DEFAULT_SERVER;
+    chrome.tabs?.create({ url: dest });
+  }
+
+  function openSavedItemTab(e) {
+    e?.preventDefault?.();
+    const dest = buildItemUrl(activeServer, lastSavedItemId);
     chrome.tabs?.create({ url: dest });
   }
 
   openLibraryBtn?.addEventListener("click", openLibraryTab);
-  statusOpenLibrary?.addEventListener("click", openLibraryTab);
+  statusOpenLibrary?.addEventListener("click", openSavedItemTab);
 
   if (typeof chrome === "undefined" || !chrome.sidePanel) {
     if (openPanelBtn) openPanelBtn.style.display = "none";
@@ -1108,14 +974,16 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   chrome.storage?.local?.get?.(["kfmLast"], (r) => {
+    if (hasSavedInSession) return;
     const last = r && r.kfmLast;
     if (last && Date.now() - last.at < 60000) {
       if (statusDiv) {
         if (last.ok) {
-          setStatus(last.is_new === false ? "Updated tags!" : "Saved", {
+          setStatus(last.is_new === false ? "Already in library" : "Saved", {
             className: "status success",
             dismissible: true,
             showLibraryLink: true,
+            itemId: last.id || "",
           });
         } else {
           const errText = isNetworkError({ message: last.error })
