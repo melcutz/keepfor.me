@@ -94,7 +94,16 @@
 <div id="listen-feedback"
      role="status"
      aria-live="polite"
-     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg cursor-pointer"></div>
+     class="hidden fixed bottom-24 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-lg cursor-pointer">
+  <span id="listen-feedback-text"></span>
+  <button type="button"
+          id="listen-feedback-dismiss"
+          aria-label="Dismiss"
+          title="Dismiss"
+          class="ml-1 -mr-1 p-0.5 rounded text-slate-300 hover:text-white focus:outline-none focus:ring-2 focus:ring-white/60 leading-none">
+    &times;
+  </button>
+</div>
 
 <style>
 .hidden {
@@ -162,6 +171,8 @@
     return;
   }
 
+  const feedbackText = document.getElementById('listen-feedback-text');
+  const feedbackDismissBtn = document.getElementById('listen-feedback-dismiss');
   const progressEl = document.getElementById('listen-progress');
   const speedSelect = document.getElementById('listen-speed');
   const voiceSelect = document.getElementById('listen-voice');
@@ -182,6 +193,8 @@
   const storageKeyFollow = 'kfm_listen_follow_along';
   const storageKeyAuto = 'kfm_listen_auto_play';
   const storageKeyMarkRead = 'kfm_listen_mark_read';
+  const storageKeyAutoSkipCount = 'kfm_listen_skip_count';
+  const MAX_CONSECUTIVE_SKIPS = 20;
 
   let units = [];
   let currentIndex = 0;
@@ -224,6 +237,26 @@
   function storageRemove(k) {
     try {
       localStorage.removeItem(k);
+    } catch (_) {}
+  }
+
+  function sessionGet(k) {
+    try {
+      return sessionStorage.getItem(k);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function sessionSet(k, v) {
+    try {
+      sessionStorage.setItem(k, v);
+    } catch (_) {}
+  }
+
+  function sessionRemove(k) {
+    try {
+      sessionStorage.removeItem(k);
     } catch (_) {}
   }
 
@@ -378,22 +411,116 @@
     });
   }
 
-  function cleanUnitText(element) {
+  const IMAGE_HREF_RE = /\.(?:png|jpe?g|gif|webp|svg|avif)(?:[?#].*)?$/i;
+  const FILE_EXT_PATTERN = 'png|jpe?g|gif|webp|svg|avif|bmp|ico|tiff?|heic|heif|pdf|docx?|xlsx?|pptx?|txt|md|csv|tsv|json|xml|ya?ml|html?|rtf|epub|odt|ods|odp|zip|tar|gz|bz2|xz|7z|rar|mp3|mp4|wav|ogg|webm|mov|avi|mkv|flac|m4a|dmg|iso|exe|apk';
+  const BARE_URL_RE = /^https?:\/\/\S+$/i;
+  const FILENAME_TOKEN_RE = new RegExp('^[A-Za-z0-9_.~:/\\\\-]+\\.(?:' + FILE_EXT_PATTERN + ')(?:[?#]\\S*)?$', 'i');
+  const FILENAME_ALT_RE = new RegExp('^[^.!?,;:]+\\.(?:' + FILE_EXT_PATTERN + ')(?:[?#]\\S*)?$', 'i');
+  const GENERIC_NOTE_LABEL = 'personal knowledge note';
+
+  function isFilenameToken(token) {
+    const core = token.replace(/^[("'\[<]+/, '').replace(/[)"'\],.;:!?>]+$/, '');
+    if (!core) return false;
+    if (BARE_URL_RE.test(core)) return true;
+    if (!/[A-Za-z0-9_-]\./.test(core)) return false;
+    return FILENAME_TOKEN_RE.test(core);
+  }
+
+  function stripUrlsAndFilenames(text) {
+    const parts = text.split(/\s+/);
+    const kept = [];
+    for (const part of parts) {
+      if (!part) continue;
+      if (isFilenameToken(part)) continue;
+      kept.push(part);
+    }
+    return kept.join(' ').trim();
+  }
+
+  function cleanAltText(rawAlt, headingText) {
+    const normalized = (rawAlt || '').replace(/\s+/g, ' ').trim();
+    if (!normalized) return '';
+    if (headingText && normalized.toLowerCase() === headingText.toLowerCase()) {
+      return '';
+    }
+    if (BARE_URL_RE.test(normalized)) return '';
+    if (FILENAME_ALT_RE.test(normalized) && normalized.split(/\s+/).length <= 4) {
+      return '';
+    }
+    const cleaned = stripUrlsAndFilenames(normalized).replace(/\s+/g, ' ').trim();
+    if (!cleaned) return '';
+    if (headingText && cleaned.toLowerCase() === headingText.toLowerCase()) {
+      return '';
+    }
+    return cleaned;
+  }
+
+  function isGenericNoteLabel(text) {
+    return (text || '').trim().toLowerCase() === GENERIC_NOTE_LABEL;
+  }
+
+  function cleanUnitText(element, headingText = '') {
     const clone = element.cloneNode(true);
-    const toRemove = clone.querySelectorAll('figcaption, pre, code, img, svg, script, style, noscript');
+    const toRemove = clone.querySelectorAll('figcaption, pre, code, svg, script, style, noscript');
     toRemove.forEach(n => n.remove());
-    return clone.textContent.replace(/\s+/g, ' ').trim();
+
+    // Handle note-rendered markdown images: text '!' followed by <a href="...image">alt</a>.
+    Array.from(clone.querySelectorAll('a[href]')).forEach(a => {
+      const href = (a.getAttribute('href') || '').trim();
+      if (!IMAGE_HREF_RE.test(href)) return;
+      let prev = a.previousSibling;
+      while (prev && prev.nodeType === Node.TEXT_NODE && prev.nodeValue === '') {
+        prev = prev.previousSibling;
+      }
+      if (!prev || prev.nodeType !== Node.TEXT_NODE) return;
+      const val = prev.nodeValue || '';
+      if (!val.endsWith('!') && !/(?:^|\s)!\s*$/.test(val)) return;
+      if (val.endsWith('!')) {
+        prev.nodeValue = val.slice(0, -1);
+      } else {
+        prev.nodeValue = val.replace(/!\s*$/, '');
+      }
+      const alt = cleanAltText(a.textContent || '', headingText);
+      if (alt) {
+        a.replaceWith(document.createTextNode(' ' + alt + ' '));
+      } else {
+        a.remove();
+      }
+    });
+
+    // Replace DOM <img> elements with usable alt text, or remove them.
+    Array.from(clone.querySelectorAll('img')).forEach(img => {
+      const alt = cleanAltText(img.getAttribute('alt') || '', headingText);
+      if (alt) {
+        img.replaceWith(document.createTextNode(' ' + alt + ' '));
+      } else {
+        img.remove();
+      }
+    });
+
+    let text = clone.textContent || '';
+
+    // Strip markdown image syntax ![alt](url).
+    text = text.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, (_, rawAlt) => {
+      const alt = cleanAltText(rawAlt, headingText);
+      return alt ? (' ' + alt + ' ') : ' ';
+    });
+
+    // Strip literal <img ...> tag text.
+    text = text.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      const altMatch = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
+      const rawAlt = altMatch ? (altMatch[1] ?? altMatch[2] ?? altMatch[3] ?? '') : '';
+      const alt = cleanAltText(rawAlt, headingText);
+      return alt ? (' ' + alt + ' ') : ' ';
+    });
+
+    text = stripUrlsAndFilenames(text);
+    return text.replace(/\s+/g, ' ').trim();
   }
 
   function extractUnits() {
-    const list = [];
     const titleEl = document.querySelector('header h1') || document.querySelector('h1');
-    if (titleEl) {
-      const titleText = cleanUnitText(titleEl);
-      if (titleText) {
-        list.push({ element: titleEl, text: titleText, isHeading: true });
-      }
-    }
+    const rawHeadingText = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
 
     const candidateSelector = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th';
     const bodyEl = document.getElementById('article-body');
@@ -401,39 +528,64 @@
 
     const leafBlocks = allCandidates.filter(el => !el.querySelector(candidateSelector));
 
-    if (leafBlocks.length === 0) {
-      const noteBlocks = document.querySelectorAll('.reader-callout-notes p');
-      noteBlocks.forEach(p => {
-        if (!p.querySelector(candidateSelector)) leafBlocks.push(p);
-      });
-    }
-
     if (leafBlocks.length === 0 && bodyEl) {
-      const rawText = cleanUnitText(bodyEl);
+      const rawText = cleanUnitText(bodyEl, rawHeadingText);
       if (rawText) {
         leafBlocks.push(bodyEl);
       }
     }
 
+    if (leafBlocks.length === 0) {
+      const noteBlocks = document.querySelectorAll('.reader-callout-notes p');
+      noteBlocks.forEach(p => {
+        if (!p.querySelector(candidateSelector)) {
+          const noteText = cleanUnitText(p, rawHeadingText);
+          if (noteText && noteText.toLowerCase() !== 'why i kept this') {
+            leafBlocks.push(p);
+          }
+        }
+      });
+    }
+
+    const bodyUnits = [];
     leafBlocks.forEach(el => {
-      const text = cleanUnitText(el);
-      if (text) {
-        const isHeading = /^H[1-6]$/i.test(el.tagName);
-        list.push({ element: el, text, isHeading });
+      const text = cleanUnitText(el, rawHeadingText);
+      if (!text) return;
+      const isHeading = /^H[1-6]$/i.test(el.tagName);
+      if (isHeading && isGenericNoteLabel(text)) return;
+      if (/^H1$/i.test(el.tagName) && rawHeadingText && text.toLowerCase() === rawHeadingText.toLowerCase()) {
+        return;
       }
+      bodyUnits.push({ element: el, text, isHeading });
     });
 
-    return list;
+    // Readable means the body still has text after stripping.
+    if (!bodyUnits.length) {
+      return [];
+    }
+
+    const list = [];
+    if (titleEl) {
+      const titleText = cleanUnitText(titleEl, '');
+      if (titleText && !isGenericNoteLabel(titleText)) {
+        list.push({ element: titleEl, text: titleText, isHeading: true });
+      }
+    }
+    return list.concat(bodyUnits);
   }
 
   function showFeedback(msg, persistent = false) {
     if (!feedback) return;
     clearTimeout(feedbackTimer);
-    feedback.textContent = msg;
+    if (feedbackText) {
+      feedbackText.textContent = msg;
+    } else {
+      feedback.textContent = msg;
+    }
     feedback.classList.remove('hidden');
     if (!persistent) {
       feedbackTimer = setTimeout(() => {
-        feedback.classList.add('hidden');
+        hideFeedback();
       }, 3000);
     }
   }
@@ -442,7 +594,11 @@
     if (!feedback) return;
     clearTimeout(feedbackTimer);
     feedback.classList.add('hidden');
-    feedback.textContent = '';
+    if (feedbackText) {
+      feedbackText.textContent = '';
+    } else {
+      feedback.textContent = '';
+    }
   }
 
   function getTopVisibleUnitIndex() {
@@ -698,6 +854,46 @@
     updateMediaSession();
   }
 
+  function getNextUnreadEndpoint() {
+    const customUrl = player.dataset.nextUnreadUrl;
+    if (customUrl) {
+      return customUrl;
+    }
+    const searchParams = new URLSearchParams(window.location.search);
+    const fromParam = searchParams.get('from') || document.referrer || '';
+    const ref = fromParam ? '?from=' + encodeURIComponent(fromParam) : '';
+    return '/items/' + itemId + '/next-unread' + ref;
+  }
+
+  function skipUnreadableOnAutoPlay() {
+    const rawCount = sessionGet(storageKeyAutoSkipCount);
+    const skipCount = rawCount ? parseInt(rawCount, 10) : 0;
+    const safeCount = isNaN(skipCount) || skipCount < 0 ? 0 : skipCount;
+
+    if (!itemId || safeCount >= MAX_CONSECUTIVE_SKIPS) {
+      sessionRemove(storageKeyAutoSkipCount);
+      showFeedback('Nothing to read aloud');
+      return;
+    }
+
+    const nextEndpoint = getNextUnreadEndpoint();
+    fetch(nextEndpoint)
+      .then(res => res.json())
+      .then(data => {
+        if (data && data.next_item_id && data.next_item_id !== itemId) {
+          sessionSet(storageKeyAutoSkipCount, String(safeCount + 1));
+          window.location.href = '/items/' + data.next_item_id + '?listen=1';
+        } else {
+          sessionRemove(storageKeyAutoSkipCount);
+          showFeedback('Nothing to read aloud');
+        }
+      })
+      .catch(() => {
+        sessionRemove(storageKeyAutoSkipCount);
+        showFeedback('Nothing to read aloud');
+      });
+  }
+
   function handleArticleFinished() {
     isPlaying = false;
     currentSentenceIdx = 0;
@@ -717,9 +913,7 @@
     }
 
     if (autoPlayNextCheckbox && autoPlayNextCheckbox.checked && itemId) {
-      const customUrl = player.dataset.nextUnreadUrl;
-      const ref = document.referrer ? '?from=' + encodeURIComponent(document.referrer) : '';
-      const nextEndpoint = customUrl || ('/items/' + itemId + '/next-unread' + ref);
+      const nextEndpoint = getNextUnreadEndpoint();
       fetch(nextEndpoint)
         .then(res => res.json())
         .then(data => {
@@ -833,14 +1027,19 @@
     }
   }
 
-  function openListen() {
+  function openListen(fromAutoStart = false) {
     retryCount = 0;
     currentSentenceIdx = 0;
     units = extractUnits();
     if (!units.length) {
-      showFeedback('Nothing to read aloud');
+      if (fromAutoStart) {
+        skipUnreadableOnAutoPlay();
+      } else {
+        showFeedback('Nothing to read aloud');
+      }
       return;
     }
+    sessionRemove(storageKeyAutoSkipCount);
 
     const savedPos = storageGet(storageKeyPos);
     if (savedPos !== null) {
@@ -866,6 +1065,13 @@
       dismiss();
     }
   });
+
+  if (feedbackDismissBtn) {
+    feedbackDismissBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hideFeedback();
+    });
+  }
 
   if (feedback) {
     feedback.addEventListener('click', hideFeedback);
@@ -933,7 +1139,7 @@
   function initAutoStart() {
     const searchParams = new URLSearchParams(window.location.search);
     if (searchParams.get('listen') === '1') {
-      openListen();
+      openListen(true);
     }
   }
 
