@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tenant-scoped: users only see and manage their own highlights
 
 ### Fixed
+- **Browser extension popup save feedback, dismissible messages, and 401 header reset** (#187): keep the popup open after saving with `Saved` text (preserving `Updated tags!` for existing items) and an inline `Open in library` link, add accessible dismiss buttons across popup and side panel messages and banners (persisting side panel tabs permission banner dismissal in local storage with a neutral fallback prompt, and fixing auth-error banner dismiss visibility), and reset the popup header and auth mode to signed out on any 401 while keeping pending save drafts.
 - **Listen skips image-only items and strips image syntax, URLs, and generic labels** (#176): Listen now strips image tags, markdown image syntax, bare URLs, file names, and the generic `Personal Knowledge Note` heading before speaking, treats items with no readable body text as unreadable with a dismissible and auto-clearing "Nothing to read aloud" message, and skips unreadable items on `?listen=1` auto-play without marking them read (bounded to 20 consecutive skips).
 - **Browser extension auth-error banner dismiss and auto-clear** (GitHub issue #175): added a keyboard-accessible dismiss button to the sign-in error banner and cleared it automatically on OAuth sign-in or PAT save.
 - **Exempt existing user tags from short-token and generic URL filtering** (GitHub issue #110):
