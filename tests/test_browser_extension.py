@@ -453,12 +453,12 @@ def test_popup_save_end_to_end_and_cleanup():
             ).json()
             match = [i for i in items if i["url"] == tab_url]
             assert match, "saved URL not found in library"
-            # dupe re-save through the popup shows the 'Updated tags!' path
+            # dupe re-save through the popup shows the 'Already in library' path
             load_popup(page, BASE_URL, token, tab_url, "Playwright E2E Page")
             page.fill("#tags-input", TEST_TAG)
             page.click("#save-btn")
             page.wait_for_selector("#status.success", timeout=20000)
-            assert "pdated" in page.inner_text("#status")
+            assert "Already in library" in page.inner_text("#status")
             ctx.request.delete(
                 f"{BASE_URL}/api/items/{match[0]['id']}",
                 headers={"Authorization": f"Bearer {token}"},
@@ -516,11 +516,12 @@ def test_popup_surfaces_auth_and_validation_errors():
     with sync_playwright() as pw:
         browser = _browser(pw)
         page = browser.new_page()
-        # bad PAT -> 401 surfaces in #status.error
+        # bad PAT -> 401 surfaces as signed-out error in #status.error
         load_popup(page, BASE_URL, "kfm_live_bogus", _unique_url(), "Bad PAT")
         page.click("#save-btn")
         page.wait_for_selector("#status.error", timeout=20000)
-        assert "401" in page.inner_text("#status")
+        status_text = page.inner_text("#status")
+        assert "401" in status_text or "Signed out" in status_text
 
         # garbage URL -> 400 surfaces in #status.error (needs a real PAT first,
         # so reuse a throwaway login just for the failure path)
@@ -653,12 +654,20 @@ assert.equal(isSkippableUrl("not-a-valid-url"), false);
 
 def test_popup_js_permissions_readonly_guard_and_finally_mocked():
     popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
+    auth_url = json.dumps((EXT_DIR / "lib" / "auth.js").as_uri())
+    dismiss_url = json.dumps((EXT_DIR / "lib" / "dismiss.js").as_uri())
+    offline_url = json.dumps((EXT_DIR / "lib" / "offline-queue.js").as_uri())
+    harness_url = json.dumps((EXT_DIR / "test" / "fake-dom.mjs").as_uri())
     script = f"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import * as authLib from {auth_url};
+import * as dismissLib from {dismiss_url};
+import * as offlineQueueLib from {offline_url};
+import {{ transformPopupImports }} from {harness_url};
 
-const popupCode = fs.readFileSync({popup_js_path}, "utf8");
+const popupCode = transformPopupImports(fs.readFileSync({popup_js_path}, "utf8"));
 
 function makeHarness({{
   tabUrl = "https://example.com/article",
@@ -714,6 +723,11 @@ function makeHarness({{
     console,
     URL,
     Date,
+    __libs: {{
+      "auth.js": authLib,
+      "dismiss.js": dismissLib,
+      "offline-queue.js": offlineQueueLib,
+    }},
     setTimeout: () => 0,
     clearTimeout: () => {{}},
     window: {{ close: () => {{ closed = true; }} }},
@@ -866,7 +880,7 @@ function makeHarness({{
   await h.ready();
   await h.elements.get("save-btn").dispatch("click");
   await new Promise((r) => setImmediate(r));
-  assert.equal(h.elements.get("status").textContent, "Saved & Queued!");
+  assert.equal(h.elements.get("status").textContent, "Saved");
   assert.equal(h.elements.get("save-btn").disabled, false);
 }}
 """
@@ -1383,12 +1397,20 @@ assert.equal(mcpCalls[1].body.params.arguments.url, "https://example.com/one");
 
 def test_popup_js_oauth_refresh_and_draft_restore_mocked():
     popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
+    auth_url = json.dumps((EXT_DIR / "lib" / "auth.js").as_uri())
+    dismiss_url = json.dumps((EXT_DIR / "lib" / "dismiss.js").as_uri())
+    offline_url = json.dumps((EXT_DIR / "lib" / "offline-queue.js").as_uri())
+    harness_url = json.dumps((EXT_DIR / "test" / "fake-dom.mjs").as_uri())
     script = f"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import * as authLib from {auth_url};
+import * as dismissLib from {dismiss_url};
+import * as offlineQueueLib from {offline_url};
+import {{ transformPopupImports }} from {harness_url};
 
-const popupCode = fs.readFileSync({popup_js_path}, "utf8");
+const popupCode = transformPopupImports(fs.readFileSync({popup_js_path}, "utf8"));
 
 function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
   const elements = new Map();
@@ -1444,6 +1466,11 @@ function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
     URLSearchParams,
     Date,
     Map,
+    __libs: {{
+      "auth.js": authLib,
+      "dismiss.js": dismissLib,
+      "offline-queue.js": offlineQueueLib,
+    }},
     setTimeout: () => 0,
     clearTimeout: () => {{}},
     window: {{ close: () => {{}} }},
@@ -1565,7 +1592,7 @@ function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
   assert.equal(h.fetchCalls[0].headers["Authorization"], "Bearer expired-at");
   assert.match(h.fetchCalls[1].url, /\\/oauth\\/token$/);
   assert.equal(h.fetchCalls[2].headers["Authorization"], "Bearer refreshed-at");
-  assert.equal(h.elements.get("status").textContent, "Saved & Queued!");
+  assert.equal(h.elements.get("status").textContent, "Saved");
   assert.equal(h.localStore.kfmOAuth.accessToken, "refreshed-at");
 }}
 

@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
+import { resolveIsNew, storageGet, storageRemove, storageSet } from "./offline-queue.js";
+
+export { resolveIsNew };
+
 export const DEFAULT_SERVER = "https://app.keepfor.me";
 export const STORAGE_KEY = "kfmOAuth";
+export const SIGNED_OUT_KEY = "kfmSignedOut";
 export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
 
 export function normBase(u) {
@@ -209,23 +214,61 @@ export async function revokeToken({
   }
 }
 
-export function parseMcpResult(payload) {
-  let data = payload;
-  if (typeof data === "string") {
-    const trimmed = data.trim();
-    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
-      const lines = trimmed.split("\n");
-      let dataLine = "";
-      for (const line of lines) {
-        if (line.startsWith("data:")) {
-          dataLine = line.slice(5).trim();
-        }
-      }
-      data = JSON.parse(dataLine || trimmed);
-    } else {
-      data = JSON.parse(trimmed);
+function parseMcpJsonRpcPayload(payload) {
+  if (typeof payload !== "string") {
+    return payload;
+  }
+  const trimmed = payload.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) {
+    throw new SyntaxError("Empty MCP response");
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      // Fall through in case SSE framing is used
     }
   }
+  const normalized = trimmed.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const isSse =
+    /^(?:data|event|id|retry):/m.test(normalized) || normalized.startsWith(":");
+  if (!isSse) {
+    return JSON.parse(trimmed);
+  }
+
+  const blocks = normalized.split(/\n{2,}/);
+  const events = [];
+  for (const block of blocks) {
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""));
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const rawEvent = dataLines.join("\n").trim();
+    if (!rawEvent || rawEvent === "[DONE]") continue;
+    try {
+      events.push(JSON.parse(rawEvent));
+    } catch {
+      // Ignore non-JSON heartbeat/ping SSE payloads
+    }
+  }
+
+  if (events.length === 0) {
+    throw new SyntaxError("No valid JSON payload found in MCP SSE response");
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev && typeof ev === "object" && ("result" in ev || "error" in ev)) {
+      return ev;
+    }
+  }
+  return events[events.length - 1];
+}
+
+export function parseMcpResult(payload) {
+  const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
     const code = data.error.code;
@@ -241,37 +284,98 @@ export function parseMcpResult(payload) {
   }
 
   const result = data?.result ?? data;
+  const structured =
+    result?.structuredContent &&
+    typeof result.structuredContent === "object" &&
+    !Array.isArray(result.structuredContent)
+      ? result.structuredContent
+      : null;
 
+  let contentItem = null;
+  let textMessage = "";
   if (Array.isArray(result?.content)) {
-    const textEntry = result.content.find((c) => c?.type === "text" && c?.text);
-    if (textEntry) {
+    for (const entry of result.content) {
+      if (entry?.type !== "text" || typeof entry?.text !== "string") continue;
+      const trimmed = entry.text.trim();
+      if (!trimmed) continue;
       try {
-        const item = JSON.parse(textEntry.text);
-        return {
-          id: item.id || "",
-          url: item.url || "",
-          status: item.status || "queued",
-          is_new: item.is_new ?? false,
-          message: item.message || (item.is_new ? "URL saved and enqueued for extraction." : "Existing URL updated with tags."),
-        };
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          contentItem = contentItem ? { ...contentItem, ...parsed } : parsed;
+        } else if (!textMessage) {
+          textMessage = entry.text;
+        }
       } catch {
-        return {
-          id: "",
-          url: "",
-          status: "queued",
-          is_new: false,
-          message: textEntry.text,
-        };
+        if (!textMessage) {
+          textMessage = entry.text;
+        }
       }
     }
   }
 
+  const nestedItem =
+    (contentItem?.item && typeof contentItem.item === "object" && !Array.isArray(contentItem.item)
+      ? contentItem.item
+      : null) ||
+    (structured?.item && typeof structured.item === "object" && !Array.isArray(structured.item)
+      ? structured.item
+      : null) ||
+    (result?.item && typeof result.item === "object" && !Array.isArray(result.item)
+      ? result.item
+      : null);
+
+  const merged = {
+    ...(result && typeof result === "object" && !Array.isArray(result) ? result : {}),
+    ...(nestedItem || {}),
+    ...(structured || {}),
+    ...(contentItem || {}),
+  };
+
+  const pickNonEmpty = (...values) => {
+    for (const val of values) {
+      if (val === undefined || val === null) continue;
+      const str = String(val).trim();
+      if (str) return str;
+    }
+    return "";
+  };
+
+  const resolvedId = pickNonEmpty(
+    contentItem?.id,
+    contentItem?.item_id,
+    structured?.id,
+    structured?.item_id,
+    nestedItem?.id,
+    nestedItem?.item_id,
+    result?.id,
+    result?.item_id
+  );
+  const resolvedUrl = pickNonEmpty(
+    contentItem?.url,
+    structured?.url,
+    nestedItem?.url,
+    result?.url
+  );
+  const resolvedStatus =
+    pickNonEmpty(
+      contentItem?.status,
+      structured?.status,
+      nestedItem?.status,
+      result?.status
+    ) || "queued";
+
+  const isNew = resolveIsNew(merged);
   return {
-    id: result?.id || "",
-    url: result?.url || "",
-    status: result?.status || "queued",
-    is_new: result?.is_new ?? false,
-    message: result?.message || "",
+    id: resolvedId,
+    url: resolvedUrl,
+    status: resolvedStatus,
+    is_new: isNew,
+    message:
+      (typeof merged.message === "string" && merged.message) ||
+      textMessage ||
+      (isNew
+        ? "URL saved and enqueued for extraction."
+        : "Existing URL updated with tags."),
   };
 }
 
@@ -325,8 +429,14 @@ export async function saveViaMcp(
   url,
   tags = [],
   fetchFn = fetch,
-  storageArea = null
+  storageArea = null,
+  syncStorageArea = undefined
 ) {
+  const clearOpts = {
+    local: storageArea ?? undefined,
+    ...(syncStorageArea !== undefined ? { sync: syncStorageArea } : {}),
+    mode: "oauth",
+  };
   const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
   let authObj =
     typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
@@ -367,7 +477,7 @@ export async function saveViaMcp(
         token = authObj.accessToken;
         await setStoredAuth(authObj, storageArea);
       } catch {
-        await clearStoredAuth(storageArea);
+        await clearAuthOnUnauthorized(clearOpts);
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -376,10 +486,13 @@ export async function saveViaMcp(
         return await callMcpSaveUrl(base, token, url, tags, fetchFn);
       } catch (retryErr) {
         if (retryErr.status === 401) {
-          await clearStoredAuth(storageArea);
+          await clearAuthOnUnauthorized(clearOpts);
         }
         throw retryErr;
       }
+    }
+    if (err.status === 401) {
+      await clearAuthOnUnauthorized(clearOpts);
     }
     throw err;
   }
@@ -426,22 +539,7 @@ export async function callMcpSearch(base, token, query, limit = 20, fetchFn = fe
 }
 
 export function parseMcpSearchResult(payload) {
-  let data = payload;
-  if (typeof data === "string") {
-    const trimmed = data.trim();
-    if (trimmed.startsWith("data:") || trimmed.includes("\ndata:")) {
-      const lines = trimmed.split("\n");
-      let dataLine = "";
-      for (const line of lines) {
-        if (line.startsWith("data:")) {
-          dataLine = line.slice(5).trim();
-        }
-      }
-      data = JSON.parse(dataLine || trimmed);
-    } else {
-      data = JSON.parse(trimmed);
-    }
-  }
+  const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
     const code = data.error.code;
@@ -521,7 +619,7 @@ export async function searchViaMcp(
         token = authObj.accessToken;
         await setStoredAuth(authObj, storageArea);
       } catch {
-        await clearStoredAuth(storageArea);
+        await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -530,10 +628,13 @@ export async function searchViaMcp(
         return await callMcpSearch(base, token, query, limit, fetchFn);
       } catch (retryErr) {
         if (retryErr.status === 401) {
-          await clearStoredAuth(storageArea);
+          await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         }
         throw retryErr;
       }
+    }
+    if (err.status === 401) {
+      await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
     }
     throw err;
   }
@@ -575,22 +676,59 @@ export async function setStoredAuth(data, storageArea) {
     user: data.user || "",
   };
 
-  return new Promise((resolve) => {
-    const res = storage.set({ [STORAGE_KEY]: authRecord }, () => resolve());
-    if (res && typeof res.then === "function") {
-      res.then(() => resolve());
-    }
-  });
+  await storageSet(storage, { [STORAGE_KEY]: authRecord });
+  await storageRemove(storage, [SIGNED_OUT_KEY]);
 }
 
 export async function clearStoredAuth(storageArea) {
   const storage = getStorage(storageArea);
   if (!storage) return;
 
-  return new Promise((resolve) => {
-    const res = storage.remove([STORAGE_KEY], () => resolve());
-    if (res && typeof res.then === "function") {
-      res.then(() => resolve());
+  await storageRemove(storage, [STORAGE_KEY, SIGNED_OUT_KEY]);
+}
+
+export async function clearSignedOutState({ local } = {}) {
+  const localStore = local !== undefined ? local : (getExtApi()?.storage?.local ?? null);
+  if (!localStore) return;
+  await storageRemove(localStore, [SIGNED_OUT_KEY]);
+}
+
+/**
+ * Clear stored OAuth and PAT credentials on HTTP 401 while keeping server URL,
+ * pending save drafts, and the offline queue intact. Records kfmSignedOut so
+ * reopening the extension restores the matching signed-out view.
+ */
+export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
+  const extApi = getExtApi();
+  const localStore = local !== undefined ? local : (extApi?.storage?.local ?? null);
+  const syncStore = sync !== undefined ? sync : (extApi?.storage?.sync ?? null);
+
+  let resolvedMode = mode === "oauth" || mode === "pat" ? mode : null;
+  if (!resolvedMode && localStore) {
+    const existing = await storageGet(localStore, [STORAGE_KEY, "patToken", SIGNED_OUT_KEY]);
+    if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
+      resolvedMode = "oauth";
+    } else if (existing?.patToken) {
+      resolvedMode = "pat";
+    } else if (existing?.[SIGNED_OUT_KEY]?.mode === "oauth" || existing?.[SIGNED_OUT_KEY]?.mode === "pat") {
+      resolvedMode = existing[SIGNED_OUT_KEY].mode;
     }
-  });
+  }
+
+  const ops = [];
+  if (localStore) {
+    ops.push(storageRemove(localStore, [STORAGE_KEY, "patToken"]));
+    if (resolvedMode) {
+      ops.push(
+        storageSet(localStore, {
+          [SIGNED_OUT_KEY]: { mode: resolvedMode, at: Date.now() },
+        })
+      );
+    }
+  }
+  if (syncStore) {
+    ops.push(storageRemove(syncStore, ["patToken"]));
+  }
+  await Promise.all(ops);
+  return resolvedMode;
 }

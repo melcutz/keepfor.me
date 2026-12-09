@@ -14,7 +14,7 @@ The single purpose of the Keepfor browser extension is to allow users to save we
   Justification: Required to read the URL and title of the active tab when the user invokes the extension action popup or presses the Alt+S keyboard shortcut to save the current page.
 
 * **storage**
-  Justification: Required to store authentication state, OAuth tokens, and user configuration locally in chrome.storage.local on the user's device so that credentials are kept on this device and users do not need to sign in every time the popup opens. Credentials are not synced across devices.
+  Justification: Required to store authentication state, OAuth tokens, and user configuration locally in chrome.storage.local on the user's device so that credentials are kept on this device and users do not need to sign in every time the popup opens. A short local queue of pending saves (URL, title, tags) is also kept in chrome.storage.local (`kfmOfflineQueue`) until saved. None of this data is synced across devices.
 
 * **contextMenus**
   Justification: Required to add a "Save to Keepfor" right-click menu item, allowing users to save links and pages directly from the context menu.

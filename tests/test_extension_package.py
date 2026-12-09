@@ -272,6 +272,8 @@ def test_all_shipped_fetches_have_credentials_set():
         REPO_ROOT / "browser-extension" / "sidepanel.js",
         REPO_ROOT / "browser-extension" / "lib" / "auth.js",
         REPO_ROOT / "browser-extension" / "lib" / "api.js",
+        REPO_ROOT / "browser-extension" / "lib" / "dismiss.js",
+        REPO_ROOT / "browser-extension" / "lib" / "offline-queue.js",
     ]
     fetch_call_re = re.compile(r"\bfetch\s*\(", re.MULTILINE)
 
@@ -333,9 +335,10 @@ def test_auth_node_unit_tests():
     assert test_files, f"No node test files found in {test_dir}"
 
     res = subprocess.run(
-        ["node", "--test", *test_files],
+        ["node", "--test", "--test-timeout=60000", *test_files],
         capture_output=True,
         text=True,
+        timeout=120,
     )
     assert res.returncode == 0, f"Node tests failed:\n{res.stdout}\n{res.stderr}"
     # Verify at least one test ran without relying on reporter specifics

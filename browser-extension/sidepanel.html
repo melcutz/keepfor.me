@@ -186,16 +186,69 @@
       cursor: not-allowed;
     }
     .prog {
+      position: relative;
       font-size: 11px;
       margin-top: 6px;
       color: var(--muted);
       text-align: center;
+      padding: 4px 26px;
+      word-break: break-word;
     }
     .err {
+      position: relative;
       color: #dc2626;
       font-size: 11px;
       white-space: pre-wrap;
       margin-top: 4px;
+      padding: 4px 26px 4px 6px;
+      word-break: break-word;
+    }
+    .perm-banner {
+      position: relative;
+      padding: 16px 28px 16px 16px;
+      text-align: center;
+    }
+    .row button.quiet-link {
+      background: transparent;
+      border: none;
+      padding: 0 4px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 500;
+      text-decoration: underline;
+      border-radius: 3px;
+    }
+    .row button.quiet-link:hover {
+      background: transparent;
+      color: var(--text);
+    }
+    .row button.quiet-link:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    .msg-dismiss {
+      position: absolute;
+      top: 2px;
+      right: 4px;
+      z-index: 2;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      padding: 2px 6px;
+      cursor: pointer;
+      border-radius: 4px;
+    }
+    .msg-dismiss:hover {
+      color: var(--text);
+    }
+    .msg-dismiss:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
     }
     section {
       display: none;
@@ -230,6 +283,7 @@
     <div class="row">
       <button id="scope-win">This window</button>
       <button id="scope-all">All windows</button>
+      <button id="tabs-grant-quiet" type="button" class="quiet-link" style="display: none;">List open tabs</button>
       <span id="tabs-count"></span>
     </div>
     <div class="row">
@@ -242,8 +296,8 @@
     </div>
     <div id="tabs-list" class="list"></div>
     <button id="tabs-save" class="btn">Save selected</button>
-    <div id="tabs-prog" class="prog"></div>
-    <div id="tabs-err" class="err"></div>
+    <div id="tabs-prog" class="prog" style="display: none;"></div>
+    <div id="tabs-err" class="err" style="display: none;"></div>
   </section>
 
   <section id="tab-history">
@@ -268,8 +322,8 @@
     </div>
     <div id="hist-list" class="list"></div>
     <button id="hist-save" class="btn">Save selected</button>
-    <div id="hist-prog" class="prog"></div>
-    <div id="hist-err" class="err"></div>
+    <div id="hist-prog" class="prog" style="display: none;"></div>
+    <div id="hist-err" class="err" style="display: none;"></div>
   </section>
 
   <section id="tab-search">

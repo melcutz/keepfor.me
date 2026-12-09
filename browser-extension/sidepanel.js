@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { saveMany, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
+import { clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
+import {
+  MSG_OFFLINE_BATCH,
+  createOfflineQueue,
+  isNetworkError,
+  isOnlineStatus,
+} from "./lib/offline-queue.js";
 
 const $ = (id) => document.getElementById(id);
+const TABS_BANNER_DISMISSED_KEY = "kfmSidepanelTabsBannerDismissed";
 
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
@@ -42,6 +50,66 @@ async function storageGet(area, keys) {
     });
   } catch {
     return {};
+  }
+}
+
+async function storageSet(area, items) {
+  if (typeof chrome === "undefined" || !chrome.storage?.[area]?.set) return;
+  try {
+    await new Promise((resolve) => {
+      let settled = false;
+      const maybePromise = chrome.storage[area].set(items, () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+      }
+    });
+  } catch {
+    // Non-fatal storage error
+  }
+}
+
+async function storageRemove(area, keys) {
+  if (typeof chrome === "undefined" || !chrome.storage?.[area]?.remove) return;
+  try {
+    await new Promise((resolve) => {
+      let settled = false;
+      const maybePromise = chrome.storage[area].remove(keys, () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
+      }
+    });
+  } catch {
+    // Non-fatal storage error
   }
 }
 
@@ -101,6 +169,45 @@ async function requestHistoryPermission() {
   }
 }
 
+function renderListDeniedMessage(listEl, text) {
+  if (!listEl) return;
+  if (typeof document.createElement === "function" && typeof listEl.appendChild === "function") {
+    const probe = document.createElement("div");
+    if (typeof probe?.querySelector === "function" && typeof probe?.appendChild === "function") {
+      listEl.innerHTML = "";
+      listEl.appendChild(probe);
+      setMessage(probe, text, {
+        className: "item err",
+        dismissible: true,
+        onDismiss: () => {
+          listEl.innerHTML = "";
+        },
+      });
+      return;
+    }
+  }
+  listEl.innerHTML = `<div class="item err">${esc(text)}</div>`;
+}
+
+function setQuietTabsControlVisible(visible) {
+  const quietBtn = $("tabs-grant-quiet");
+  if (quietBtn?.style) {
+    quietBtn.style.display = visible ? "inline-flex" : "none";
+  }
+}
+
+async function handleGrantTabsClick(listEl, { quiet = false } = {}) {
+  const granted = await requestTabsPermission();
+  if (granted) {
+    await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
+    await loadTabs();
+  } else if (!quiet) {
+    renderListDeniedMessage(listEl, "Tab permission was denied.");
+  } else if (listEl) {
+    listEl.innerHTML = "";
+  }
+}
+
 async function loadTabs() {
   const permitted = await hasTabsPermission();
   if (!permitted) {
@@ -108,25 +215,36 @@ async function loadTabs() {
     const countEl = $("tabs-count");
     if (countEl) countEl.textContent = "";
     const listEl = $("tabs-list");
+    const stored = await storageGet("local", [TABS_BANNER_DISMISSED_KEY]);
+    const dismissed = Boolean(stored?.[TABS_BANNER_DISMISSED_KEY]);
+    setQuietTabsControlVisible(dismissed);
     if (listEl) {
-      listEl.innerHTML = `
-        <div style="padding: 16px; text-align: center;">
-          <p style="font-size: 12px; color: var(--muted); margin: 0 0 10px;">Reading open tabs requires permission.</p>
-          <button id="grant-tabs-btn" class="btn" style="width: auto; padding: 6px 14px; margin: 0 auto; display: inline-block;">Grant Permission</button>
-        </div>`;
-      $("grant-tabs-btn")?.addEventListener("click", async () => {
-        const granted = await requestTabsPermission();
-        if (granted) {
-          await loadTabs();
-        } else {
-          listEl.innerHTML = `<div class="item err">Tab permission was denied.</div>`;
-        }
-      });
+      if (dismissed) {
+        listEl.innerHTML = "";
+      } else {
+        listEl.innerHTML = `
+          <div id="tabs-perm-banner" class="perm-banner">
+            <p style="font-size: 12px; color: var(--muted); margin: 0 0 10px;">Reading open tabs requires permission.</p>
+            <button id="grant-tabs-btn" class="btn" type="button" style="width: auto; padding: 6px 14px; margin: 0 auto; display: inline-block;">Grant Permission</button>
+          </div>`;
+        const bannerEl = listEl.querySelector?.("#tabs-perm-banner") || $("tabs-perm-banner");
+        attachDismiss(bannerEl, {
+          onDismiss: async () => {
+            await storageSet("local", { [TABS_BANNER_DISMISSED_KEY]: true });
+            listEl.innerHTML = "";
+            setQuietTabsControlVisible(true);
+            updateSaveLabels();
+          },
+        });
+        const grantBtn = listEl.querySelector?.("#grant-tabs-btn") || $("grant-tabs-btn");
+        grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl, { quiet: false }));
+      }
     }
     updateSaveLabels();
     return;
   }
 
+  setQuietTabsControlVisible(false);
   const wins = scope === "all" ? await chrome.tabs.query({}) : await chrome.tabs.query({ currentWindow: true });
   tabRows = dedupeByUrl(wins.filter((t) => t.url && !isSkippableUrl(t.url))
     .map((t) => ({ url: t.url, title: t.title || t.url, fav: t.favIconUrl || "" })));
@@ -135,6 +253,20 @@ async function loadTabs() {
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function toSafeHttpHref(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "#";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "#";
+    }
+    return parsed.href;
+  } catch {
+    return "#";
+  }
 }
 
 function hostOf(url) {
@@ -193,10 +325,15 @@ $("tabs-none")?.addEventListener("click", () => { $("tabs-list")?.querySelectorA
 $("tabs-list")?.addEventListener("change", updateSaveLabels);
 $("hist-list")?.addEventListener("change", updateSaveLabels);
 
+$("tabs-grant-quiet")?.addEventListener("click", () =>
+  handleGrantTabsClick($("tabs-list"), { quiet: true })
+);
+
 $("scope-win")?.addEventListener("click", async () => {
   scope = "win";
   if (!(await hasTabsPermission())) {
-    await requestTabsPermission();
+    const granted = await requestTabsPermission();
+    if (granted) await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
   }
   loadTabs();
 });
@@ -204,7 +341,8 @@ $("scope-win")?.addEventListener("click", async () => {
 $("scope-all")?.addEventListener("click", async () => {
   scope = "all";
   if (!(await hasTabsPermission())) {
-    await requestTabsPermission();
+    const granted = await requestTabsPermission();
+    if (granted) await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
   }
   loadTabs();
 });
@@ -227,55 +365,137 @@ function markSaved(listId, okUrls) {
   });
 }
 
-$("tabs-save")?.addEventListener("click", async () => {
-  const tabsList = $("tabs-list");
-  const boxes = tabsList ? [...tabsList.querySelectorAll("input")] : [];
-  const checked = boxes.filter((c) => c.checked).map((c) => c._row);
-  const progEl = $("tabs-prog");
-  const errEl = $("tabs-err");
-  const saveBtn = $("tabs-save");
+async function saveQueuedItem(item) {
+  if (!isOnlineStatus()) {
+    const offlineErr = new Error("Offline");
+    offlineErr.isNetworkError = true;
+    throw offlineErr;
+  }
+  const auth = await getAuth();
+  if (auth.mode === "none") {
+    const err = new Error("Sign in or configure settings in the extension popup first.");
+    err.status = 401;
+    throw err;
+  }
+  if (auth.mode === "oauth") {
+    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || []);
+  }
+  return saveOne(auth.server, auth.token, item.url, item.tags || []);
+}
+
+const offlineQueue = createOfflineQueue({
+  storage: () => globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local,
+  isOnline: () => isOnlineStatus(),
+  now: () => Date.now(),
+  setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
+  clearTimeoutFn: (id) => clearTimeout(id),
+  save: saveQueuedItem,
+  onItemSaved: (item) => {
+    markSaved("tabs-list", [item.url]);
+    markSaved("hist-list", [item.url]);
+  },
+  onAuthError: () => {
+    clearAuthOnUnauthorized().catch(() => {});
+  },
+});
+
+async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg }) {
+  const listEl = $(listId);
+  const boxes = listEl ? [...listEl.querySelectorAll("input")] : [];
+  const checked = boxes.filter((c) => c.checked).map((c) => c._row).filter(Boolean);
+  const progEl = $(progId);
+  const errEl = $(errId);
+  const saveBtn = $(saveBtnId);
 
   if (!checked.length) {
-    if (progEl) progEl.textContent = "Select at least one tab first.";
+    setMessage(progEl, emptyMsg, { className: "prog", dismissible: true });
     return;
   }
   if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
 
   const auth = await getAuth();
   if (auth.mode === "none") {
-    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
+    setMessage(progEl, "Sign in or configure settings in the extension popup first.", {
+      className: "prog",
+      dismissible: true,
+    });
     return;
   }
 
-  const tagsInput = $("tabs-tags");
+  const tagsInput = $(tagsId);
   const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
-  const items = checked.map((r) => ({ url: r.url, tags }));
+  const items = checked.map((r) => ({ url: r.url, title: r.title || "", tags }));
+
+  if (!isOnlineStatus()) {
+    await offlineQueue.enqueueMany(items);
+    clearMessage(errEl);
+    if (progEl) {
+      progEl.style.color = "";
+      setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
+    }
+    return;
+  }
 
   if (saveBtn) saveBtn.disabled = true;
-  if (errEl) errEl.textContent = "";
-  if (progEl) progEl.textContent = `Saving 0/${items.length}...`;
+  clearMessage(errEl);
+  setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
   const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
-    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
+    onProgress: (d, t) => {
+      setMessage(progEl, `Saving ${d}/${t}...`, { className: "prog", dismissible: false });
+    },
   });
 
-  const fails = res.filter((r) => !r.ok);
-  const done = res.length - fails.length;
-  if (progEl) {
-    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
+  const savedUrls = res.filter((r) => r.ok).map((r) => r.url);
+  const networkFails = res.filter((r) => !r.ok && r.network);
+  const httpFails = res.filter((r) => !r.ok && !r.network);
+
+  if (networkFails.length > 0) {
+    await offlineQueue.enqueueMany(
+      networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags }))
+    );
+    if (progEl) {
+      progEl.style.color = "";
+      setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
+    }
+  } else if (progEl) {
+    const done = savedUrls.length;
+    const msg = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${httpFails.length} failed`;
+    progEl.style.color = httpFails.length ? "" : "var(--brand-accent, #2563eb)";
+    setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
-  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
-  markSaved("tabs-list", res.filter((r) => r.ok).map((r) => r.url));
+  if (httpFails.length) {
+    if (httpFails.some((f) => f.status === 401 || f.err?.message === "Signed out, sign in again")) {
+      await clearAuthOnUnauthorized({ mode: auth.mode });
+    }
+    setMessage(errEl, httpFails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
+      className: "err",
+      dismissible: true,
+    });
+  } else {
+    clearMessage(errEl);
+  }
+  markSaved(listId, savedUrls);
   updateSaveLabels();
   if (saveBtn) saveBtn.disabled = false;
-});
+}
+
+$("tabs-save")?.addEventListener("click", () =>
+  runBatchSave({
+    listId: "tabs-list",
+    progId: "tabs-prog",
+    errId: "tabs-err",
+    saveBtnId: "tabs-save",
+    tagsId: "tabs-tags",
+    emptyMsg: "Select at least one tab first.",
+  })
+);
 
 loadTabs().catch((e) => {
   const listEl = $("tabs-list");
-  if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+  if (listEl) renderListDeniedMessage(listEl, String(e.message || e));
   updateSaveLabels();
 });
 updateSaveLabels();
@@ -296,7 +516,7 @@ $("hist-go")?.addEventListener("click", async () => {
     const granted = await requestHistoryPermission();
     if (!granted) {
       const listEl = $("hist-list");
-      if (listEl) listEl.innerHTML = `<div class="item err">History permission was denied.</div>`;
+      renderListDeniedMessage(listEl, "History permission was denied.");
       return;
     }
   }
@@ -322,49 +542,16 @@ $("hist-go")?.addEventListener("click", async () => {
   updateSaveLabels();
 });
 
-$("hist-save")?.addEventListener("click", async () => {
-  const histList = $("hist-list");
-  const boxes = histList ? [...histList.querySelectorAll("input")] : [];
-  const checked = boxes.filter((c) => c.checked).map((c) => c._row);
-  const progEl = $("hist-prog");
-  const errEl = $("hist-err");
-  const saveBtn = $("hist-save");
-
-  if (!checked.length) {
-    if (progEl) progEl.textContent = "Select at least one item first.";
-    return;
-  }
-  if (checked.length > 200 && !confirm(`Save ${checked.length} items?`)) return;
-
-  const auth = await getAuth();
-  if (auth.mode === "none") {
-    if (progEl) progEl.textContent = "Sign in or configure settings in the extension popup first.";
-    return;
-  }
-
-  const tagsInput = $("hist-tags");
-  const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
-  if (saveBtn) saveBtn.disabled = true;
-  if (errEl) errEl.textContent = "";
-  if (progEl) progEl.textContent = `Saving 0/${checked.length}...`;
-
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
-  const res = await saveMany(auth.server, auth.token, checked.map((r) => ({ url: r.url, tags })), {
-    saveFn,
-    onProgress: (d, t) => { if (progEl) progEl.textContent = `Saving ${d}/${t}...`; },
-  });
-
-  const fails = res.filter((r) => !r.ok);
-  const done = res.length - fails.length;
-  if (progEl) {
-    progEl.textContent = done === res.length ? `Saved ${done}/${res.length} \u2713` : `Saved ${done}/${res.length}, ${fails.length} failed`;
-    progEl.style.color = fails.length ? "" : "var(--brand-accent, #2563eb)";
-  }
-  if (errEl) errEl.textContent = fails.map((f) => `${f.url}: ${f.error}`).join("\n");
-  markSaved("hist-list", res.filter((r) => r.ok).map((r) => r.url));
-  updateSaveLabels();
-  if (saveBtn) saveBtn.disabled = false;
-});
+$("hist-save")?.addEventListener("click", () =>
+  runBatchSave({
+    listId: "hist-list",
+    progId: "hist-prog",
+    errId: "hist-err",
+    saveBtnId: "hist-save",
+    tagsId: "hist-tags",
+    emptyMsg: "Select at least one item first.",
+  })
+);
 
 async function runSearch() {
   const auth = await getAuth();
@@ -377,7 +564,11 @@ async function runSearch() {
     return;
   }
   if (auth.mode === "none") {
-    if (listEl) listEl.innerHTML = `<div class="item err">Sign in or configure settings in extension popup first.</div>`;
+    renderListDeniedMessage(listEl, "Sign in or configure settings in extension popup first.");
+    return;
+  }
+  if (!isOnlineStatus()) {
+    renderListDeniedMessage(listEl, "You're offline. Search requires a connection.");
     return;
   }
 
@@ -396,7 +587,8 @@ async function runSearch() {
     if (listEl) {
       listEl.innerHTML = arr.length ? arr.map((it) => {
         const isNote = it.item_type === "note" || (it.url || "").startsWith("urn:note:");
-        const href = isNote ? `${auth.server}/items/${encodeURIComponent(it.id)}` : it.url;
+        const rawHref = isNote ? `${auth.server}/items/${encodeURIComponent(it.id)}` : it.url;
+        const href = toSafeHttpHref(rawHref);
         const title = it.title || (isNote ? "Untitled note" : it.url);
         const sub = isNote ? "Personal note" : it.url;
         return `<div class="item"><span><a href="${esc(href)}" target="_blank" rel="noopener">${esc(title)}</a><br><span class="u">${esc(sub)}</span></span></div>`;
@@ -404,8 +596,29 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
-    if (listEl) listEl.innerHTML = `<div class="item err">${esc(e.message || e)}</div>`;
+    if (e?.status === 401 || e?.message === "Signed out, sign in again") {
+      await clearAuthOnUnauthorized({ mode: auth.mode });
+    }
+    const msg = isNetworkError(e, { isOnline: isOnlineStatus() })
+      ? "You're offline. Search requires a connection."
+      : String(e.message || e);
+    renderListDeniedMessage(listEl, msg);
   }
+}
+
+const panelEventHost =
+  typeof window !== "undefined" && typeof window.addEventListener === "function"
+    ? window
+    : globalThis;
+if (typeof panelEventHost?.addEventListener === "function") {
+  panelEventHost.addEventListener("online", () => {
+    offlineQueue.drain({ resetWake: true, respectBackoff: false }).catch(() => {});
+  });
+  panelEventHost.addEventListener("unload", () => offlineQueue.clearTimer());
+  panelEventHost.addEventListener("pagehide", () => offlineQueue.clearTimer());
+}
+if (isOnlineStatus()) {
+  offlineQueue.drain({ respectBackoff: true }).catch(() => {});
 }
 
 $("s-go")?.addEventListener("click", runSearch);
@@ -437,8 +650,10 @@ if (typeof window !== "undefined" && (window.LanguageModel || window.ai?.canCrea
         tagsEl.value = out.split(/[,\n]/).map((t) => t.trim().toLowerCase()).filter(Boolean).slice(0, 8).join(", ");
       }
     } catch (e) {
-      const errEl = $("tabs-err");
-      if (errEl) errEl.textContent = `On-device AI unavailable: ${e.message}`;
+      setMessage($("tabs-err"), `On-device AI unavailable: ${e.message}`, {
+        className: "err",
+        dismissible: true,
+      });
     }
   });
   $("tab-tabs")?.appendChild(b);
