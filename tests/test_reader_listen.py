@@ -2042,9 +2042,154 @@ def test_listen_imageonly_autoplay_no_next_item_and_skip_bound(pw_context):
     page_b.goto("https://testserver/items/chain-0?listen=1")
     page_b.wait_for_selector("#listen-feedback:not(.hidden)", timeout=10000)
 
-    assert "Nothing to read aloud" in page_b.inner_text("#listen-feedback")
+    assert (
+        page_b.inner_text("#listen-feedback-text")
+        == "Stopped: no readable items in the next 20"
+    )
     assert page_b.query_selector("#reader-listen-player").is_hidden()
     assert len(chain_next_calls) == 20
     assert chain_read_calls == []
     assert page_b.evaluate("window.__mockSpeech.spoken") == []
+    page_b.close()
+
+
+def _setup_unreadable_listen_page(
+    pw_context,
+    *,
+    item_id: str,
+    route_id: str | None = None,
+    next_item_id: str | None = None,
+    seed_skip_count: str | None = None,
+):
+    """Set up an image-only page for skip-stop Playwright assertions."""
+    effective_route_id = route_id or item_id
+    read_calls = []
+    next_calls = []
+    page = pw_context.new_page()
+    page.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page.route(
+        "https://testserver/items/*/read",
+        lambda r: (read_calls.append(r.request.url), r.fulfill(status=200, body="")),
+    )
+    page.route(
+        "https://testserver/items/*/next-unread*",
+        lambda r: (
+            next_calls.append(r.request.url),
+            r.fulfill(
+                status=200,
+                content_type="application/json",
+                body=(
+                    f'{{"next_item_id": "{next_item_id}"}}'
+                    if next_item_id
+                    else '{"next_item_id": null}'
+                ),
+            ),
+        ),
+    )
+
+    partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+        item={"id": item_id}
+    )
+    page.route(
+        "https://testserver/blank",
+        lambda r: r.fulfill(status=200, content_type="text/html", body="<html></html>"),
+    )
+    page.route(
+        f"https://testserver/items/{effective_route_id}*",
+        lambda r: r.fulfill(
+            status=200,
+            content_type="text/html",
+            body=(
+                "<!DOCTYPE html><html><head><title>Unreadable</title></head><body>"
+                f"<div id='toolbar'>{partial_html}</div>"
+                "<header><h1>Personal Knowledge Note</h1></header>"
+                "<div id='article-body'>"
+                "<p>![](https://example.com/only.png)</p>"
+                "</div></body></html>"
+            ),
+        ),
+    )
+
+    if seed_skip_count is not None:
+        page.goto("https://testserver/blank")
+        page.evaluate(
+            "(val) => sessionStorage.setItem('kfm_listen_skip_count', val)",
+            seed_skip_count,
+        )
+
+    return page, read_calls, next_calls
+
+
+def test_listen_skip_stop_toast_after_skip_bound(pw_context):
+    """Verify auto-play stop toast at 20 consecutive unreadable skips."""
+    page, read_calls, next_calls = _setup_unreadable_listen_page(
+        pw_context,
+        item_id="skip-bound-20",
+        next_item_id="should-not-visit",
+        seed_skip_count="20",
+    )
+
+    page.goto("https://testserver/items/skip-bound-20?listen=1")
+    page.wait_for_selector("#listen-feedback:not(.hidden)", timeout=3000)
+
+    assert "/items/skip-bound-20?listen=1" in page.url
+    assert page.query_selector("#reader-listen-player").is_hidden()
+    assert (
+        page.inner_text("#listen-feedback-text")
+        == "Stopped: no readable items in the next 20"
+    )
+    dismiss_btn = page.query_selector("#listen-feedback-dismiss")
+    assert dismiss_btn is not None and not dismiss_btn.is_hidden()
+    assert next_calls == []
+    assert read_calls == []
+    assert page.evaluate("window.__mockSpeech.spoken") == []
+    assert page.evaluate("sessionStorage.getItem('kfm_listen_skip_count')") is None
+
+    page.click("#listen-feedback-dismiss")
+    assert page.query_selector("#listen-feedback").is_hidden()
+    page.close()
+
+
+def test_listen_skip_stop_below_bound_no_next_and_missing_item_id(pw_context):
+    """Verify no-next-item below bound and missing itemId still show default toast."""
+    # Below bound (19) with no next unread item -> "Nothing to read aloud"
+    page_a, read_a, next_a = _setup_unreadable_listen_page(
+        pw_context,
+        item_id="skip-below-19",
+        next_item_id=None,
+        seed_skip_count="19",
+    )
+    page_a.goto("https://testserver/items/skip-below-19?listen=1")
+    page_a.wait_for_selector("#listen-feedback:not(.hidden)", timeout=3000)
+
+    assert "/items/skip-below-19?listen=1" in page_a.url
+    assert page_a.inner_text("#listen-feedback-text") == "Nothing to read aloud"
+    assert len(next_a) == 1
+    assert read_a == []
+    assert page_a.evaluate("sessionStorage.getItem('kfm_listen_skip_count')") is None
+    page_a.close()
+
+    # Missing itemId even with skip count at 20 -> "Nothing to read aloud"
+    page_b, read_b, next_b = _setup_unreadable_listen_page(
+        pw_context,
+        item_id="",
+        route_id="missing-id",
+        next_item_id="should-not-visit",
+        seed_skip_count="20",
+    )
+    page_b.goto("https://testserver/items/missing-id?listen=1")
+    page_b.wait_for_selector("#listen-feedback:not(.hidden)", timeout=3000)
+
+    assert "/items/missing-id?listen=1" in page_b.url
+    assert page_b.inner_text("#listen-feedback-text") == "Nothing to read aloud"
+    assert next_b == []
+    assert read_b == []
+    assert page_b.evaluate("sessionStorage.getItem('kfm_listen_skip_count')") is None
     page_b.close()
