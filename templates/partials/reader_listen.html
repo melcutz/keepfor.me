@@ -870,9 +870,15 @@
     const skipCount = rawCount ? parseInt(rawCount, 10) : 0;
     const safeCount = isNaN(skipCount) || skipCount < 0 ? 0 : skipCount;
 
-    if (!itemId || safeCount >= MAX_CONSECUTIVE_SKIPS) {
+    if (!itemId) {
       sessionRemove(storageKeyAutoSkipCount);
       showFeedback('Nothing to read aloud');
+      return;
+    }
+
+    if (safeCount >= MAX_CONSECUTIVE_SKIPS) {
+      sessionRemove(storageKeyAutoSkipCount);
+      showFeedback(`Stopped: no readable items in the next ${MAX_CONSECUTIVE_SKIPS}`);
       return;
     }
 
