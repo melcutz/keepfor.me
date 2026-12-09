@@ -189,25 +189,23 @@ function renderListDeniedMessage(listEl, text) {
   listEl.innerHTML = `<div class="item err">${esc(text)}</div>`;
 }
 
-async function handleGrantTabsClick(listEl) {
+function setQuietTabsControlVisible(visible) {
+  const quietBtn = $("tabs-grant-quiet");
+  if (quietBtn?.style) {
+    quietBtn.style.display = visible ? "inline-flex" : "none";
+  }
+}
+
+async function handleGrantTabsClick(listEl, { quiet = false } = {}) {
   const granted = await requestTabsPermission();
   if (granted) {
     await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
     await loadTabs();
-  } else {
+  } else if (!quiet) {
     renderListDeniedMessage(listEl, "Tab permission was denied.");
+  } else if (listEl) {
+    listEl.innerHTML = "";
   }
-}
-
-function renderTabsNeutralNotice(listEl) {
-  if (!listEl) return;
-  listEl.innerHTML = `
-    <div id="tabs-off-notice" class="tabs-off-notice">
-      <span>Tab list is off. Grant permission to list open tabs.</span>
-      <button id="grant-tabs-btn" type="button" class="btn-inline">Grant permission</button>
-    </div>`;
-  const grantBtn = listEl.querySelector?.("#grant-tabs-btn") || $("grant-tabs-btn");
-  grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl));
 }
 
 async function loadTabs() {
@@ -217,10 +215,12 @@ async function loadTabs() {
     const countEl = $("tabs-count");
     if (countEl) countEl.textContent = "";
     const listEl = $("tabs-list");
+    const stored = await storageGet("local", [TABS_BANNER_DISMISSED_KEY]);
+    const dismissed = Boolean(stored?.[TABS_BANNER_DISMISSED_KEY]);
+    setQuietTabsControlVisible(dismissed);
     if (listEl) {
-      const stored = await storageGet("local", [TABS_BANNER_DISMISSED_KEY]);
-      if (stored?.[TABS_BANNER_DISMISSED_KEY]) {
-        renderTabsNeutralNotice(listEl);
+      if (dismissed) {
+        listEl.innerHTML = "";
       } else {
         listEl.innerHTML = `
           <div id="tabs-perm-banner" class="perm-banner">
@@ -231,17 +231,20 @@ async function loadTabs() {
         attachDismiss(bannerEl, {
           onDismiss: async () => {
             await storageSet("local", { [TABS_BANNER_DISMISSED_KEY]: true });
-            renderTabsNeutralNotice(listEl);
+            listEl.innerHTML = "";
+            setQuietTabsControlVisible(true);
+            updateSaveLabels();
           },
         });
         const grantBtn = listEl.querySelector?.("#grant-tabs-btn") || $("grant-tabs-btn");
-        grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl));
+        grantBtn?.addEventListener("click", () => handleGrantTabsClick(listEl, { quiet: false }));
       }
     }
     updateSaveLabels();
     return;
   }
 
+  setQuietTabsControlVisible(false);
   const wins = scope === "all" ? await chrome.tabs.query({}) : await chrome.tabs.query({ currentWindow: true });
   tabRows = dedupeByUrl(wins.filter((t) => t.url && !isSkippableUrl(t.url))
     .map((t) => ({ url: t.url, title: t.title || t.url, fav: t.favIconUrl || "" })));
@@ -308,10 +311,15 @@ $("tabs-none")?.addEventListener("click", () => { $("tabs-list")?.querySelectorA
 $("tabs-list")?.addEventListener("change", updateSaveLabels);
 $("hist-list")?.addEventListener("change", updateSaveLabels);
 
+$("tabs-grant-quiet")?.addEventListener("click", () =>
+  handleGrantTabsClick($("tabs-list"), { quiet: true })
+);
+
 $("scope-win")?.addEventListener("click", async () => {
   scope = "win";
   if (!(await hasTabsPermission())) {
-    await requestTabsPermission();
+    const granted = await requestTabsPermission();
+    if (granted) await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
   }
   loadTabs();
 });
@@ -319,7 +327,8 @@ $("scope-win")?.addEventListener("click", async () => {
 $("scope-all")?.addEventListener("click", async () => {
   scope = "all";
   if (!(await hasTabsPermission())) {
-    await requestTabsPermission();
+    const granted = await requestTabsPermission();
+    if (granted) await storageRemove("local", [TABS_BANNER_DISMISSED_KEY]);
   }
   loadTabs();
 });

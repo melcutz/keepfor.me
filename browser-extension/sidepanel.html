@@ -208,30 +208,21 @@
       padding: 16px 28px 16px 16px;
       text-align: center;
     }
-    .tabs-off-notice {
-      padding: 10px 12px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 12px;
+    .row button.quiet-link {
+      background: transparent;
+      border: none;
+      padding: 0 4px;
       color: var(--muted);
-    }
-    .btn-inline {
-      padding: 4px 8px;
-      background: var(--card-bg);
-      border: 1px solid var(--border);
-      border-radius: 5px;
-      color: var(--text);
       font-size: 11px;
       font-weight: 500;
-      cursor: pointer;
-      white-space: nowrap;
+      text-decoration: underline;
+      border-radius: 3px;
     }
-    .btn-inline:hover {
-      background: var(--border-subtle);
+    .row button.quiet-link:hover {
+      background: transparent;
+      color: var(--text);
     }
-    .btn-inline:focus-visible {
+    .row button.quiet-link:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 1px;
     }
@@ -292,6 +283,7 @@
     <div class="row">
       <button id="scope-win">This window</button>
       <button id="scope-all">All windows</button>
+      <button id="tabs-grant-quiet" type="button" class="quiet-link" style="display: none;">List open tabs</button>
       <span id="tabs-count"></span>
     </div>
     <div class="row">

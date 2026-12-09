@@ -63,6 +63,7 @@ async function loadSidepanel(
 
   let hasTabs = tabsPermitted;
   let hasHist = historyPermitted;
+  const permissionRequests = [];
 
   globalThis.chrome = {
     tabs: {
@@ -75,6 +76,7 @@ async function loadSidepanel(
         return true;
       },
       request: async ({ permissions }) => {
+        permissionRequests.push(permissions);
         if (permissions?.includes("tabs")) {
           if (requestTabsGranted) hasTabs = true;
           return requestTabsGranted;
@@ -120,6 +122,7 @@ async function loadSidepanel(
     doc,
     clock,
     localStore,
+    permissionRequests,
     el: (id) => doc.getElementById(id),
     setTabsPermitted: (v) => {
       hasTabs = v;
@@ -127,7 +130,7 @@ async function loadSidepanel(
   };
 }
 
-test("sidepanel tabs permission banner has x, persists dismissal in local storage, and shows neutral line", async (t) => {
+test("sidepanel tabs permission banner has x, persists dismissal, leaves list empty, and shows quiet toolbar control", async (t) => {
   const s = await loadSidepanel(t, {
     tabsPermitted: false,
     tag: "banner_dismiss",
@@ -136,6 +139,7 @@ test("sidepanel tabs permission banner has x, persists dismissal in local storag
   const banner = s.el("tabs-perm-banner");
   assert.ok(banner, "permission banner should be rendered initially");
   assert.match(banner.textContent, /Reading open tabs requires permission\./);
+  assert.strictEqual(s.el("tabs-grant-quiet").style.display, "none");
 
   const dismissBtn = banner.querySelector('button[aria-label="Dismiss"]');
   assert.ok(dismissBtn, "banner should have a dismiss button");
@@ -146,19 +150,21 @@ test("sidepanel tabs permission banner has x, persists dismissal in local storag
 
   assert.strictEqual(s.localStore.kfmSidepanelTabsBannerDismissed, true);
   assert.strictEqual(s.el("tabs-perm-banner"), null, "banner should be removed after dismiss");
+  assert.strictEqual(s.el("tabs-off-notice"), null, "no second notice element should exist");
 
-  const offNotice = s.el("tabs-off-notice");
-  assert.ok(offNotice, "neutral fallback line should be shown after dismiss");
-  assert.match(
-    offNotice.textContent,
-    /Tab list is off\. Grant permission to list open tabs\./
-  );
-  const grantBtn = s.el("grant-tabs-btn");
-  assert.ok(grantBtn);
-  assert.strictEqual(grantBtn.textContent, "Grant permission");
+  const listEl = s.el("tabs-list");
+  assert.strictEqual(listEl.innerHTML, "");
+  assert.strictEqual(listEl.children.length, 0);
+  assert.strictEqual(listEl.textContent, "");
+
+  const quietBtn = s.el("tabs-grant-quiet");
+  assert.ok(quietBtn, "quiet toolbar control should exist");
+  assert.notStrictEqual(quietBtn.style.display, "none");
+  assert.strictEqual(quietBtn.classList.contains("quiet-link"), true);
+  assert.strictEqual(listEl.querySelector("#tabs-grant-quiet"), null);
 });
 
-test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed does not render banner and Grant permission clears flag", async (t) => {
+test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed leaves list empty and quiet control requests permission", async (t) => {
   const s = await loadSidepanel(t, {
     localStore: { kfmSidepanelTabsBannerDismissed: true },
     tabsPermitted: false,
@@ -167,18 +173,47 @@ test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed does not render 
   });
 
   assert.strictEqual(s.el("tabs-perm-banner"), null, "banner must not render when dismissed");
-  const offNotice = s.el("tabs-off-notice");
-  assert.ok(offNotice, "neutral notice should render when banner is dismissed");
-  assert.match(
-    offNotice.textContent,
-    /Tab list is off\. Grant permission to list open tabs\./
-  );
+  assert.strictEqual(s.el("tabs-off-notice"), null, "no notice element must render when dismissed");
+  const listEl = s.el("tabs-list");
+  assert.strictEqual(listEl.innerHTML, "");
+  assert.strictEqual(listEl.children.length, 0);
+  assert.strictEqual(listEl.textContent, "");
 
-  await s.el("grant-tabs-btn").click();
+  const quietBtn = s.el("tabs-grant-quiet");
+  assert.ok(quietBtn, "quiet control must be present");
+  assert.notStrictEqual(quietBtn.style.display, "none");
+  assert.strictEqual(quietBtn.classList.contains("quiet-link"), true);
+
+  await quietBtn.click();
   await flushMicrotasks();
 
+  assert.strictEqual(s.permissionRequests.length, 1);
+  assert.deepStrictEqual(s.permissionRequests[0], ["tabs"]);
   assert.strictEqual(s.localStore.kfmSidepanelTabsBannerDismissed, undefined);
+  assert.strictEqual(quietBtn.style.display, "none");
   assert.match(s.el("tabs-count").textContent, /1 tabs/);
+  assert.strictEqual(listEl.querySelectorAll("input").length, 1);
+});
+
+test("sidepanel quiet control stays empty with no notice when permission request is denied", async (t) => {
+  const s = await loadSidepanel(t, {
+    localStore: { kfmSidepanelTabsBannerDismissed: true },
+    tabsPermitted: false,
+    requestTabsGranted: false,
+    tag: "quiet_denied",
+  });
+
+  const quietBtn = s.el("tabs-grant-quiet");
+  assert.notStrictEqual(quietBtn.style.display, "none");
+
+  await quietBtn.click();
+  await flushMicrotasks();
+
+  assert.strictEqual(s.permissionRequests.length, 1);
+  assert.strictEqual(s.el("tabs-list").innerHTML, "");
+  assert.strictEqual(s.el("tabs-list").textContent, "");
+  assert.strictEqual(s.localStore.kfmSidepanelTabsBannerDismissed, true);
+  assert.notStrictEqual(quietBtn.style.display, "none");
 });
 
 test("sidepanel denied tab and history permission blocks have dismiss buttons", async (t) => {
