@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
+import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
+
 const DEFAULT_SERVER = "https://app.keepfor.me";
 
 function normBase(u) {
@@ -236,6 +238,9 @@ async function saveViaMcp(server, tokenOrAuth, url, tags) {
         throw retryErr;
       }
     }
+    if (err.status === 401) {
+      chrome.storage?.local?.remove?.(["kfmOAuth"]);
+    }
     throw err;
   }
 }
@@ -262,6 +267,17 @@ document.addEventListener("DOMContentLoaded", () => {
   const tagsInput = document.getElementById("tags-input");
   const saveBtn = document.getElementById("save-btn");
   const statusDiv = document.getElementById("status");
+  let statusOpenLibrary = document.getElementById("status-open-library");
+  if (!statusOpenLibrary && statusDiv && typeof statusDiv.appendChild === "function" && typeof document.createElement === "function") {
+    statusOpenLibrary = document.createElement("a");
+    statusOpenLibrary.id = "status-open-library";
+    statusOpenLibrary.href = "#";
+    statusOpenLibrary.className = "status-link";
+    statusOpenLibrary.textContent = "Open in library";
+    statusOpenLibrary.style.display = "none";
+    statusDiv.appendChild(statusOpenLibrary);
+  }
+  const dupeDiv = document.getElementById("dupe");
   const retryActions = document.getElementById("retry-actions");
   const retryBtn = document.getElementById("retry-btn");
   const reauthBtn = document.getElementById("reauth-btn");
@@ -277,15 +293,91 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentAuthMode = "none";
   let activeServer = DEFAULT_SERVER;
   let activeAttemptId = null;
+  let signedOutBy401 = false;
 
   if (openPanelBtn && !chrome.sidePanel?.open) {
     openPanelBtn.style.display = "none";
+  }
+
+  function hideStatusExtras() {
+    if (statusOpenLibrary?.style) statusOpenLibrary.style.display = "none";
+    if (retryActions) retryActions.classList.remove("active");
+    if (retryBtn) retryBtn.style.display = "none";
+    if (reauthBtn) reauthBtn.style.display = "none";
+  }
+
+  function setStatus(
+    text,
+    { className = "status", dismissible = true, showLibraryLink = false } = {}
+  ) {
+    if (statusOpenLibrary?.style) {
+      statusOpenLibrary.style.display = showLibraryLink ? "inline-flex" : "none";
+    }
+    setMessage(statusDiv, text, {
+      className,
+      dismissible,
+      onDismiss: () => {
+        hideStatusExtras();
+        chrome.storage?.local?.remove?.(["kfmLast"]);
+      },
+    });
+  }
+
+  function clearStatus() {
+    hideStatusExtras();
+    clearMessage(statusDiv);
+  }
+
+  function markSignedOut({ saveDraft = false, url = "", showStatus = true } = {}) {
+    currentAuthMode = "none";
+    signedOutBy401 = true;
+    if (userDisplay) {
+      userDisplay.textContent = "";
+      userDisplay.style.display = "none";
+    }
+    if (signoutBtn) signoutBtn.style.display = "none";
+    chrome.storage?.local?.remove?.(["kfmOAuth"]);
+    if (saveDraft && url) {
+      if (!activeAttemptId) {
+        activeAttemptId = generateAttemptId();
+      }
+      chrome.storage?.local?.set?.({
+        kfmPendingSave: {
+          attemptId: activeAttemptId,
+          createdAt: Date.now(),
+          url,
+          title: titleInput ? titleInput.value : "",
+          tags: tagsInput ? tagsInput.value : "",
+          autoSave: true,
+        },
+      });
+    }
+    if (showStatus) {
+      hideStatusExtras();
+      setStatus("Signed out, sign in again", {
+        className: "status error",
+        dismissible: true,
+      });
+      if (reauthBtn) reauthBtn.style.display = "inline-flex";
+      if (retryActions) retryActions.classList.add("active");
+    }
   }
 
   function hideAuthErrorBanner() {
     if (authErrorBanner) authErrorBanner.style.display = "none";
     if (authErrorMsg) authErrorMsg.textContent = "";
     chrome.storage?.local?.remove?.(["kfmSignInResult"]);
+  }
+
+  function showAuthErrorBanner(errText) {
+    if (authErrorBanner && authErrorMsg) {
+      authErrorMsg.textContent = errText;
+      attachDismiss(authErrorBanner, {
+        button: authErrorDismiss,
+        onDismiss: hideAuthErrorBanner,
+      });
+      authErrorBanner.style.display = "block";
+    }
   }
 
   function showSignin() {
@@ -313,10 +405,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (titleInput) titleInput.value = tabs[0].title || "";
       if (isSkippableUrl(tabUrl)) {
         if (saveBtn) saveBtn.disabled = true;
-        if (statusDiv) {
-          statusDiv.textContent = "Cannot save this browser page";
-          statusDiv.className = "status error";
-        }
+        hideStatusExtras();
+        setStatus("Cannot save this browser page", {
+          className: "status error",
+          dismissible: true,
+        });
       }
     }
   });
@@ -335,10 +428,15 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   function applyAuthState(mode, user, server) {
+    const wasSignedOut = signedOutBy401;
     currentAuthMode = mode;
-    activeServer = server || DEFAULT_SERVER;
+    activeServer = normBase(server) || DEFAULT_SERVER;
     if (mode === "oauth") {
+      signedOutBy401 = false;
       hideAuthErrorBanner();
+      if (wasSignedOut) {
+        clearStatus();
+      }
       if (userDisplay) {
         userDisplay.textContent = user ? `Signed in as ${user}` : "Signed in";
         userDisplay.style.display = "block";
@@ -347,14 +445,25 @@ document.addEventListener("DOMContentLoaded", () => {
       if (titleFieldGroup) titleFieldGroup.style.display = "none";
       showMain();
     } else if (mode === "pat") {
+      signedOutBy401 = false;
       hideAuthErrorBanner();
-      if (userDisplay) userDisplay.style.display = "none";
+      if (wasSignedOut) {
+        clearStatus();
+      }
+      if (userDisplay) {
+        userDisplay.textContent = "";
+        userDisplay.style.display = "none";
+      }
       if (signoutBtn) signoutBtn.style.display = "none";
       if (titleFieldGroup) titleFieldGroup.style.display = "block";
       showMain();
     } else {
-      if (userDisplay) userDisplay.style.display = "none";
+      if (userDisplay) {
+        userDisplay.textContent = "";
+        userDisplay.style.display = "none";
+      }
       if (signoutBtn) signoutBtn.style.display = "none";
+      hideStatusExtras();
       if (signinView) showSignin();
       else showConfig();
     }
@@ -373,14 +482,11 @@ document.addEventListener("DOMContentLoaded", () => {
         // Show if not older than 5 minutes (300,000ms)
         if (ageMs < 300000) {
           const errText = signInResult.error || "Sign in failed";
-          if (authErrorBanner && authErrorMsg) {
-            authErrorMsg.textContent = errText;
-            authErrorBanner.style.display = "block";
-          }
-          if (signinStatus) {
-            signinStatus.textContent = errText;
-            signinStatus.className = "status error";
-          }
+          showAuthErrorBanner(errText);
+          setMessage(signinStatus, errText, {
+            className: "status error",
+            dismissible: true,
+          });
         }
       }
 
@@ -418,17 +524,23 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       applyAuthState("none");
-      if (configStatus) {
-        configStatus.textContent = "Configure your self-hosted Worker URL and PAT.";
-        configStatus.className = "status";
-      }
+      setMessage(configStatus, "Configure your self-hosted Worker URL and PAT.", {
+        className: "status",
+        dismissible: true,
+      });
     }
   );
 
-  authErrorDismiss?.addEventListener("click", (e) => {
-    e.preventDefault();
-    hideAuthErrorBanner();
+  attachDismiss(authErrorBanner, {
+    button: authErrorDismiss,
+    onDismiss: hideAuthErrorBanner,
   });
+  if (!authErrorDismiss?._dismissBound) {
+    authErrorDismiss?.addEventListener("click", (e) => {
+      e.preventDefault();
+      hideAuthErrorBanner();
+    });
+  }
 
   authErrorRetry?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -440,10 +552,10 @@ document.addEventListener("DOMContentLoaded", () => {
   signinBtn?.addEventListener("click", async () => {
     hideAuthErrorBanner();
     signinBtn.disabled = true;
-    if (signinStatus) {
-      signinStatus.textContent = "Connecting to Keepfor...";
-      signinStatus.className = "status";
-    }
+    setMessage(signinStatus, "Connecting to Keepfor...", {
+      className: "status",
+      dismissible: false,
+    });
 
     const customUrl = workerUrlInput ? normBase(workerUrlInput.value) : "";
     const targetServer = customUrl || activeServer || DEFAULT_SERVER;
@@ -454,18 +566,18 @@ document.addEventListener("DOMContentLoaded", () => {
         const granted = await chrome.permissions.request({ origins: [`${parsed.origin}/*`] });
         if (granted === false) {
           signinBtn.disabled = false;
-          if (signinStatus) {
-            signinStatus.textContent = "Permission denied for this host.";
-            signinStatus.className = "status error";
-          }
+          setMessage(signinStatus, "Permission denied for this host.", {
+            className: "status error",
+            dismissible: true,
+          });
           return;
         }
       } catch {
         signinBtn.disabled = false;
-        if (signinStatus) {
-          signinStatus.textContent = "Enter a valid http(s) Worker URL.";
-          signinStatus.className = "status error";
-        }
+        setMessage(signinStatus, "Enter a valid http(s) Worker URL.", {
+          className: "status error",
+          dismissible: true,
+        });
         return;
       }
     }
@@ -489,7 +601,7 @@ document.addEventListener("DOMContentLoaded", () => {
       (resp) => {
         signinBtn.disabled = false;
         if (resp?.ok) {
-          if (signinStatus) signinStatus.textContent = "";
+          clearMessage(signinStatus);
           applyAuthState("oauth", resp.user, targetServer);
           // Only auto-save if attempt matches and draft is fresh
           chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
@@ -507,10 +619,10 @@ document.addEventListener("DOMContentLoaded", () => {
             }
           });
         } else {
-          if (signinStatus) {
-            signinStatus.textContent = resp?.error || "Sign in failed";
-            signinStatus.className = "status error";
-          }
+          setMessage(signinStatus, resp?.error || "Sign in failed", {
+            className: "status error",
+            dismissible: true,
+          });
           // Clear draft and persisted sign-in error on failure
           chrome.storage?.local?.remove?.(["kfmPendingSave", "kfmSignInResult"]);
         }
@@ -557,10 +669,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const rawUrl = workerUrlInput ? workerUrlInput.value.trim().replace(/\/+$/, "") : "";
     const patToken = patTokenInput ? patTokenInput.value.trim() : "";
     if (!rawUrl || !patToken) {
-      if (configStatus) {
-        configStatus.textContent = "Enter both Worker URL and PAT.";
-        configStatus.className = "status error";
-      }
+      setMessage(configStatus, "Enter both Worker URL and PAT.", {
+        className: "status error",
+        dismissible: true,
+      });
       return;
     }
 
@@ -568,17 +680,17 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       parsedUrl = new URL(rawUrl);
     } catch {
-      if (configStatus) {
-        configStatus.textContent = "Enter a valid http(s) Worker URL.";
-        configStatus.className = "status error";
-      }
+      setMessage(configStatus, "Enter a valid http(s) Worker URL.", {
+        className: "status error",
+        dismissible: true,
+      });
       return;
     }
     if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      if (configStatus) {
-        configStatus.textContent = "Enter a valid http(s) Worker URL.";
-        configStatus.className = "status error";
-      }
+      setMessage(configStatus, "Enter a valid http(s) Worker URL.", {
+        className: "status error",
+        dismissible: true,
+      });
       return;
     }
     const workerUrl = rawUrl;
@@ -586,25 +698,29 @@ document.addEventListener("DOMContentLoaded", () => {
     if (chrome.permissions?.request) {
       const granted = await chrome.permissions.request({ origins: [`${parsedUrl.origin}/*`] });
       if (granted === false) {
-        if (configStatus) {
-          configStatus.textContent = "Permission denied for this host.";
-          configStatus.className = "status error";
-        }
+        setMessage(configStatus, "Permission denied for this host.", {
+          className: "status error",
+          dismissible: true,
+        });
         return;
       }
     }
 
-    if (configStatus) {
-      configStatus.textContent = "Checking connection...";
-      configStatus.className = "status";
-    }
+    setMessage(configStatus, "Checking connection...", {
+      className: "status",
+      dismissible: false,
+    });
     let isReadOnly = false;
     try {
       const r = await fetch(`${workerUrl}/api/items?limit=1`, {
         credentials: "omit",
         headers: { Authorization: `Bearer ${patToken}` },
       });
-      if (!r.ok) throw new Error(parseApiError(r.status, await r.text()));
+      if (!r.ok) {
+        const err = new Error(parseApiError(r.status, await r.text()));
+        err.status = r.status;
+        throw err;
+      }
 
       const probe = await fetch(`${workerUrl}/api/save`, {
         method: "POST",
@@ -615,14 +731,22 @@ document.addEventListener("DOMContentLoaded", () => {
         },
         body: JSON.stringify({ url: "" }),
       });
+      if (probe.status === 401) {
+        const err = new Error(parseApiError(probe.status, await probe.text()));
+        err.status = 401;
+        throw err;
+      }
       if (probe.status === 403) {
         isReadOnly = true;
       }
     } catch (e) {
-      if (configStatus) {
-        configStatus.textContent = `Connection failed: ${e.message}`;
-        configStatus.className = "status error";
+      if (e.status === 401) {
+        markSignedOut({ showStatus: true });
       }
+      setMessage(configStatus, `Connection failed: ${e.message}`, {
+        className: "status error",
+        dismissible: true,
+      });
       return;
     }
 
@@ -630,40 +754,65 @@ document.addEventListener("DOMContentLoaded", () => {
       chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
       hideAuthErrorBanner();
       if (isReadOnly) {
-        if (configStatus) {
-          configStatus.textContent =
-            "Settings saved, but this PAT is read-only (saving disabled, search works).";
-          configStatus.className = "status error";
-        }
+        setMessage(
+          configStatus,
+          "Settings saved, but this PAT is read-only (saving disabled, search works).",
+          { className: "status error", dismissible: true }
+        );
         return;
       }
-      if (configStatus) {
-        configStatus.textContent = "Settings saved!";
-        configStatus.className = "status success";
-      }
+      setMessage(configStatus, "Settings saved!", {
+        className: "status success",
+        dismissible: true,
+      });
+      signedOutBy401 = false;
       currentAuthMode = "pat";
+      activeServer = workerUrl;
+      if (userDisplay) {
+        userDisplay.textContent = "";
+        userDisplay.style.display = "none";
+      }
+      if (signoutBtn) signoutBtn.style.display = "none";
+      if (titleFieldGroup) titleFieldGroup.style.display = "block";
       setTimeout(showMain, 600);
     });
   });
 
+  function showSaveSuccess(isNew) {
+    const text = isNew ? "Saved" : "Updated tags!";
+    setStatus(text, {
+      className: "status success",
+      dismissible: true,
+      showLibraryLink: true,
+    });
+    if (!isNew) {
+      setMessage(dupeDiv, "Already in library - open it from the library link above.", {
+        className: "status",
+        dismissible: true,
+      });
+    }
+  }
+
   async function executeSave() {
     const rawUrl = urlInput ? urlInput.value.trim() : "";
     if (!rawUrl || isSkippableUrl(rawUrl)) {
-      if (statusDiv) {
-        statusDiv.textContent = "Cannot save this browser page";
-        statusDiv.className = "status error";
-      }
+      hideStatusExtras();
+      setStatus("Cannot save this browser page", {
+        className: "status error",
+        dismissible: true,
+      });
       return;
     }
 
-    if (statusDiv) {
-      statusDiv.textContent = "Saving...";
-      statusDiv.className = "status";
+    if (signedOutBy401 && currentAuthMode === "none") {
+      markSignedOut({ saveDraft: true, url: rawUrl });
+      return;
     }
+
+    hideStatusExtras();
+    clearMessage(dupeDiv);
+    setStatus("Saving...", { className: "status", dismissible: false });
     if (saveBtn) saveBtn.disabled = true;
-    if (retryActions) retryActions.classList.remove("active");
-    if (retryBtn) retryBtn.style.display = "none";
-    if (reauthBtn) reauthBtn.style.display = "none";
 
     const tags = tagsInput
       ? tagsInput.value
@@ -677,42 +826,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (oauth?.accessToken) {
         try {
           const data = await saveViaMcp(oauth.server, oauth, rawUrl, tags);
-          if (statusDiv) {
-            statusDiv.textContent = data.is_new ? "Saved & Queued!" : "Updated tags!";
-            statusDiv.className = "status success";
-          }
-          if (!data.is_new) {
-            const dupe = document.getElementById("dupe");
-            if (dupe) dupe.textContent = "Already in library - open it from the library link above.";
-          }
+          showSaveSuccess(data.is_new);
           chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-          setTimeout(() => window.close(), 2500);
         } catch (err) {
           if (err.status === 401 || err.message === "Signed out, sign in again") {
-            if (!activeAttemptId) {
-              activeAttemptId = generateAttemptId();
-            }
-            chrome.storage?.local?.set?.({
-              kfmPendingSave: {
-                attemptId: activeAttemptId,
-                createdAt: Date.now(),
-                url: rawUrl,
-                title: titleInput ? titleInput.value : "",
-                tags: tagsInput ? tagsInput.value : "",
-                autoSave: true,
-              },
-            });
-            if (statusDiv) {
-              statusDiv.textContent = "Signed out, sign in again";
-              statusDiv.className = "status error";
-            }
-            if (reauthBtn) reauthBtn.style.display = "inline-flex";
-            if (retryActions) retryActions.classList.add("active");
+            markSignedOut({ saveDraft: true, url: rawUrl });
           } else {
-            if (statusDiv) {
-              statusDiv.textContent = err.message || "Save failed";
-              statusDiv.className = "status error";
-            }
+            setStatus(err.message || "Save failed", {
+              className: "status error",
+              dismissible: true,
+            });
             if (retryBtn) retryBtn.style.display = "inline-flex";
             if (retryActions) retryActions.classList.add("active");
           }
@@ -725,10 +848,10 @@ document.addEventListener("DOMContentLoaded", () => {
       chrome.storage?.local?.get(["workerUrl", "patToken"], async (localPatRes) => {
         const res = localPatRes;
         if (!res?.workerUrl || !res?.patToken) {
-          if (statusDiv) {
-            statusDiv.textContent = "Configure settings first!";
-            statusDiv.className = "status error";
-          }
+          setStatus("Configure settings first!", {
+            className: "status error",
+            dismissible: true,
+          });
           if (saveBtn) saveBtn.disabled = false;
           showConfig();
           return;
@@ -754,27 +877,25 @@ document.addEventListener("DOMContentLoaded", () => {
           });
 
           if (!response.ok) {
-            throw new Error(parseApiError(response.status, await response.text()));
+            const err = new Error(parseApiError(response.status, await response.text()));
+            err.status = response.status;
+            throw err;
           }
 
           const data = await response.json();
-          if (statusDiv) {
-            statusDiv.textContent = data.is_new ? "Saved & Queued!" : "Updated tags!";
-            statusDiv.className = "status success";
-          }
-          if (!data.is_new) {
-            const dupe = document.getElementById("dupe");
-            if (dupe) dupe.textContent = "Already in library - open it from the library link above.";
-          }
+          showSaveSuccess(data.is_new);
           chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-          setTimeout(() => window.close(), 2500);
         } catch (err) {
-          if (statusDiv) {
-            statusDiv.textContent = err.message || "Save failed";
-            statusDiv.className = "status error";
+          if (err.status === 401) {
+            markSignedOut({ saveDraft: true, url: rawUrl });
+          } else {
+            setStatus(err.message || "Save failed", {
+              className: "status error",
+              dismissible: true,
+            });
+            if (retryBtn) retryBtn.style.display = "inline-flex";
+            if (retryActions) retryActions.classList.add("active");
           }
-          if (retryBtn) retryBtn.style.display = "inline-flex";
-          if (retryActions) retryActions.classList.add("active");
         } finally {
           if (saveBtn) saveBtn.disabled = false;
         }
@@ -794,11 +915,14 @@ document.addEventListener("DOMContentLoaded", () => {
     signinBtn?.click();
   });
 
-  openLibraryBtn?.addEventListener("click", (e) => {
-    e.preventDefault();
+  function openLibraryTab(e) {
+    e?.preventDefault?.();
     const dest = activeServer || DEFAULT_SERVER;
     chrome.tabs?.create({ url: dest });
-  });
+  }
+
+  openLibraryBtn?.addEventListener("click", openLibraryTab);
+  statusOpenLibrary?.addEventListener("click", openLibraryTab);
 
   if (typeof chrome === "undefined" || !chrome.sidePanel) {
     if (openPanelBtn) openPanelBtn.style.display = "none";
@@ -818,11 +942,16 @@ document.addEventListener("DOMContentLoaded", () => {
     if (last && Date.now() - last.at < 60000) {
       if (statusDiv) {
         if (last.ok) {
-          statusDiv.textContent = last.is_new === false ? "Updated tags!" : "Saved & Queued!";
-          statusDiv.className = "status success";
+          setStatus(last.is_new === false ? "Updated tags!" : "Saved", {
+            className: "status success",
+            dismissible: true,
+            showLibraryLink: true,
+          });
         } else {
-          statusDiv.textContent = last.error || "Save failed";
-          statusDiv.className = "status error";
+          setStatus(last.error || "Save failed", {
+            className: "status error",
+            dismissible: true,
+          });
           if (retryBtn) retryBtn.style.display = "inline-flex";
           if (retryActions) retryActions.classList.add("active");
         }

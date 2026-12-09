@@ -5,6 +5,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import * as dismissLib from "../lib/dismiss.js";
+import { transformPopupImports } from "./fake-dom.mjs";
 
 const backgroundMessageListeners = [];
 let currentChrome = {
@@ -42,7 +44,9 @@ globalThis.chrome = new Proxy({}, {
 
 const { migrateSyncToLocal } = await import("../background.js");
 
-const popupCode = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+const popupCode = transformPopupImports(
+  fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8")
+);
 
 function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSendMessage } = {}) {
   const elements = new Map();
@@ -88,6 +92,9 @@ function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSend
     Date,
     Number,
     Map,
+    __libs: {
+      "dismiss.js": dismissLib,
+    },
     setTimeout: (fn) => {
       if (typeof fn === "function") setTimeout(fn, 0);
       return 0;

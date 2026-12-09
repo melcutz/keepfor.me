@@ -148,15 +148,31 @@
       color: var(--text);
     }
     .status {
+      position: relative;
       margin-top: 10px;
       font-size: 12px;
       text-align: center;
       font-weight: 500;
-      min-height: 18px;
+      padding: 4px 26px;
       word-break: break-word;
     }
     .status.success { color: var(--brand-accent); }
     .status.error { color: #dc2626; }
+    .status-link {
+      color: var(--muted);
+      text-decoration: underline;
+      font-size: 11px;
+      font-weight: 500;
+      margin-left: 8px;
+      cursor: pointer;
+      transition: color 0.15s;
+    }
+    .status-link:hover { color: var(--text); }
+    .status-link:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-radius: 3px;
+    }
     .retry-actions {
       display: none;
       align-items: center;
@@ -196,11 +212,17 @@
       border: 1px solid rgba(220, 38, 38, 0.25);
       border-radius: 6px;
       background: var(--card-bg);
+      box-sizing: border-box;
     }
-    .auth-error-dismiss {
+    .auth-error-dismiss,
+    .msg-dismiss {
       position: absolute;
-      top: 4px;
+      top: 2px;
       right: 4px;
+      z-index: 2;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       background: transparent;
       border: none;
       color: var(--muted);
@@ -210,8 +232,13 @@
       cursor: pointer;
       border-radius: 4px;
     }
-    .auth-error-dismiss:hover { color: var(--text); }
-    .auth-error-dismiss:focus-visible {
+    .auth-error-dismiss {
+      top: 4px;
+    }
+    .auth-error-dismiss:hover,
+    .msg-dismiss:hover { color: var(--text); }
+    .auth-error-dismiss:focus-visible,
+    .msg-dismiss:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 1px;
     }
@@ -245,7 +272,7 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
       <span>Sign in to Keepfor</span>
     </button>
-    <div id="signin-status" class="status"></div>
+    <div id="signin-status" class="status" style="display: none;"></div>
     <div style="margin-top: 14px; text-align: center;">
       <a href="#" id="signin-self-hosted" style="font-size: 11px; color: var(--muted); text-decoration: none;">Self-hosted? Change server</a>
     </div>
@@ -281,7 +308,10 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
       <span>Save Link</span>
     </button>
-    <div id="status" class="status"></div>
+    <div id="status" class="status" style="display: none;">
+      <span id="status-text" class="msg-text"></span>
+      <a href="#" id="status-open-library" class="status-link" style="display: none;">Open in library</a>
+    </div>
     <div id="retry-actions" class="retry-actions">
       <button id="retry-btn" class="btn btn-secondary btn-small">Retry</button>
       <button id="reauth-btn" class="btn btn-small" style="display: none;">Sign in</button>
@@ -296,7 +326,7 @@
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
       </a>
     </div>
-    <div id="dupe" class="status"></div>
+    <div id="dupe" class="status" style="display: none;"></div>
   </div>
 
   <div id="config-view" class="config-view">
@@ -316,7 +346,7 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
       <span>Save Settings</span>
     </button>
-    <div id="config-status" class="status"></div>
+    <div id="config-status" class="status" style="display: none;"></div>
     <div style="margin-top: 12px; text-align: center;">
       <a href="#" id="config-oauth-link" style="font-size: 11px; color: var(--muted); text-decoration: none;">Use one-click sign-in instead</a>
     </div>
