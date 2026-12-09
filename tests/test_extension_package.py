@@ -273,6 +273,7 @@ def test_all_shipped_fetches_have_credentials_set():
         REPO_ROOT / "browser-extension" / "lib" / "auth.js",
         REPO_ROOT / "browser-extension" / "lib" / "api.js",
         REPO_ROOT / "browser-extension" / "lib" / "dismiss.js",
+        REPO_ROOT / "browser-extension" / "lib" / "offline-queue.js",
     ]
     fetch_call_re = re.compile(r"\bfetch\s*\(", re.MULTILINE)
 
