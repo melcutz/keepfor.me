@@ -30,6 +30,24 @@ const NETWORK_ERROR_CODES = new Set([
   "EAI_AGAIN",
 ]);
 
+export function resolveIsNew(record) {
+  if (!record || typeof record !== "object") {
+    return true;
+  }
+  const raw = record.is_new;
+  if (raw === false || raw === 0) return false;
+  if (raw === true || raw === 1) return true;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "false" || normalized === "0") return false;
+    if (normalized === "true" || normalized === "1") return true;
+  }
+  if (typeof record.status === "string" && record.status.trim().toLowerCase() === "exists") {
+    return false;
+  }
+  return true;
+}
+
 export function isOnlineStatus(nav = typeof navigator !== "undefined" ? navigator : undefined) {
   return nav?.onLine !== false;
 }
@@ -528,6 +546,8 @@ export function createOfflineQueue({
 
         try {
           const data = await saveFn(item);
+          const isNew = resolveIsNew(data);
+          const savedId = data?.id ? String(data.id) : "";
           attempted += 1;
           saved += 1;
           await removeByIdUnderLock(item.id);
@@ -535,7 +555,8 @@ export function createOfflineQueue({
             [LAST_STORAGE_KEY]: {
               ok: true,
               url: item.url,
-              is_new: data?.is_new ?? true,
+              ...(savedId ? { id: savedId } : {}),
+              is_new: isNew,
               at: now(),
             },
           });
@@ -543,7 +564,7 @@ export function createOfflineQueue({
             id: item.id,
             url: item.url,
             ok: true,
-            is_new: data?.is_new ?? true,
+            is_new: isNew,
             data,
           });
           await onItemSaved?.(item, data);

@@ -14,6 +14,7 @@ import {
   revokeToken,
   saveViaMcp,
   parseMcpResult,
+  resolveIsNew,
   getStoredAuth,
   setStoredAuth,
   clearStoredAuth,
@@ -621,4 +622,109 @@ test("saveViaMcp and searchViaMcp clear stored auth on 401 without refreshToken"
     (err) => err.status === 401
   );
   assert.strictEqual(store.kfmOAuth, undefined);
+});
+
+test("parseMcpResult handles SSE variants with CRLF, multi-line data, trailing empty data, and ping", () => {
+  const realPayload = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    result: {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            id: "item-sse-new",
+            url: "https://example.com/slug",
+            status: "queued",
+            is_new: true,
+            message: "URL saved and enqueued for extraction.",
+          }),
+        },
+      ],
+    },
+  });
+
+  // 1. CRLF + event line + trailing empty data + [DONE]
+  const sseWithEmptyTail =
+    `event: message\r\n` +
+    `data: ${realPayload}\r\n\r\n` +
+    `event: ping\r\n` +
+    `data: {"type":"ping"}\r\n\r\n` +
+    `data: \r\n\r\n` +
+    `data: [DONE]\r\n\r\n`;
+  const parsed1 = parseMcpResult(sseWithEmptyTail);
+  assert.strictEqual(parsed1.id, "item-sse-new");
+  assert.strictEqual(parsed1.is_new, true);
+  assert.strictEqual(parsed1.status, "queued");
+
+  // 2. Multi-line data: lines within a single SSE event (pretty-printed JSON)
+  const prettyPayload = JSON.stringify(JSON.parse(realPayload), null, 2);
+  const sseMultiline =
+    "event: message\r\n" +
+    prettyPayload
+      .split("\n")
+      .map((line) => `data: ${line}`)
+      .join("\r\n") +
+    "\r\n\r\n";
+  const parsed2 = parseMcpResult(sseMultiline);
+  assert.strictEqual(parsed2.id, "item-sse-new");
+  assert.strictEqual(parsed2.is_new, true);
+});
+
+test("parseMcpResult supports structuredContent, non-JSON text, and missing or string/number is_new", () => {
+  // structuredContent alongside non-JSON text
+  const structuredRes = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        content: [{ type: "text", text: "Saved to library" }],
+        structuredContent: {
+          id: "item-sc-1",
+          url: "https://example.com/sc",
+          status: "queued",
+          is_new: true,
+        },
+      },
+    })
+  );
+  assert.strictEqual(structuredRes.id, "item-sc-1");
+  assert.strictEqual(structuredRes.is_new, true);
+  assert.strictEqual(structuredRes.message, "Saved to library");
+
+  // Missing is_new with status "queued" or non-JSON text must not report duplicate
+  const missingFlag = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ id: "item-no-flag", status: "queued" }) }],
+      },
+    })
+  );
+  assert.strictEqual(missingFlag.id, "item-no-flag");
+  assert.strictEqual(missingFlag.is_new, true);
+
+  const nonJsonText = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      result: { content: [{ type: "text", text: "Saved OK" }] },
+    })
+  );
+  assert.strictEqual(nonJsonText.is_new, true);
+  assert.strictEqual(nonJsonText.message, "Saved OK");
+
+  // Explicit false variants (boolean false, 0, "false", status "exists")
+  assert.strictEqual(resolveIsNew({ is_new: false }), false);
+  assert.strictEqual(resolveIsNew({ is_new: 0 }), false);
+  assert.strictEqual(resolveIsNew({ is_new: "false" }), false);
+  assert.strictEqual(resolveIsNew({ status: "exists" }), false);
+
+  // Explicit true variants
+  assert.strictEqual(resolveIsNew({ is_new: true }), true);
+  assert.strictEqual(resolveIsNew({ is_new: 1 }), true);
+  assert.strictEqual(resolveIsNew({ is_new: "true" }), true);
+  assert.strictEqual(resolveIsNew({ status: "queued" }), true);
+  assert.strictEqual(resolveIsNew({}), true);
 });

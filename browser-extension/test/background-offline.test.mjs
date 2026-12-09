@@ -339,3 +339,99 @@ test("background 401 in PAT mode clears patToken and keeps workerUrl and offline
   assert.strictEqual(h.localStore.kfmOfflineQueue.length, 1);
   assert.strictEqual(h.localStore.kfmLast?.status, 401);
 });
+
+test("context-menu save records id and is_new consistently for new, duplicate, and missing is_new", async (t) => {
+  const h = await loadBackgroundHarness(t, {
+    tag: "ctx_id_is_new",
+    isOnline: true,
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-token",
+        user: "tester",
+      },
+    },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const targetUrl = body.params.arguments.url;
+      if (targetUrl.endsWith("/new")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      id: "item-ctx-new",
+                      url: targetUrl,
+                      status: "queued",
+                      is_new: true,
+                    }),
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      if (targetUrl.endsWith("/dupe")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      id: "item-ctx-dupe",
+                      url: targetUrl,
+                      status: "ready",
+                      is_new: false,
+                    }),
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ id: "item-ctx-missing", status: "queued" }) }],
+            },
+          }),
+      };
+    },
+  });
+
+  await h.triggerContextMenu({ menuItemId: "kfm-save-page" }, { url: "https://example.com/new" });
+  await flushMicrotasks();
+  assert.strictEqual(h.localStore.kfmLast.ok, true);
+  assert.strictEqual(h.localStore.kfmLast.id, "item-ctx-new");
+  assert.strictEqual(h.localStore.kfmLast.is_new, true);
+
+  await h.triggerContextMenu({ menuItemId: "kfm-save-page" }, { url: "https://example.com/dupe" });
+  await flushMicrotasks();
+  assert.strictEqual(h.localStore.kfmLast.ok, true);
+  assert.strictEqual(h.localStore.kfmLast.id, "item-ctx-dupe");
+  assert.strictEqual(h.localStore.kfmLast.is_new, false);
+
+  await h.triggerContextMenu({ menuItemId: "kfm-save-page" }, { url: "https://example.com/missing" });
+  await flushMicrotasks();
+  assert.strictEqual(h.localStore.kfmLast.ok, true);
+  assert.strictEqual(h.localStore.kfmLast.id, "item-ctx-missing");
+  assert.strictEqual(h.localStore.kfmLast.is_new, true);
+});

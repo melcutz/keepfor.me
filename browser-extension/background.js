@@ -25,6 +25,7 @@ import {
   isAuthError,
   isNetworkError,
   isOnlineStatus,
+  resolveIsNew,
   storageGet,
   storageRemove,
   storageSet,
@@ -198,7 +199,11 @@ export async function saveViaConfig(url, tags = [], title = "") {
     err.status = res.status;
     throw err;
   }
-  return res.json();
+  const data = await res.json();
+  return {
+    ...data,
+    is_new: resolveIsNew(data),
+  };
 }
 
 function setBadge(state) {
@@ -273,8 +278,15 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const extApi = globalThis.browser ?? globalThis.chrome;
   try {
     const data = await saveViaConfig(url, [], tab?.title || "");
+    const savedId = data?.id ? String(data.id) : "";
     await storageSet(extApi?.storage?.local, {
-      kfmLast: { ok: true, url, is_new: data.is_new, at: Date.now() },
+      kfmLast: {
+        ok: true,
+        url,
+        ...(savedId ? { id: savedId } : {}),
+        is_new: resolveIsNew(data),
+        at: Date.now(),
+      },
     });
     setBadge(true);
     triggerBackgroundDrain({ respectBackoff: true });

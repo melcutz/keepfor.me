@@ -164,7 +164,7 @@ test("second helper instance sees persisted queue items", async (t) => {
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
     clearTimeoutFn: clock.clearTimeout,
-    save: async () => ({ is_new: true }),
+    save: async () => ({ id: "item-persisted", is_new: true }),
   });
 
   const listed = await q2.list();
@@ -176,6 +176,7 @@ test("second helper instance sees persisted queue items", async (t) => {
   assert.strictEqual(res.saved, 1);
   assert.strictEqual((await q2.list()).length, 0);
   assert.strictEqual(backing.kfmLast.ok, true);
+  assert.strictEqual(backing.kfmLast.id, "item-persisted");
   assert.strictEqual(backing.kfmLast.is_new, true);
 });
 
