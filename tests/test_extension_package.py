@@ -194,14 +194,19 @@ def test_store_listing_assets_complete():
     assert read_png_dimensions(icon_path) == (128, 128)
 
     # Screenshots validation
-    for name in [
-        "screenshot-1-signin.png",
-        "screenshot-2-save.png",
-        "screenshot-3-settings.png",
-    ]:
-        p = STORE_DIR / name
-        assert p.exists(), f"Screenshot missing: {name}"
-        assert read_png_dimensions(p) == (1280, 800), f"{name} is not 1280x800"
+    for browser_name in ("chrome", "firefox"):
+        for name in [
+            "screenshot-1-signed-in.png",
+            "screenshot-2-saved.png",
+            "screenshot-3-already-in-library.png",
+            "screenshot-4-offline-queue.png",
+            "screenshot-5-signed-out.png",
+        ]:
+            p = STORE_DIR / browser_name / name
+            assert p.exists(), f"Screenshot missing: {browser_name}/{name}"
+            assert read_png_dimensions(p) == (1280, 800), (
+                f"{browser_name}/{name} is not 1280x800"
+            )
 
     # Descriptions validation
     short_desc = (STORE_DIR / "description-short.txt").read_text(encoding="utf-8")
@@ -240,7 +245,7 @@ def test_store_listing_assets_complete():
 
     # No em or en dashes in any text file
     for p in STORE_DIR.glob("*"):
-        if p.suffix == ".png":
+        if p.is_dir() or p.suffix == ".png":
             continue
         text = p.read_text(encoding="utf-8")
         assert "\u2014" not in text, f"Em dash found in {p.name}"
