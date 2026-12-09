@@ -1661,8 +1661,8 @@ def test_listen_imageonly_note_markdown_and_literal_img_tag(pw_context):
 
 
 def test_listen_imageonly_descriptive_alt_and_generic_label_behavior(pw_context):
-    """Verify descriptive alt speaks while filenames, URLs, and generic label do not."""
-    # 1. Image with real alt text inside otherwise empty body
+    """Verify alt-only body is unreadable while inline alt speaks with real text."""
+    # 1. Image with real alt text inside otherwise empty body is image-only: no speech
     page1 = _make_page(
         pw_context,
         item_id="img-alt-only",
@@ -1672,15 +1672,18 @@ def test_listen_imageonly_descriptive_alt_and_generic_label_behavior(pw_context)
             'alt="A chart of monthly rainfall"></figure>'
         ),
     )
+    requests1 = []
+    page1.on("request", lambda r: requests1.append(r.url))
     page1.click("#reader-listen-btn")
-    spoken1 = page1.evaluate("window.__mockSpeech.spoken")
-    assert len(spoken1) == 1
-    assert spoken1[0]["text"] == "Rainfall Report"
-    page1.evaluate("window.__mockSpeech.fireEnd(0)")
-    page1.wait_for_timeout(600)
-    spoken1 = page1.evaluate("window.__mockSpeech.spoken")
-    assert len(spoken1) == 2
-    assert spoken1[1]["text"] == "A chart of monthly rainfall"
+    page1.wait_for_timeout(100)
+    assert page1.query_selector("#reader-listen-player").is_hidden()
+    feedback1 = page1.query_selector("#listen-feedback")
+    assert feedback1 is not None and not feedback1.is_hidden()
+    assert "Nothing to read aloud" in feedback1.inner_text()
+    assert page1.evaluate("window.__mockSpeech.spoken") == []
+    for r_url in requests1:
+        assert "/read" not in r_url
+        assert "/next-unread" not in r_url
     page1.close()
 
     # 2. Image inside paragraph with other text, markdown syntax, filenames, and URLs
@@ -2193,3 +2196,206 @@ def test_listen_skip_stop_below_bound_no_next_and_missing_item_id(pw_context):
     assert read_b == []
     assert page_b.evaluate("sessionStorage.getItem('kfm_listen_skip_count')") is None
     page_b.close()
+
+
+def test_listen_728_titled_image_only_note_alt_text_gives_toast_and_stays_unread(
+    pw_context,
+):
+    """Verify titled image-only note with alt text shows toast and never speaks."""
+    cases = [
+        '<p><img src="https://placekitten.com/200/200" alt="cat"></p>',
+        '<p>!<a href="https://placekitten.com/200/200">cat</a></p>',
+        "<p>![cat](https://placekitten.com/200/200)</p>",
+        (
+            "<h1>QA image only</h1>"
+            '<p>!<a href="https://placekitten.com/200/200">cat</a></p>'
+        ),
+    ]
+    for idx, body in enumerate(cases):
+        page = _make_page(
+            pw_context,
+            item_id=f"img-728-{idx}",
+            title="QA image only",
+            body=body,
+        )
+        page.route(
+            "**/*placekitten.com*",
+            lambda r: r.fulfill(status=200, content_type="image/png", body=b""),
+        )
+        requests = []
+        page.on("request", lambda r: requests.append((r.method, r.url)))
+
+        page.click("#reader-listen-btn")
+        page.wait_for_timeout(100)
+
+        assert page.query_selector("#reader-listen-player").is_hidden()
+        feedback = page.query_selector("#listen-feedback")
+        assert feedback is not None and not feedback.is_hidden()
+        assert "Nothing to read aloud" in feedback.inner_text()
+        assert page.evaluate("window.__mockSpeech.spoken") == []
+        for _, r_url in requests:
+            assert "/read" not in r_url
+            assert "/next-unread" not in r_url
+        page.close()
+
+
+def test_listen_728_alt_text_image_with_real_text_speaks_alt_text(pw_context):
+    """Verify alt text speaks when body also has real text, preserving exclamations."""
+    # Case A: real sentence and image in the same paragraph (with non-ext href)
+    body_same = (
+        '<p>Look at !<a href="https://placekitten.com/200/200">cat</a> '
+        'and Hello! <a href="https://example.com/post">Read more</a>.</p>'
+    )
+    page_a = _make_page(
+        pw_context,
+        item_id="img-728-same",
+        title="Note With Cat",
+        body=body_same,
+    )
+    page_a.route(
+        "**/*placekitten.com*",
+        lambda r: r.fulfill(status=200, content_type="image/png", body=b""),
+    )
+    page_a.click("#reader-listen-btn")
+    page_a.evaluate("window.__mockSpeech.fireEnd(0)")
+    page_a.wait_for_timeout(600)
+
+    assert not page_a.query_selector("#reader-listen-player").is_hidden()
+    spoken_a = page_a.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken_a) == 2
+    assert spoken_a[0]["text"] == "Note With Cat"
+    body_text_a = spoken_a[1]["text"]
+    assert "Look at cat" in body_text_a
+    assert "Hello! Read more." in body_text_a
+    for forbidden in ("https://", "placekitten.com", "![", "at !"):
+        assert forbidden not in body_text_a
+    page_a.close()
+
+    # Case B: real sentence in one paragraph, image with alt in a separate paragraph
+    body_sep = (
+        "<p>Here is a short note.</p>"
+        '<p><img src="https://placekitten.com/200/200" alt="cat"></p>'
+    )
+    page_b = _make_page(
+        pw_context,
+        item_id="img-728-sep",
+        title="Separate Photo Note",
+        body=body_sep,
+    )
+    page_b.route(
+        "**/*placekitten.com*",
+        lambda r: r.fulfill(status=200, content_type="image/png", body=b""),
+    )
+    page_b.click("#reader-listen-btn")
+    page_b.evaluate("window.__mockSpeech.fireEnd(0)")
+    page_b.wait_for_timeout(600)
+    page_b.evaluate("window.__mockSpeech.fireEnd(1)")
+    page_b.wait_for_timeout(100)
+
+    assert not page_b.query_selector("#reader-listen-player").is_hidden()
+    spoken_b = page_b.evaluate("window.__mockSpeech.spoken")
+    assert [u["text"] for u in spoken_b] == [
+        "Separate Photo Note",
+        "Here is a short note.",
+        "cat",
+    ]
+    for item in spoken_b:
+        for forbidden in ("https://", "placekitten.com", "!", "!["):
+            assert forbidden not in item["text"]
+    page_b.close()
+
+
+def test_listen_728_autoplay_skips_titled_image_only_note(pw_context):
+    """Verify auto-play hops past a titled image-only note without marking it read."""
+    read_calls = []
+    next_calls = []
+
+    page = pw_context.new_page()
+    page.route(
+        "**/*tailwindcss.com*",
+        lambda r: r.fulfill(status=200, content_type="text/css", body=""),
+    )
+    page.route(
+        "**/*unpkg.com*",
+        lambda r: r.fulfill(status=200, content_type="application/javascript", body=""),
+    )
+    page.route(
+        "**/*placekitten.com*",
+        lambda r: r.fulfill(status=200, content_type="image/png", body=b""),
+    )
+    page.route(
+        "https://testserver/items/*/read",
+        lambda r: (read_calls.append(r.request.url), r.fulfill(status=200, body="")),
+    )
+
+    def handle_next_unread(route):
+        url = route.request.url
+        next_calls.append(url)
+        if "/items/note-start-1/" in url:
+            next_id = "note-img-only-2"
+        elif "/items/note-img-only-2/" in url:
+            next_id = "note-end-3"
+        else:
+            next_id = None
+        body = (
+            f'{{"next_item_id": "{next_id}"}}' if next_id else '{"next_item_id": null}'
+        )
+        route.fulfill(status=200, content_type="application/json", body=body)
+
+    page.route("https://testserver/items/*/next-unread*", handle_next_unread)
+
+    def handle_page(route):
+        url = route.request.url
+        if "note-start-1" in url:
+            item_id = "note-start-1"
+            title = "Start Readable Note"
+            body = "<p>Opening note paragraph.</p>"
+        elif "note-img-only-2" in url:
+            item_id = "note-img-only-2"
+            title = "QA image only"
+            body = '<p>!<a href="https://placekitten.com/200/200">cat</a></p>'
+        elif "note-end-3" in url:
+            item_id = "note-end-3"
+            title = "Final Readable Note"
+            body = "<p>Final note paragraph.</p>"
+        else:
+            route.fulfill(status=200, content_type="text/html", body="<html></html>")
+            return
+        partial_html = jinja_env.get_template("partials/reader_listen.html").render(
+            item={"id": item_id}
+        )
+        html = (
+            "<!DOCTYPE html><html><head><title>Reader</title></head><body>"
+            f"<div id='toolbar'>{partial_html}</div>"
+            f"<header><h1>{title}</h1></header>"
+            f"<div id='article-body'>{body}</div>"
+            "</body></html>"
+        )
+        route.fulfill(status=200, content_type="text/html", body=html)
+
+    page.route("https://testserver/items/*", handle_page)
+
+    page.goto("https://testserver/items/note-start-1")
+    page.click("#reader-listen-btn")
+    page.check("#listen-auto-play-next")
+    page.check("#listen-mark-read")
+
+    page.evaluate("window.__mockSpeech.fireEnd(0)")
+    page.wait_for_timeout(600)
+    page.evaluate("window.__mockSpeech.fireEnd(1)")
+
+    page.wait_for_url("**/items/note-end-3?listen=1", timeout=5000)
+
+    assert len(next_calls) == 2
+    assert any("/items/note-start-1/next-unread" in u for u in next_calls)
+    assert any("/items/note-img-only-2/next-unread" in u for u in next_calls)
+    assert all("/items/note-img-only-2/read" not in u for u in read_calls)
+    assert any("/items/note-start-1/read" in u for u in read_calls)
+
+    spoken = page.evaluate("window.__mockSpeech.spoken")
+    assert len(spoken) >= 1
+    assert spoken[0]["text"] == "Final Readable Note"
+    assert all(
+        "QA image only" not in s["text"] and "cat" not in s["text"] for s in spoken
+    )
+    page.close()

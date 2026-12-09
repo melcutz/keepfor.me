@@ -412,6 +412,7 @@
   }
 
   const IMAGE_HREF_RE = /\.(?:png|jpe?g|gif|webp|svg|avif)(?:[?#].*)?$/i;
+  const NON_IMAGE_LINK_SCHEME_RE = /^(?:#|javascript:|mailto:|tel:)/i;
   const FILE_EXT_PATTERN = 'png|jpe?g|gif|webp|svg|avif|bmp|ico|tiff?|heic|heif|pdf|docx?|xlsx?|pptx?|txt|md|csv|tsv|json|xml|ya?ml|html?|rtf|epub|odt|ods|odp|zip|tar|gz|bz2|xz|7z|rar|mp3|mp4|wav|ogg|webm|mov|avi|mkv|flac|m4a|dmg|iso|exe|apk';
   const BARE_URL_RE = /^https?:\/\/\S+$/i;
   const FILENAME_TOKEN_RE = new RegExp('^[A-Za-z0-9_.~:/\\\\-]+\\.(?:' + FILE_EXT_PATTERN + ')(?:[?#]\\S*)?$', 'i');
@@ -459,26 +460,27 @@
     return (text || '').trim().toLowerCase() === GENERIC_NOTE_LABEL;
   }
 
-  function cleanUnitText(element, headingText = '') {
+  function cleanUnitText(element, headingText = '', includeAlt = true) {
     const clone = element.cloneNode(true);
     const toRemove = clone.querySelectorAll('figcaption, pre, code, svg, script, style, noscript');
     toRemove.forEach(n => n.remove());
 
-    // Handle note-rendered markdown images: text '!' followed by <a href="...image">alt</a>.
+    // Handle note-rendered markdown images: text '!' directly before <a href="...">alt</a>.
     Array.from(clone.querySelectorAll('a[href]')).forEach(a => {
       const href = (a.getAttribute('href') || '').trim();
-      if (!IMAGE_HREF_RE.test(href)) return;
+      if (!href || NON_IMAGE_LINK_SCHEME_RE.test(href)) return;
       let prev = a.previousSibling;
       while (prev && prev.nodeType === Node.TEXT_NODE && prev.nodeValue === '') {
         prev = prev.previousSibling;
       }
       if (!prev || prev.nodeType !== Node.TEXT_NODE) return;
       const val = prev.nodeValue || '';
-      if (!val.endsWith('!') && !/(?:^|\s)!\s*$/.test(val)) return;
-      if (val.endsWith('!')) {
-        prev.nodeValue = val.slice(0, -1);
-      } else {
-        prev.nodeValue = val.replace(/!\s*$/, '');
+      if (!val.endsWith('!')) return;
+      if (!IMAGE_HREF_RE.test(href) && !/(?:^|[\s(\["'*_`>])!$/.test(val)) return;
+      prev.nodeValue = val.slice(0, -1);
+      if (!includeAlt) {
+        a.remove();
+        return;
       }
       const alt = cleanAltText(a.textContent || '', headingText);
       if (alt) {
@@ -490,6 +492,10 @@
 
     // Replace DOM <img> elements with usable alt text, or remove them.
     Array.from(clone.querySelectorAll('img')).forEach(img => {
+      if (!includeAlt) {
+        img.remove();
+        return;
+      }
       const alt = cleanAltText(img.getAttribute('alt') || '', headingText);
       if (alt) {
         img.replaceWith(document.createTextNode(' ' + alt + ' '));
@@ -502,12 +508,14 @@
 
     // Strip markdown image syntax ![alt](url).
     text = text.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, (_, rawAlt) => {
+      if (!includeAlt) return ' ';
       const alt = cleanAltText(rawAlt, headingText);
       return alt ? (' ' + alt + ' ') : ' ';
     });
 
     // Strip literal <img ...> tag text.
     text = text.replace(/<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      if (!includeAlt) return ' ';
       const altMatch = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
       const rawAlt = altMatch ? (altMatch[1] ?? altMatch[2] ?? altMatch[3] ?? '') : '';
       const alt = cleanAltText(rawAlt, headingText);
@@ -529,8 +537,8 @@
     const leafBlocks = allCandidates.filter(el => !el.querySelector(candidateSelector));
 
     if (leafBlocks.length === 0 && bodyEl) {
-      const rawText = cleanUnitText(bodyEl, rawHeadingText);
-      if (rawText) {
+      const realBodyText = cleanUnitText(bodyEl, rawHeadingText, false);
+      if (realBodyText) {
         leafBlocks.push(bodyEl);
       }
     }
@@ -548,19 +556,23 @@
     }
 
     const bodyUnits = [];
+    let hasRealText = false;
     leafBlocks.forEach(el => {
-      const text = cleanUnitText(el, rawHeadingText);
+      const text = cleanUnitText(el, rawHeadingText, true);
       if (!text) return;
       const isHeading = /^H[1-6]$/i.test(el.tagName);
       if (isHeading && isGenericNoteLabel(text)) return;
       if (/^H1$/i.test(el.tagName) && rawHeadingText && text.toLowerCase() === rawHeadingText.toLowerCase()) {
         return;
       }
+      if (cleanUnitText(el, rawHeadingText, false)) {
+        hasRealText = true;
+      }
       bodyUnits.push({ element: el, text, isHeading });
     });
 
-    // Readable means the body still has text after stripping.
-    if (!bodyUnits.length) {
+    // Readable means at least one body block has non-image text.
+    if (!bodyUnits.length || !hasRealText) {
       return [];
     }
 
