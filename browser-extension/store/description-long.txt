@@ -2,14 +2,15 @@ Keepfor is your personal read-it-later library. The official browser extension l
 
 Key Features:
 
-* One-Click Save: Quickly save the current tab to your Keepfor library.
+* One-Click Save: Quickly save the current tab to your Keepfor library, with a direct "Open in library" link and an "Already in library" notice when a page is already saved.
+* Offline Queue: Saves made while offline are kept locally and sent automatically when you are back online.
 * Seamless OAuth: Sign in with one click via your Keepfor account without creating or managing manual tokens.
 * Tags and Organization: Add tags right from the popup before saving.
 * Full-Text Reader Extraction: Saved articles are automatically parsed on the server into clean, reader-friendly content.
 * Context Menu Integration: Right-click any link or page to save it instantly.
 * Keyboard Shortcut: Press Alt+S to open the save dialog immediately.
 * Self-Hosted Support: Seamlessly switch between the official cloud service (app.keepfor.me) and your own self-hosted Keepfor instance using a Personal Access Token (PAT).
-* Optional Side Panel: Browse open tabs and save them in batches (available in supported browsers).
+* Optional Side Panel (Chrome and Edge only): Browse open tabs and save them in batches. Not included in Firefox.
 
 Privacy First:
 Keepfor does not track your browsing history, run analytics, display advertisements, or sell your data. Network communication occurs exclusively with your designated Keepfor server.

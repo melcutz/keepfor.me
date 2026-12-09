@@ -35,10 +35,12 @@ This file provides store listing details and instructions for the repository own
    * Copy Detailed Description from `browser-extension/store/description-long.txt`.
    * Set Category to "Productivity".
    * Upload Icon: `browser-extension/store/icon-128.png` (128x128 PNG).
-   * Upload Screenshots: Upload the 1280x800 screenshots from `browser-extension/store/`:
-     - `screenshot-1-signin.png`
-     - `screenshot-2-save.png`
-     - `screenshot-3-settings.png`
+   * Upload Screenshots: Upload the 1280x800 screenshots from `browser-extension/store/chrome/`:
+     - `screenshot-1-signed-in.png`
+     - `screenshot-2-saved.png`
+     - `screenshot-3-already-in-library.png`
+     - `screenshot-4-offline-queue.png`
+     - `screenshot-5-signed-out.png`
 
 5. **Privacy Practices Tab**:
    * Single Purpose: Copy from `browser-extension/store/privacy-practices.md`.
@@ -74,7 +76,12 @@ This file provides store listing details and instructions for the repository own
 
 4. **Listing Details and Data Disclosure**:
    * Fill in name, summary, and full description from the store text files.
-   * Upload icon (`icon-128.png`) and the 1280x800 screenshots.
+   * Upload icon (`icon-128.png`) and the 1280x800 screenshots from `browser-extension/store/firefox/` (Firefox does not include the Chrome/Edge side panel):
+     - `screenshot-1-signed-in.png`
+     - `screenshot-2-saved.png`
+     - `screenshot-3-already-in-library.png`
+     - `screenshot-4-offline-queue.png`
+     - `screenshot-5-signed-out.png`
    * Provide the support URL (https://keepfor.me) and privacy policy URL (https://app.keepfor.me/privacy).
    * In data collection disclosures, declare `authenticationInfo` (OAuth tokens and PATs) and `browsingActivity` (saved page URLs and titles when user saves) matching manifest `data_collection_permissions`.
 
