@@ -5,6 +5,108 @@ import fs from "node:fs";
 import vm from "node:vm";
 import * as dismissLib from "../lib/dismiss.js";
 
+const MAX_HTML_TOKENS = 20000;
+const MAX_ATTRS_PER_TAG = 200;
+const MAX_DOM_DEPTH = 256;
+const MAX_TIMERS = 1000;
+const MAX_TIMER_TICKS = 1000;
+
+export function createFakeClock(initialNow = Date.now()) {
+  let now = initialNow;
+  let nextId = 1;
+  const timers = [];
+
+  function setFakeTimeout(fn, ms = 0) {
+    if (timers.length >= MAX_TIMERS) {
+      throw new Error(`Fake clock timer limit (${MAX_TIMERS}) exceeded`);
+    }
+    const id = nextId++;
+    const delay = Math.max(0, Number(ms) || 0);
+    timers.push({
+      id,
+      fn,
+      ms: delay,
+      runAt: now + delay,
+      cleared: false,
+      ran: false,
+    });
+    return id;
+  }
+
+  function clearFakeTimeout(id) {
+    for (const t of timers) {
+      if (t.id === id) t.cleared = true;
+    }
+  }
+
+  async function tick(ms = 0) {
+    const target = now + Math.max(0, Number(ms) || 0);
+    let steps = 0;
+    while (steps < MAX_TIMER_TICKS) {
+      let next = null;
+      for (const t of timers) {
+        if (!t.cleared && !t.ran && t.runAt <= target) {
+          if (!next || t.runAt < next.runAt) next = t;
+        }
+      }
+      if (!next) break;
+      steps += 1;
+      now = next.runAt;
+      next.ran = true;
+      if (typeof next.fn === "function") {
+        await next.fn();
+      }
+    }
+    if (steps >= MAX_TIMER_TICKS) {
+      throw new Error(`Fake clock tick limit (${MAX_TIMER_TICKS}) exceeded`);
+    }
+    now = target;
+  }
+
+  function clearAll() {
+    for (const t of timers) t.cleared = true;
+    timers.length = 0;
+  }
+
+  function activeTimers() {
+    return timers.filter((t) => !t.cleared && !t.ran);
+  }
+
+  class FakeDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(now);
+      } else {
+        super(...args);
+      }
+    }
+    static now() {
+      return now;
+    }
+  }
+
+  return {
+    timers,
+    activeTimers,
+    setTimeout: setFakeTimeout,
+    clearTimeout: clearFakeTimeout,
+    tick,
+    clearAll,
+    now: () => now,
+    advanceBy: (ms) => {
+      now += Math.max(0, Number(ms) || 0);
+    },
+    Date: FakeDate,
+  };
+}
+
+export async function flushMicrotasks(turns = 5) {
+  const cap = Math.min(Math.max(1, turns), 50);
+  for (let i = 0; i < cap; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 function matchesSelector(el, selector) {
   if (!el || typeof selector !== "string") return false;
   const s = selector.trim();
@@ -30,10 +132,22 @@ export function createFakeDocument() {
   const byId = new Map();
   const doc = {};
 
-  function unregisterIds(node) {
-    if (!node) return;
+  function unregisterIds(node, depth = 0, seen = new Set()) {
+    if (!node || depth > MAX_DOM_DEPTH || seen.has(node)) return;
+    seen.add(node);
     if (node.id && byId.get(node.id) === node) byId.delete(node.id);
-    for (const c of node.children || []) unregisterIds(c);
+    for (const c of node.children || []) unregisterIds(c, depth + 1, seen);
+  }
+
+  function assertNoCycle(parent, child) {
+    if (child === parent) throw new Error("Cannot append node to itself");
+    let cur = parent;
+    let depth = 0;
+    while (cur && depth < MAX_DOM_DEPTH) {
+      if (cur === child) throw new Error("Cycle detected in fake DOM");
+      cur = cur.parentNode;
+      depth += 1;
+    }
   }
 
   function makeElement(tagName = "div") {
@@ -117,6 +231,7 @@ export function createFakeDocument() {
       },
       appendChild(child) {
         if (!child) return child;
+        assertNoCycle(el, child);
         if (child.parentNode && typeof child.parentNode.removeChild === "function") {
           child.parentNode.removeChild(child);
         }
@@ -128,6 +243,7 @@ export function createFakeDocument() {
       },
       insertBefore(newNode, refNode) {
         if (!refNode) return el.appendChild(newNode);
+        assertNoCycle(el, newNode);
         const idx = el.children.indexOf(refNode);
         if (idx === -1) return el.appendChild(newNode);
         if (newNode.parentNode && typeof newNode.parentNode.removeChild === "function") {
@@ -170,27 +286,31 @@ export function createFakeDocument() {
         el.children = [];
         parseHtmlInto(el, rawHtml);
       },
-      querySelector(sel) {
+      querySelector(sel, depth = 0) {
+        if (depth > MAX_DOM_DEPTH) return null;
         for (const child of el.children) {
           if (matchesSelector(child, sel)) return child;
-          const nested = child.querySelector(sel);
+          const nested = child.querySelector(sel, depth + 1);
           if (nested) return nested;
         }
         return null;
       },
-      querySelectorAll(sel) {
+      querySelectorAll(sel, depth = 0) {
+        if (depth > MAX_DOM_DEPTH) return [];
         const out = [];
         for (const child of el.children) {
           if (matchesSelector(child, sel)) out.push(child);
-          out.push(...child.querySelectorAll(sel));
+          out.push(...child.querySelectorAll(sel, depth + 1));
         }
         return out;
       },
       closest(sel) {
         let cur = el;
-        while (cur) {
+        let depth = 0;
+        while (cur && depth < MAX_DOM_DEPTH) {
           if (matchesSelector(cur, sel)) return cur;
           cur = cur.parentNode;
+          depth += 1;
         }
         return null;
       },
@@ -217,7 +337,11 @@ export function createFakeDocument() {
     const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
     const voidTags = new Set(["input", "img", "br", "meta", "link", "path", "rect", "circle", "polyline", "line", "stop"]);
     let match;
+    let tokenCount = 0;
     while ((match = tokenRe.exec(html))) {
+      if (++tokenCount > MAX_HTML_TOKENS) {
+        throw new Error(`Fake DOM HTML token limit (${MAX_HTML_TOKENS}) exceeded`);
+      }
       if (match[4] !== undefined) {
         const txt = match[4].replace(/&times;/g, "\u00d7").trim();
         if (txt && stack.length > 0) {
@@ -240,7 +364,11 @@ export function createFakeDocument() {
       const el = makeElement(tag);
       const attrRe = /([a-zA-Z0-9-:]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
       let am;
+      let attrCount = 0;
       while ((am = attrRe.exec(attrStr))) {
+        if (++attrCount > MAX_ATTRS_PER_TAG) {
+          throw new Error(`Fake DOM attribute limit (${MAX_ATTRS_PER_TAG}) exceeded`);
+        }
         const k = am[1];
         const v = am[2] ?? am[3] ?? am[4] ?? "";
         if (k === "/") continue;
@@ -304,6 +432,7 @@ export function createPopupDomHarness({
   tabs = [{ url: "https://example.com/current", title: "Current Page" }],
   permissionsGranted = true,
   useRealTimers = false,
+  clock = useRealTimers ? null : createFakeClock(),
 } = {}) {
   const doc = createFakeDocument();
   const popupHtml = fs.readFileSync(new URL("../popup.html", import.meta.url), "utf8");
@@ -312,26 +441,20 @@ export function createPopupDomHarness({
   const popupCode = fs.readFileSync(new URL("../popup.js", import.meta.url), "utf8");
   const createdTabs = [];
   let closeCalls = 0;
-  const timers = [];
 
   const sandbox = {
     console,
     URL,
     URLSearchParams,
-    Date,
+    Date: clock ? clock.Date : Date,
     Number,
     Map,
     Set,
     __libs: {
       "dismiss.js": dismissLib,
     },
-    setTimeout: useRealTimers
-      ? setTimeout
-      : (fn, ms) => {
-          timers.push({ fn, ms });
-          return timers.length;
-        },
-    clearTimeout: useRealTimers ? clearTimeout : () => {},
+    setTimeout: useRealTimers ? setTimeout : clock.setTimeout,
+    clearTimeout: useRealTimers ? clearTimeout : clock.clearTimeout,
     window: {
       close: () => {
         closeCalls += 1;
@@ -416,7 +539,9 @@ export function createPopupDomHarness({
     localStore,
     syncStore,
     createdTabs,
-    timers,
+    clock,
+    timers: clock ? clock.timers : [],
+    clearTimers: () => clock?.clearAll(),
     getCloseCalls: () => closeCalls,
     el: (id) => doc.getElementById(id),
     ready: () => doc.dispatchReady(),

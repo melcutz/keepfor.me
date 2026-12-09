@@ -4,23 +4,40 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createFakeDocument } from "./fake-dom.mjs";
+import { createFakeClock, createFakeDocument, flushMicrotasks } from "./fake-dom.mjs";
 
 const sidepanelHtml = fs.readFileSync(new URL("../sidepanel.html", import.meta.url), "utf8");
 
-async function loadSidepanel({
-  localStore = {},
-  tabsPermitted = false,
-  requestTabsGranted = true,
-  historyPermitted = false,
-  requestHistoryGranted = false,
-  tabs = [{ url: "https://example.com/one", title: "One Tab", favIconUrl: "" }],
-  fetchImpl,
-  tag,
-} = {}) {
+async function loadSidepanel(
+  t,
+  {
+    localStore = {},
+    tabsPermitted = false,
+    requestTabsGranted = true,
+    historyPermitted = false,
+    requestHistoryGranted = false,
+    tabs = [{ url: "https://example.com/one", title: "One Tab", favIconUrl: "" }],
+    fetchImpl,
+    tag,
+  } = {}
+) {
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    fetch: globalThis.fetch,
+    chrome: globalThis.chrome,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    Date: globalThis.Date,
+  };
+
+  const clock = createFakeClock();
   const doc = createFakeDocument();
   doc.loadHtml(sidepanelHtml);
 
+  globalThis.setTimeout = clock.setTimeout;
+  globalThis.clearTimeout = clock.clearTimeout;
+  globalThis.Date = clock.Date;
   globalThis.window = {};
   globalThis.document = doc;
   globalThis.fetch =
@@ -32,6 +49,17 @@ async function loadSidepanel({
       json: async () => ({ is_new: true }),
       text: async () => JSON.stringify({ is_new: true }),
     }));
+
+  t.after(() => {
+    clock.clearAll();
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.fetch = prevGlobals.fetch;
+    globalThis.chrome = prevGlobals.chrome;
+    globalThis.setTimeout = prevGlobals.setTimeout;
+    globalThis.clearTimeout = prevGlobals.clearTimeout;
+    globalThis.Date = prevGlobals.Date;
+  });
 
   let hasTabs = tabsPermitted;
   let hasHist = historyPermitted;
@@ -85,11 +113,12 @@ async function loadSidepanel({
     },
   };
 
-  await import(`../sidepanel.js?case=${tag}_${Date.now()}_${Math.random()}`);
-  await new Promise((r) => setTimeout(r, 20));
+  await import(`../sidepanel.js?case=${tag}_${clock.now()}_${Math.random()}`);
+  await flushMicrotasks();
 
   return {
     doc,
+    clock,
     localStore,
     el: (id) => doc.getElementById(id),
     setTabsPermitted: (v) => {
@@ -98,8 +127,8 @@ async function loadSidepanel({
   };
 }
 
-test("sidepanel tabs permission banner has x, persists dismissal in local storage, and shows neutral line", async () => {
-  const s = await loadSidepanel({
+test("sidepanel tabs permission banner has x, persists dismissal in local storage, and shows neutral line", async (t) => {
+  const s = await loadSidepanel(t, {
     tabsPermitted: false,
     tag: "banner_dismiss",
   });
@@ -113,7 +142,7 @@ test("sidepanel tabs permission banner has x, persists dismissal in local storag
   assert.strictEqual(dismissBtn.getAttribute("type"), "button");
 
   await dismissBtn.click();
-  await new Promise((r) => setTimeout(r, 10));
+  await flushMicrotasks();
 
   assert.strictEqual(s.localStore.kfmSidepanelTabsBannerDismissed, true);
   assert.strictEqual(s.el("tabs-perm-banner"), null, "banner should be removed after dismiss");
@@ -129,8 +158,8 @@ test("sidepanel tabs permission banner has x, persists dismissal in local storag
   assert.strictEqual(grantBtn.textContent, "Grant permission");
 });
 
-test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed does not render banner and Grant permission clears flag", async () => {
-  const s = await loadSidepanel({
+test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed does not render banner and Grant permission clears flag", async (t) => {
+  const s = await loadSidepanel(t, {
     localStore: { kfmSidepanelTabsBannerDismissed: true },
     tabsPermitted: false,
     requestTabsGranted: true,
@@ -146,14 +175,14 @@ test("sidepanel fresh load with kfmSidepanelTabsBannerDismissed does not render 
   );
 
   await s.el("grant-tabs-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(s.localStore.kfmSidepanelTabsBannerDismissed, undefined);
   assert.match(s.el("tabs-count").textContent, /1 tabs/);
 });
 
-test("sidepanel denied tab and history permission blocks have dismiss buttons", async () => {
-  const s = await loadSidepanel({
+test("sidepanel denied tab and history permission blocks have dismiss buttons", async (t) => {
+  const s = await loadSidepanel(t, {
     tabsPermitted: false,
     requestTabsGranted: false,
     historyPermitted: false,
@@ -162,7 +191,7 @@ test("sidepanel denied tab and history permission blocks have dismiss buttons", 
   });
 
   await s.el("grant-tabs-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   const tabDenied = s.el("tabs-list").querySelector(".err");
   assert.ok(tabDenied);
@@ -173,7 +202,7 @@ test("sidepanel denied tab and history permission blocks have dismiss buttons", 
   assert.strictEqual(s.el("tabs-list").innerHTML, "");
 
   await s.el("hist-go").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   const histDenied = s.el("hist-list").querySelector(".err");
   assert.ok(histDenied);
@@ -187,8 +216,8 @@ test("sidepanel denied tab and history permission blocks have dismiss buttons", 
   assert.strictEqual(s.el("hist-list").innerHTML, "");
 });
 
-test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err have x buttons that clear them", async () => {
-  const s = await loadSidepanel({
+test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err, and #s-list errors have x buttons that clear them", async (t) => {
+  const s = await loadSidepanel(t, {
     localStore: {
       workerUrl: "https://app.keepfor.me",
       patToken: "kfm_live_test",
@@ -220,7 +249,7 @@ test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err have x buttons that
     box._row = { url: "https://example.com/one", title: "One Tab" };
   }
   await s.el("tabs-save").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   const tabsErr = s.el("tabs-err");
   assert.match(tabsErr.querySelector(".msg-text").textContent, /Error 500/);
@@ -244,7 +273,7 @@ test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err have x buttons that
   histInput.checked = true;
   histInput._row = { url: "https://example.com/hist", title: "Hist" };
   await s.el("hist-save").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   const histErr = s.el("hist-err");
   assert.match(histErr.querySelector(".msg-text").textContent, /Error 500/);
@@ -252,4 +281,17 @@ test("sidepanel #tabs-prog, #tabs-err, #hist-prog, #hist-err have x buttons that
   assert.ok(histErrDismiss);
   await histErrDismiss.click();
   assert.strictEqual(histErr.style.display, "none");
+
+  // Trigger #s-list error message and verify dismiss clears it
+  delete s.localStore.workerUrl;
+  delete s.localStore.patToken;
+  s.el("s-q").value = "query";
+  await s.el("s-go").click();
+  await flushMicrotasks();
+  const searchErr = s.el("s-list").querySelector(".err");
+  assert.ok(searchErr);
+  const searchDismiss = searchErr.querySelector('button[aria-label="Dismiss"]');
+  assert.ok(searchDismiss);
+  await searchDismiss.click();
+  assert.strictEqual(s.el("s-list").innerHTML, "");
 });

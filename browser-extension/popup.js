@@ -294,6 +294,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let activeServer = DEFAULT_SERVER;
   let activeAttemptId = null;
   let signedOutBy401 = false;
+  let showMainTimer = null;
 
   if (openPanelBtn && !chrome.sidePanel?.open) {
     openPanelBtn.style.display = "none";
@@ -380,19 +381,29 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function clearShowMainTimer() {
+    if (showMainTimer !== null) {
+      clearTimeout(showMainTimer);
+      showMainTimer = null;
+    }
+  }
+
   function showSignin() {
+    clearShowMainTimer();
     mainView?.classList.add("hidden");
     configView?.classList.remove("active");
     signinView?.classList.add("active");
   }
 
   function showMain() {
+    clearShowMainTimer();
     signinView?.classList.remove("active");
     configView?.classList.remove("active");
     mainView?.classList.remove("hidden");
   }
 
   function showConfig() {
+    clearShowMainTimer();
     mainView?.classList.add("hidden");
     signinView?.classList.remove("active");
     configView?.classList.add("active");
@@ -774,7 +785,11 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (signoutBtn) signoutBtn.style.display = "none";
       if (titleFieldGroup) titleFieldGroup.style.display = "block";
-      setTimeout(showMain, 600);
+      clearShowMainTimer();
+      showMainTimer = setTimeout(() => {
+        showMainTimer = null;
+        showMain();
+      }, 600);
     });
   });
 

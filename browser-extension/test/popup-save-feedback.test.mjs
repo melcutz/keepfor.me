@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPopupDomHarness } from "./fake-dom.mjs";
+import { createPopupDomHarness, flushMicrotasks } from "./fake-dom.mjs";
 
 function mcpSaveResponse(isNew) {
   return {
@@ -20,7 +20,7 @@ function mcpSaveResponse(isNew) {
   };
 }
 
-test("OAuth save stays open, shows Saved, and Open in library opens server URL", async () => {
+test("OAuth save stays open, shows Saved, and Open in library opens server URL", async (t) => {
   const h = createPopupDomHarness({
     localStore: {
       kfmOAuth: {
@@ -31,10 +31,11 @@ test("OAuth save stays open, shows Saved, and Open in library opens server URL",
     },
     fetchImpl: async () => mcpSaveResponse(true),
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(h.getCloseCalls(), 0);
   assert.strictEqual(h.timers.length, 0, "no close timer should be scheduled");
@@ -51,7 +52,7 @@ test("OAuth save stays open, shows Saved, and Open in library opens server URL",
   assert.strictEqual(h.createdTabs[0].url, "https://app.keepfor.me");
 });
 
-test("PAT save stays open, shows Saved, and Open in library opens server URL", async () => {
+test("PAT save stays open, shows Saved, and Open in library opens server URL", async (t) => {
   const h = createPopupDomHarness({
     localStore: {
       workerUrl: "https://keepfor.me/",
@@ -63,10 +64,11 @@ test("PAT save stays open, shows Saved, and Open in library opens server URL", a
       json: async () => ({ is_new: true }),
     }),
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(h.getCloseCalls(), 0);
   assert.strictEqual(h.timers.length, 0, "no close timer should be scheduled");
@@ -79,7 +81,7 @@ test("PAT save stays open, shows Saved, and Open in library opens server URL", a
   assert.strictEqual(h.createdTabs[0].url, "https://keepfor.me");
 });
 
-test("updated tags path keeps Updated tags! and shows dupe + Open in library link", async () => {
+test("updated tags path keeps Updated tags! and shows dupe + Open in library link", async (t) => {
   for (const mode of ["oauth", "pat"]) {
     const localStore =
       mode === "oauth"
@@ -93,10 +95,11 @@ test("updated tags path keeps Updated tags! and shows dupe + Open in library lin
           ? mcpSaveResponse(false)
           : { ok: true, status: 200, json: async () => ({ is_new: false }) },
     });
+    t.after(() => h.clearTimers());
 
     await h.ready();
     await h.el("save-btn").click();
-    await new Promise((r) => setTimeout(r, 20));
+    await flushMicrotasks();
 
     assert.strictEqual(h.getCloseCalls(), 0);
     assert.strictEqual(h.el("status-text").textContent, "Updated tags!");
@@ -106,7 +109,7 @@ test("updated tags path keeps Updated tags! and shows dupe + Open in library lin
   }
 });
 
-test("starting a new save clears previous Saved message, link, and dupe notice", async () => {
+test("starting a new save clears previous Saved message, link, and dupe notice", async (t) => {
   let resolveSecond;
   let callCount = 0;
   const h = createPopupDomHarness({
@@ -121,34 +124,36 @@ test("starting a new save clears previous Saved message, link, and dupe notice",
       });
     },
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
   assert.strictEqual(h.el("status-text").textContent, "Updated tags!");
   assert.notStrictEqual(h.el("status-open-library").style.display, "none");
   assert.notStrictEqual(h.el("dupe").style.display, "none");
 
   const secondClick = h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 10));
+  await flushMicrotasks(2);
   assert.strictEqual(h.el("status-text").textContent, "Saving...");
   assert.strictEqual(h.el("status-open-library").style.display, "none");
   assert.strictEqual(h.el("dupe").style.display, "none");
 
   resolveSecond();
   await secondClick;
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
   assert.strictEqual(h.el("status-text").textContent, "Saved");
   assert.notStrictEqual(h.el("status-open-library").style.display, "none");
 });
 
-test("kfmLast restore uses Saved and Updated tags! without closing popup", async () => {
+test("kfmLast restore uses Saved and Updated tags! without closing popup", async (t) => {
   const hNew = createPopupDomHarness({
     localStore: {
       kfmOAuth: { server: "https://app.keepfor.me", accessToken: "tok", user: "u" },
       kfmLast: { ok: true, is_new: true, at: Date.now() - 1000 },
     },
   });
+  t.after(() => hNew.clearTimers());
   await hNew.ready();
   assert.strictEqual(hNew.el("status-text").textContent, "Saved");
   assert.notStrictEqual(hNew.el("status-open-library").style.display, "none");
@@ -160,11 +165,12 @@ test("kfmLast restore uses Saved and Updated tags! without closing popup", async
       kfmLast: { ok: true, is_new: false, at: Date.now() - 1000 },
     },
   });
+  t.after(() => hDupe.clearTimers());
   await hDupe.ready();
   assert.strictEqual(hDupe.el("status-text").textContent, "Updated tags!");
 });
 
-test("dismiss buttons render and clear #status, #dupe, #signin-status, #config-status, and #auth-error-banner", async () => {
+test("dismiss buttons render and clear #status, #dupe, #signin-status, #config-status, and #auth-error-banner", async (t) => {
   // 1. #status and #dupe dismiss buttons
   const h = createPopupDomHarness({
     localStore: {
@@ -172,9 +178,10 @@ test("dismiss buttons render and clear #status, #dupe, #signin-status, #config-s
     },
     fetchImpl: async () => mcpSaveResponse(false),
   });
+  t.after(() => h.clearTimers());
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   const statusEl = h.el("status");
   const statusDismiss = statusEl.querySelector('button[aria-label="Dismiss"]');
@@ -203,6 +210,7 @@ test("dismiss buttons render and clear #status, #dupe, #signin-status, #config-s
       },
     },
   });
+  t.after(() => hErr.clearTimers());
   await hErr.ready();
 
   const banner = hErr.el("auth-error-banner");

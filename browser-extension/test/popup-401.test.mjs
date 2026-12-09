@@ -3,9 +3,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPopupDomHarness } from "./fake-dom.mjs";
+import { createPopupDomHarness, flushMicrotasks } from "./fake-dom.mjs";
 
-test("401 on OAuth save without refreshToken flips header to signed out, keeps kfmPendingSave, and resets auth mode", async () => {
+test("401 on OAuth save without refreshToken flips header to signed out, keeps kfmPendingSave, and resets auth mode", async (t) => {
   let fetchCalls = 0;
   const h = createPopupDomHarness({
     localStore: {
@@ -20,6 +20,7 @@ test("401 on OAuth save without refreshToken flips header to signed out, keeps k
       return { ok: false, status: 401, text: async () => "Unauthorized" };
     },
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   assert.strictEqual(h.el("user-display").textContent, "Signed in as tester");
@@ -27,7 +28,7 @@ test("401 on OAuth save without refreshToken flips header to signed out, keeps k
   assert.strictEqual(h.el("signout-btn").style.display, "inline-flex");
 
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(h.el("user-display").style.display, "none");
   assert.strictEqual(h.el("user-display").textContent.includes("Signed in"), false);
@@ -42,11 +43,11 @@ test("401 on OAuth save without refreshToken flips header to signed out, keeps k
   // Subsequent save click must not fire an authenticated API call while signed out
   const callsAfter401 = fetchCalls;
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
   assert.strictEqual(fetchCalls, callsAfter401);
 });
 
-test("401 after failed token refresh flips header to signed out and preserves kfmPendingSave", async () => {
+test("401 after failed token refresh flips header to signed out and preserves kfmPendingSave", async (t) => {
   let mcpAttempts = 0;
   let refreshAttempts = 0;
   const h = createPopupDomHarness({
@@ -72,12 +73,13 @@ test("401 after failed token refresh flips header to signed out and preserves kf
       throw new Error("Unexpected URL: " + url);
     },
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   assert.strictEqual(h.el("user-display").textContent, "Signed in as tester");
 
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 30));
+  await flushMicrotasks();
 
   assert.strictEqual(mcpAttempts, 1);
   assert.strictEqual(refreshAttempts, 1);
@@ -91,7 +93,7 @@ test("401 after failed token refresh flips header to signed out and preserves kf
   assert.strictEqual(h.localStore.kfmPendingSave.autoSave, true);
 });
 
-test("401 on PAT save flips header to signed out, resets currentAuthMode, and preserves kfmPendingSave", async () => {
+test("401 on PAT save flips header to signed out, resets currentAuthMode, and preserves kfmPendingSave", async (t) => {
   let fetchCalls = 0;
   const h = createPopupDomHarness({
     localStore: {
@@ -107,10 +109,11 @@ test("401 on PAT save flips header to signed out, resets currentAuthMode, and pr
       };
     },
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(fetchCalls, 1);
   assert.strictEqual(h.el("user-display").style.display, "none");
@@ -122,11 +125,11 @@ test("401 on PAT save flips header to signed out, resets currentAuthMode, and pr
 
   // Subsequent save click while signed out must not reuse dead PAT
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
   assert.strictEqual(fetchCalls, 1);
 });
 
-test("re-signing in after 401 recovers header and auto-saves preserved kfmPendingSave", async () => {
+test("re-signing in after 401 recovers header and auto-saves preserved kfmPendingSave", async (t) => {
   let saveCalls = 0;
   const h = createPopupDomHarness({
     localStore: {
@@ -168,17 +171,18 @@ test("re-signing in after 401 recovers header and auto-saves preserved kfmPendin
       }
     },
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(h.el("status-text").textContent, "Signed out, sign in again");
   assert.strictEqual(h.el("user-display").style.display, "none");
 
   // Click Sign in (reauth-btn)
   await h.el("reauth-btn").click();
-  await new Promise((r) => setTimeout(r, 30));
+  await flushMicrotasks();
 
   assert.strictEqual(saveCalls, 2);
   assert.strictEqual(h.el("user-display").textContent, "Signed in as tester");
@@ -189,7 +193,7 @@ test("re-signing in after 401 recovers header and auto-saves preserved kfmPendin
   assert.strictEqual(h.localStore.kfmPendingSave, undefined);
 });
 
-test("dismissing status after 401 also hides retry/reauth buttons row", async () => {
+test("dismissing status after 401 also hides retry/reauth buttons row", async (t) => {
   const h = createPopupDomHarness({
     localStore: {
       kfmOAuth: {
@@ -200,10 +204,11 @@ test("dismissing status after 401 also hides retry/reauth buttons row", async ()
     },
     fetchImpl: async () => ({ ok: false, status: 401, text: async () => "Unauthorized" }),
   });
+  t.after(() => h.clearTimers());
 
   await h.ready();
   await h.el("save-btn").click();
-  await new Promise((r) => setTimeout(r, 20));
+  await flushMicrotasks();
 
   assert.strictEqual(h.el("retry-actions").classList.contains("active"), true);
   assert.strictEqual(h.el("reauth-btn").style.display, "inline-flex");
