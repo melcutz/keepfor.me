@@ -11,9 +11,12 @@ This directory contains metadata, descriptions, review answers, and screenshot a
 * `description-long.txt`: Full store description explaining features, privacy, and open source links.
 * `privacy-practices.md`: Single purpose justification, permission disclosures, and data safety answer sheet.
 * `listing.md`: Step-by-step submission guide for the Chrome Web Store and Mozilla Add-ons.
-* `screenshot-1-signin.png`: 1280x800 screenshot showing the one-click sign-in state.
-* `screenshot-2-save.png`: 1280x800 screenshot showing the active page save state with tags and queue confirmation.
-* `screenshot-3-settings.png`: 1280x800 screenshot showing error handling with instant retry.
+* `chrome/screenshot-1-signed-in.png`: 1280x800 Chrome screenshot showing the signed-in popup ready to save with URL and tags.
+* `chrome/screenshot-2-saved.png`: 1280x800 Chrome screenshot showing the "Saved" confirmation with the "Open in library" link.
+* `chrome/screenshot-3-already-in-library.png`: 1280x800 Chrome screenshot showing the dismissible "Already in library" notice with the "Open in library" link.
+* `chrome/screenshot-4-offline-queue.png`: 1280x800 Chrome screenshot showing the offline save notice and queue waiting count.
+* `chrome/screenshot-5-signed-out.png`: 1280x800 Chrome screenshot showing the one-click sign-in view.
+* `firefox/screenshot-1-signed-in.png`, `firefox/screenshot-2-saved.png`, `firefox/screenshot-3-already-in-library.png`, `firefox/screenshot-4-offline-queue.png`, `firefox/screenshot-5-signed-out.png`: 1280x800 Firefox counterparts (without the Chrome-only "Side panel" footer link).
 * `chrome-public-key.txt`: Public key (base64 DER) used to ensure a stable Chrome extension ID (`nnmjlnpeefkmoleblnmfelakaelbbcoh`). The build script injects this key into the Chrome build manifest so the extension ID remains stable across package builds and store updates. The repository source manifest (`browser-extension/manifest.json`) remains without it so unpacked developer builds are unaffected.
 
 ## Regenerating Screenshots
@@ -24,4 +27,4 @@ Screenshots are generated automatically using Playwright in headless Chromium:
 uv run --with playwright python3 scripts/make_store_screenshots.py
 ```
 
-This renders the extension popup in synthetic states (using mock data only, no real accounts, tokens, or external network requests) and saves 1280x800 framed PNGs to this directory.
+This builds the Chrome and Firefox packages if needed, drives the real extension popup (`popup.html` / `popup.js`) in synthetic states with stubbed `chrome.*` APIs and stubbed network routes (using mock data only, no real accounts, tokens, or external network requests), and saves 1280x800 framed PNGs to `chrome/` and `firefox/`.
