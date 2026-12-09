@@ -728,3 +728,61 @@ test("parseMcpResult supports structuredContent, non-JSON text, and missing or s
   assert.strictEqual(resolveIsNew({ status: "queued" }), true);
   assert.strictEqual(resolveIsNew({}), true);
 });
+
+test("parseMcpResult extracts id from structuredContent, item_id, and nested item.id", () => {
+  const withItemId = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              item_id: "item-snake-1",
+              url: "https://example.com/snake",
+              is_new: true,
+            }),
+          },
+        ],
+      },
+    })
+  );
+  assert.strictEqual(withItemId.id, "item-snake-1");
+  assert.strictEqual(withItemId.is_new, true);
+
+  const withNestedItem = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      result: {
+        structuredContent: {
+          item: {
+            id: "item-nested-2",
+            url: "https://example.com/nested",
+            status: "ready",
+          },
+          is_new: false,
+        },
+        content: [{ type: "text", text: "Existing URL updated with tags." }],
+      },
+    })
+  );
+  assert.strictEqual(withNestedItem.id, "item-nested-2");
+  assert.strictEqual(withNestedItem.url, "https://example.com/nested");
+  assert.strictEqual(withNestedItem.status, "ready");
+  assert.strictEqual(withNestedItem.is_new, false);
+
+  const withEmptyContentId = parseMcpResult(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      result: {
+        structuredContent: { id: "item-sc-fallback", is_new: true },
+        content: [{ type: "text", text: JSON.stringify({ id: "", message: "Saved" }) }],
+      },
+    })
+  );
+  assert.strictEqual(withEmptyContentId.id, "item-sc-fallback");
+  assert.strictEqual(withEmptyContentId.message, "Saved");
+});

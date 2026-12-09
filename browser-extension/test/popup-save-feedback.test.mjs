@@ -142,45 +142,49 @@ test("(b) duplicate save shows single Already in library message with x and item
   }
 });
 
-test("(c) PAT /api/save distinguishes 202 new vs 200 existing and links to item id", async (t) => {
-  let step = 0;
-  const h = createPopupDomHarness({
+test("(c) PAT /api/save distinguishes 202 new vs 200 existing across popup sessions and links to item id", async (t) => {
+  const h1 = createPopupDomHarness({
     localStore: {
       workerUrl: "https://app.keepfor.me",
       patToken: "kfm_live_tok",
     },
-    fetchImpl: async () => {
-      step += 1;
-      if (step === 1) {
-        return {
-          ok: true,
-          status: 202,
-          json: async () => ({ id: "pat-item-1", status: "queued", is_new: true }),
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ id: "pat-item-1", status: "queued", is_new: false }),
-      };
-    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 202,
+      json: async () => ({ id: "pat-item-1", status: "queued", is_new: true }),
+    }),
   });
-  t.after(() => h.clearTimers());
+  t.after(() => h1.clearTimers());
 
-  await h.ready();
-  await h.el("save-btn").click();
+  await h1.ready();
+  await h1.el("save-btn").click();
   await flushMicrotasks();
-  assert.strictEqual(h.el("status-text").textContent, "Saved");
-  assert.strictEqual(h.el("dupe").style.display, "none");
-  await h.el("status-open-library").click();
-  assert.strictEqual(h.createdTabs.at(-1).url, "https://app.keepfor.me/items/pat-item-1");
+  assert.strictEqual(h1.el("status-text").textContent, "Saved");
+  assert.strictEqual(h1.el("dupe").style.display, "none");
+  await h1.el("status-open-library").click();
+  assert.strictEqual(h1.createdTabs.at(-1).url, "https://app.keepfor.me/items/pat-item-1");
 
-  await h.el("save-btn").click();
+  // Later popup session on the already-saved page reports Already in library
+  const h2 = createPopupDomHarness({
+    localStore: {
+      workerUrl: "https://app.keepfor.me",
+      patToken: "kfm_live_tok",
+    },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: "pat-item-1", status: "queued", is_new: false }),
+    }),
+  });
+  t.after(() => h2.clearTimers());
+
+  await h2.ready();
+  await h2.el("save-btn").click();
   await flushMicrotasks();
-  assert.strictEqual(h.el("status-text").textContent, "Already in library");
-  assert.strictEqual(h.el("dupe").style.display, "none");
-  await h.el("status-open-library").click();
-  assert.strictEqual(h.createdTabs.at(-1).url, "https://app.keepfor.me/items/pat-item-1");
+  assert.strictEqual(h2.el("status-text").textContent, "Already in library");
+  assert.strictEqual(h2.el("dupe").style.display, "none");
+  await h2.el("status-open-library").click();
+  assert.strictEqual(h2.createdTabs.at(-1).url, "https://app.keepfor.me/items/pat-item-1");
 });
 
 test("(d) SSE response variants with is_new: true parse as new and show Saved", async (t) => {
@@ -345,7 +349,10 @@ test("starting a new save clears previous Saved message and item link", async (t
   assert.strictEqual(h.el("status-text").textContent, "Already in library");
   assert.notStrictEqual(h.el("status-open-library").style.display, "none");
 
-  const secondClick = h.el("save-btn").click();
+  const secondClick = (() => {
+    h.el("tags-input").value = "updated";
+    return h.el("save-btn").click();
+  })();
   await flushMicrotasks(2);
   assert.strictEqual(h.el("status-text").textContent, "Saving...");
   assert.strictEqual(h.el("status-open-library").style.display, "none");

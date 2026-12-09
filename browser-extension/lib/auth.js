@@ -313,17 +313,62 @@ export function parseMcpResult(payload) {
     }
   }
 
+  const nestedItem =
+    (contentItem?.item && typeof contentItem.item === "object" && !Array.isArray(contentItem.item)
+      ? contentItem.item
+      : null) ||
+    (structured?.item && typeof structured.item === "object" && !Array.isArray(structured.item)
+      ? structured.item
+      : null) ||
+    (result?.item && typeof result.item === "object" && !Array.isArray(result.item)
+      ? result.item
+      : null);
+
   const merged = {
     ...(result && typeof result === "object" && !Array.isArray(result) ? result : {}),
+    ...(nestedItem || {}),
     ...(structured || {}),
     ...(contentItem || {}),
   };
 
+  const pickNonEmpty = (...values) => {
+    for (const val of values) {
+      if (val === undefined || val === null) continue;
+      const str = String(val).trim();
+      if (str) return str;
+    }
+    return "";
+  };
+
+  const resolvedId = pickNonEmpty(
+    contentItem?.id,
+    contentItem?.item_id,
+    structured?.id,
+    structured?.item_id,
+    nestedItem?.id,
+    nestedItem?.item_id,
+    result?.id,
+    result?.item_id
+  );
+  const resolvedUrl = pickNonEmpty(
+    contentItem?.url,
+    structured?.url,
+    nestedItem?.url,
+    result?.url
+  );
+  const resolvedStatus =
+    pickNonEmpty(
+      contentItem?.status,
+      structured?.status,
+      nestedItem?.status,
+      result?.status
+    ) || "queued";
+
   const isNew = resolveIsNew(merged);
   return {
-    id: merged.id ? String(merged.id) : "",
-    url: merged.url ? String(merged.url) : "",
-    status: merged.status ? String(merged.status) : "queued",
+    id: resolvedId,
+    url: resolvedUrl,
+    status: resolvedStatus,
     is_new: isNew,
     message:
       (typeof merged.message === "string" && merged.message) ||
