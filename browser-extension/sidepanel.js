@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import { clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
@@ -380,6 +380,9 @@ const offlineQueue = createOfflineQueue({
     markSaved("tabs-list", [item.url]);
     markSaved("hist-list", [item.url]);
   },
+  onAuthError: () => {
+    clearAuthOnUnauthorized().catch(() => {});
+  },
 });
 
 async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg }) {
@@ -450,6 +453,9 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
   if (httpFails.length) {
+    if (httpFails.some((f) => f.status === 401 || f.err?.message === "Signed out, sign in again")) {
+      await clearAuthOnUnauthorized({ mode: auth.mode });
+    }
     setMessage(errEl, httpFails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
       className: "err",
       dismissible: true,
@@ -575,6 +581,9 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
+    if (e?.status === 401 || e?.message === "Signed out, sign in again") {
+      await clearAuthOnUnauthorized({ mode: auth.mode });
+    }
     const msg = isNetworkError(e, { isOnline: isOnlineStatus() })
       ? "You're offline. Search requires a connection."
       : String(e.message || e);

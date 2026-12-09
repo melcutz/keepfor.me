@@ -105,6 +105,9 @@ async function loadSidepanelOffline(
           for (const k of list) delete localStore[k];
         },
       },
+      sync: {
+        remove: async () => {},
+      },
     },
   };
 
@@ -260,4 +263,37 @@ test("sidepanel search while offline shows friendly message instead of raw fetch
     "You're offline. Search requires a connection."
   );
   assert.strictEqual(s.doc.body.textContent.includes("Failed to fetch"), false);
+});
+
+test("sidepanel 401 on PAT search or batch save clears patToken and keeps workerUrl and offline queue", async (t) => {
+  const s = await loadSidepanelOffline(t, {
+    tag: "sp_401_pat",
+    isOnline: true,
+    localStore: {
+      workerUrl: "https://app.keepfor.me",
+      patToken: "kfm_live_revoked",
+    },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({ detail: "Invalid token" }),
+    }),
+  });
+
+  s.el("s-q").value = "notes";
+  await s.el("s-go").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(s.localStore.patToken, undefined);
+  assert.strictEqual(s.localStore.workerUrl, "https://app.keepfor.me");
+  assert.strictEqual(s.localStore.kfmSignedOut?.mode, "pat");
+
+  s.localStore.patToken = "kfm_live_revoked_2";
+  delete s.localStore.kfmSignedOut;
+  await s.el("tabs-save").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(s.localStore.patToken, undefined);
+  assert.strictEqual(s.localStore.workerUrl, "https://app.keepfor.me");
+  assert.strictEqual(s.localStore.kfmSignedOut?.mode, "pat");
 });

@@ -3,6 +3,7 @@
 
 import fs from "node:fs";
 import vm from "node:vm";
+import * as authLib from "../lib/auth.js";
 import * as dismissLib from "../lib/dismiss.js";
 import * as offlineQueueLib from "../lib/offline-queue.js";
 
@@ -484,6 +485,7 @@ export function createPopupDomHarness({
       },
     },
     __libs: {
+      "auth.js": authLib,
       "dismiss.js": dismissLib,
       "offline-queue.js": offlineQueueLib,
     },

@@ -307,3 +307,35 @@ test("context-menu save when online-but-unreachable queues without raw error in 
     ]
   );
 });
+
+test("background 401 in PAT mode clears patToken and keeps workerUrl and offline queue", async (t) => {
+  const h = await loadBackgroundHarness(t, {
+    tag: "bg_401_pat",
+    isOnline: true,
+    localStore: {
+      workerUrl: "https://app.keepfor.me",
+      patToken: "kfm_live_revoked",
+      kfmOfflineQueue: [
+        {
+          id: "q_bg_401",
+          url: "https://example.com/bg-queued",
+          title: "BG Queued",
+          tags: [],
+          queuedAt: 9000,
+          attempts: 0,
+        },
+      ],
+    },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({ detail: "Invalid token" }),
+    }),
+  });
+
+  assert.strictEqual(h.localStore.patToken, undefined);
+  assert.strictEqual(h.localStore.workerUrl, "https://app.keepfor.me");
+  assert.strictEqual(h.localStore.kfmSignedOut?.mode, "pat");
+  assert.strictEqual(h.localStore.kfmOfflineQueue.length, 1);
+  assert.strictEqual(h.localStore.kfmLast?.status, 401);
+});

@@ -17,10 +17,12 @@ import {
   getStoredAuth,
   setStoredAuth,
   clearStoredAuth,
+  clearAuthOnUnauthorized,
 } from "./lib/auth.js";
 import {
   createOfflineQueue,
   getFriendlyErrorMessage,
+  isAuthError,
   isNetworkError,
   isOnlineStatus,
   storageGet,
@@ -154,11 +156,14 @@ export async function saveViaConfig(url, tags = [], title = "") {
           if (isNetworkError(refreshErr, { isOnline: isOnlineStatus() })) {
             throw refreshErr;
           }
-          await clearStoredAuth();
+          await clearAuthOnUnauthorized({ mode: "oauth" });
           const signinErr = new Error("Signed out, sign in again");
           signinErr.status = 401;
           throw signinErr;
         }
+      }
+      if (isAuthError(err)) {
+        await clearAuthOnUnauthorized({ mode: "oauth" });
       }
       throw err;
     }
@@ -186,6 +191,9 @@ export async function saveViaConfig(url, tags = [], title = "") {
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      await clearAuthOnUnauthorized({ mode: "pat" });
+    }
     const err = new Error(parseApiError(res.status, await res.text()));
     err.status = res.status;
     throw err;
@@ -232,6 +240,7 @@ export const offlineQueue = createOfflineQueue({
   },
   onAuthError: async () => {
     const extApi = globalThis.browser ?? globalThis.chrome;
+    await clearAuthOnUnauthorized();
     await storageSet(extApi?.storage?.local, {
       kfmLast: {
         ok: false,
@@ -279,6 +288,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       await storageRemove(extApi?.storage?.local, ["kfmLast"]);
       setBadge("queued");
       return;
+    }
+    if (isAuthError(e)) {
+      await clearAuthOnUnauthorized();
     }
     const errMsg = getFriendlyErrorMessage(e, { isOnline: isOnlineStatus() });
     await storageSet(extApi?.storage?.local, {

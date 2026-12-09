@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
+import { SIGNED_OUT_KEY, clearAuthOnUnauthorized, clearSignedOutState } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   createOfflineQueue,
@@ -232,7 +233,11 @@ async function saveViaMcp(server, tokenOrAuth, url, tags) {
         token = authObj.accessToken;
         chrome.storage?.local?.set?.({ kfmOAuth: authObj });
       } catch {
-        chrome.storage?.local?.remove?.(["kfmOAuth"]);
+        await clearAuthOnUnauthorized({
+          local: chrome.storage?.local,
+          sync: chrome.storage?.sync,
+          mode: "oauth",
+        });
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -241,13 +246,21 @@ async function saveViaMcp(server, tokenOrAuth, url, tags) {
         return await callMcpSaveUrl(base, token, url, tags);
       } catch (retryErr) {
         if (retryErr.status === 401) {
-          chrome.storage?.local?.remove?.(["kfmOAuth"]);
+          await clearAuthOnUnauthorized({
+            local: chrome.storage?.local,
+            sync: chrome.storage?.sync,
+            mode: "oauth",
+          });
         }
         throw retryErr;
       }
     }
     if (err.status === 401) {
-      chrome.storage?.local?.remove?.(["kfmOAuth"]);
+      await clearAuthOnUnauthorized({
+        local: chrome.storage?.local,
+        sync: chrome.storage?.sync,
+        mode: "oauth",
+      });
     }
     throw err;
   }
@@ -313,16 +326,23 @@ document.addEventListener("DOMContentLoaded", () => {
     openPanelBtn.style.display = "none";
   }
 
-  function hideStatusExtras() {
+  function hideStatusExtras({ keepReauth = false } = {}) {
     if (statusOpenLibrary?.style) statusOpenLibrary.style.display = "none";
-    if (retryActions) retryActions.classList.remove("active");
     if (retryBtn) retryBtn.style.display = "none";
-    if (reauthBtn) reauthBtn.style.display = "none";
+    if (!keepReauth) {
+      if (retryActions) retryActions.classList.remove("active");
+      if (reauthBtn) reauthBtn.style.display = "none";
+    }
   }
 
   function setStatus(
     text,
-    { className = "status", dismissible = true, showLibraryLink = false } = {}
+    {
+      className = "status",
+      dismissible = true,
+      showLibraryLink = false,
+      keepReauthOnDismiss = false,
+    } = {}
   ) {
     if (statusOpenLibrary?.style) {
       statusOpenLibrary.style.display = showLibraryLink ? "inline-flex" : "none";
@@ -331,7 +351,10 @@ document.addEventListener("DOMContentLoaded", () => {
       className,
       dismissible,
       onDismiss: () => {
-        hideStatusExtras();
+        const keepReauth =
+          keepReauthOnDismiss ||
+          Boolean(reauthBtn && reauthBtn.style?.display && reauthBtn.style.display !== "none");
+        hideStatusExtras({ keepReauth });
         chrome.storage?.local?.remove?.(["kfmLast"]);
       },
     });
@@ -441,7 +464,10 @@ document.addEventListener("DOMContentLoaded", () => {
       .catch(() => {});
   }
 
-  function markSignedOut({ saveDraft = false, url = "", showStatus = true } = {}) {
+  async function markSignedOut({ saveDraft = false, url = "", showStatus = true, mode } = {}) {
+    const prevMode =
+      mode ||
+      (currentAuthMode === "oauth" || currentAuthMode === "pat" ? currentAuthMode : undefined);
     currentAuthMode = "none";
     signedOutBy401 = true;
     if (userDisplay) {
@@ -449,7 +475,6 @@ document.addEventListener("DOMContentLoaded", () => {
       userDisplay.style.display = "none";
     }
     if (signoutBtn) signoutBtn.style.display = "none";
-    chrome.storage?.local?.remove?.(["kfmOAuth"]);
     if (saveDraft && url) {
       if (!activeAttemptId) {
         activeAttemptId = generateAttemptId();
@@ -470,10 +495,16 @@ document.addEventListener("DOMContentLoaded", () => {
       setStatus("Signed out, sign in again", {
         className: "status error",
         dismissible: true,
+        keepReauthOnDismiss: true,
       });
       if (reauthBtn) reauthBtn.style.display = "inline-flex";
       if (retryActions) retryActions.classList.add("active");
     }
+    await clearAuthOnUnauthorized({
+      local: chrome.storage?.local,
+      sync: chrome.storage?.sync,
+      mode: prevMode,
+    });
   }
 
   function hideAuthErrorBanner() {
@@ -594,7 +625,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Check storage synchronously via callback
   chrome.storage?.local?.get?.(
-    ["kfmOAuth", "kfmPendingSave", "kfmSignInResult", "workerUrl", "patToken"],
+    ["kfmOAuth", "kfmPendingSave", "kfmSignInResult", "workerUrl", "patToken", SIGNED_OUT_KEY],
     (localRes) => {
       // 1. Check for recent sign-in failure/cancel
       const signInResult = localRes?.kfmSignInResult;
@@ -627,6 +658,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const oauth = localRes?.kfmOAuth;
       if (oauth?.accessToken) {
+        if (localRes?.[SIGNED_OUT_KEY]) {
+          clearSignedOutState({ local: chrome.storage?.local });
+        }
         applyAuthState("oauth", oauth.user, oauth.server);
         if (draft?.autoSave && isDraftFresh(draft)) {
           chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
@@ -642,6 +676,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const workerUrl = localRes?.workerUrl;
       const patToken = localRes?.patToken;
       if (workerUrl && patToken) {
+        if (localRes?.[SIGNED_OUT_KEY]) {
+          clearSignedOutState({ local: chrome.storage?.local });
+        }
         if (workerUrlInput) workerUrlInput.value = workerUrl;
         if (patTokenInput) patTokenInput.value = patToken;
         applyAuthState("pat", "PAT", workerUrl);
@@ -649,11 +686,33 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      applyAuthState("none");
-      setMessage(configStatus, "Configure your self-hosted Worker URL and PAT.", {
-        className: "status",
-        dismissible: true,
-      });
+      if (workerUrl && workerUrlInput) {
+        workerUrlInput.value = workerUrl;
+      }
+      if (patTokenInput) {
+        patTokenInput.value = "";
+      }
+
+      const signedOutInfo = localRes?.[SIGNED_OUT_KEY];
+      applyAuthState("none", null, workerUrl || DEFAULT_SERVER);
+      if (signedOutInfo?.mode === "pat") {
+        showConfig();
+        setMessage(configStatus, "Signed out, sign in again", {
+          className: "status error",
+          dismissible: true,
+        });
+      } else {
+        setMessage(configStatus, "Configure your self-hosted Worker URL and PAT.", {
+          className: "status",
+          dismissible: true,
+        });
+        if (signedOutInfo?.mode === "oauth" && !(signInResult && !signInResult.ok)) {
+          setMessage(signinStatus, "Signed out, sign in again", {
+            className: "status error",
+            dismissible: true,
+          });
+        }
+      }
     }
   );
 
@@ -728,6 +787,7 @@ document.addEventListener("DOMContentLoaded", () => {
         signinBtn.disabled = false;
         if (resp?.ok) {
           clearMessage(signinStatus);
+          clearSignedOutState({ local: chrome.storage?.local });
           applyAuthState("oauth", resp.user, targetServer);
           // Only auto-save if attempt matches and draft is fresh
           chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
@@ -763,6 +823,7 @@ document.addEventListener("DOMContentLoaded", () => {
   signoutBtn?.addEventListener("click", (e) => {
     e.preventDefault();
     offlineQueue.clearTimer();
+    clearSignedOutState({ local: chrome.storage?.local });
     chrome.runtime?.sendMessage({ type: "kfm-signout" }, () => {
       applyAuthState("none");
     });
@@ -771,7 +832,7 @@ document.addEventListener("DOMContentLoaded", () => {
   configOauthLink?.addEventListener("click", (e) => {
     e.preventDefault();
     if (patTokenInput) patTokenInput.value = "";
-    chrome.storage?.local?.set?.({ patToken: "" });
+    chrome.storage?.local?.remove?.(["patToken", SIGNED_OUT_KEY]);
     chrome.storage?.sync?.remove?.(["patToken"]);
     showSignin();
   });
@@ -871,7 +932,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } catch (e) {
       if (e.status === 401) {
-        markSignedOut({ showStatus: true });
+        await markSignedOut({ showStatus: true, mode: "pat" });
       }
       const errMsg = isNetworkError(e, { isOnline: isOnline() })
         ? getFriendlyErrorMessage(e, { isOnline: isOnline() })
@@ -884,6 +945,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     chrome.storage?.local?.set({ workerUrl, patToken }, () => {
+      chrome.storage?.local?.remove?.([SIGNED_OUT_KEY]);
       chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
       hideAuthErrorBanner();
       if (isReadOnly) {
@@ -907,6 +969,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (signoutBtn) signoutBtn.style.display = "none";
       if (titleFieldGroup) titleFieldGroup.style.display = "block";
+      refreshQueueAndDrain();
       clearShowMainTimer();
       showMainTimer = setTimeout(() => {
         showMainTimer = null;
@@ -942,7 +1005,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (signedOutBy401 && currentAuthMode === "none") {
-      markSignedOut({ saveDraft: true, url: rawUrl });
+      await markSignedOut({ saveDraft: true, url: rawUrl });
       return;
     }
 
@@ -971,7 +1034,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
         showConfig();
       } else if (err.status === 401 || err.message === "Signed out, sign in again") {
-        markSignedOut({ saveDraft: true, url: rawUrl });
+        await markSignedOut({ saveDraft: true, url: rawUrl });
       } else if (isNetworkError(err, { isOnline: isOnline() })) {
         const browserOnline = isOnline();
         queueNoticeDismissed = false;
@@ -1004,13 +1067,9 @@ document.addEventListener("DOMContentLoaded", () => {
     window.addEventListener("pagehide", () => offlineQueue.clearTimer());
   }
 
-  saveBtn?.addEventListener("click", () => {
-    executeSave();
-  });
+  saveBtn?.addEventListener("click", () => executeSave());
 
-  retryBtn?.addEventListener("click", () => {
-    executeSave();
-  });
+  retryBtn?.addEventListener("click", () => executeSave());
 
   reauthBtn?.addEventListener("click", () => {
     signinBtn?.click();

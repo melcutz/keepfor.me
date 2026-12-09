@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
+import { storageGet, storageRemove, storageSet } from "./offline-queue.js";
+
 export const DEFAULT_SERVER = "https://app.keepfor.me";
 export const STORAGE_KEY = "kfmOAuth";
+export const SIGNED_OUT_KEY = "kfmSignedOut";
 export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
 
 export function normBase(u) {
@@ -367,7 +370,7 @@ export async function saveViaMcp(
         token = authObj.accessToken;
         await setStoredAuth(authObj, storageArea);
       } catch {
-        await clearStoredAuth(storageArea);
+        await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -376,13 +379,13 @@ export async function saveViaMcp(
         return await callMcpSaveUrl(base, token, url, tags, fetchFn);
       } catch (retryErr) {
         if (retryErr.status === 401) {
-          await clearStoredAuth(storageArea);
+          await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         }
         throw retryErr;
       }
     }
     if (err.status === 401) {
-      await clearStoredAuth(storageArea);
+      await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
     }
     throw err;
   }
@@ -524,7 +527,7 @@ export async function searchViaMcp(
         token = authObj.accessToken;
         await setStoredAuth(authObj, storageArea);
       } catch {
-        await clearStoredAuth(storageArea);
+        await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -533,13 +536,13 @@ export async function searchViaMcp(
         return await callMcpSearch(base, token, query, limit, fetchFn);
       } catch (retryErr) {
         if (retryErr.status === 401) {
-          await clearStoredAuth(storageArea);
+          await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         }
         throw retryErr;
       }
     }
     if (err.status === 401) {
-      await clearStoredAuth(storageArea);
+      await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
     }
     throw err;
   }
@@ -581,22 +584,59 @@ export async function setStoredAuth(data, storageArea) {
     user: data.user || "",
   };
 
-  return new Promise((resolve) => {
-    const res = storage.set({ [STORAGE_KEY]: authRecord }, () => resolve());
-    if (res && typeof res.then === "function") {
-      res.then(() => resolve());
-    }
-  });
+  await storageSet(storage, { [STORAGE_KEY]: authRecord });
+  await storageRemove(storage, [SIGNED_OUT_KEY]);
 }
 
 export async function clearStoredAuth(storageArea) {
   const storage = getStorage(storageArea);
   if (!storage) return;
 
-  return new Promise((resolve) => {
-    const res = storage.remove([STORAGE_KEY], () => resolve());
-    if (res && typeof res.then === "function") {
-      res.then(() => resolve());
+  await storageRemove(storage, [STORAGE_KEY, SIGNED_OUT_KEY]);
+}
+
+export async function clearSignedOutState({ local } = {}) {
+  const localStore = local !== undefined ? local : (getExtApi()?.storage?.local ?? null);
+  if (!localStore) return;
+  await storageRemove(localStore, [SIGNED_OUT_KEY]);
+}
+
+/**
+ * Clear stored OAuth and PAT credentials on HTTP 401 while keeping server URL,
+ * pending save drafts, and the offline queue intact. Records kfmSignedOut so
+ * reopening the extension restores the matching signed-out view.
+ */
+export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
+  const extApi = getExtApi();
+  const localStore = local !== undefined ? local : (extApi?.storage?.local ?? null);
+  const syncStore = sync !== undefined ? sync : (extApi?.storage?.sync ?? null);
+
+  let resolvedMode = mode === "oauth" || mode === "pat" ? mode : null;
+  if (!resolvedMode && localStore) {
+    const existing = await storageGet(localStore, [STORAGE_KEY, "patToken", SIGNED_OUT_KEY]);
+    if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
+      resolvedMode = "oauth";
+    } else if (existing?.patToken) {
+      resolvedMode = "pat";
+    } else if (existing?.[SIGNED_OUT_KEY]?.mode === "oauth" || existing?.[SIGNED_OUT_KEY]?.mode === "pat") {
+      resolvedMode = existing[SIGNED_OUT_KEY].mode;
     }
-  });
+  }
+
+  const ops = [];
+  if (localStore) {
+    ops.push(storageRemove(localStore, [STORAGE_KEY, "patToken"]));
+    if (resolvedMode) {
+      ops.push(
+        storageSet(localStore, {
+          [SIGNED_OUT_KEY]: { mode: resolvedMode, at: Date.now() },
+        })
+      );
+    }
+  }
+  if (syncStore) {
+    ops.push(storageRemove(syncStore, ["patToken"]));
+  }
+  await Promise.all(ops);
+  return resolvedMode;
 }

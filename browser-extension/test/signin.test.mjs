@@ -5,6 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import * as authLib from "../lib/auth.js";
 import * as dismissLib from "../lib/dismiss.js";
 import * as offlineQueueLib from "../lib/offline-queue.js";
 import { transformPopupImports } from "./fake-dom.mjs";
@@ -94,6 +95,7 @@ function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSend
     Number,
     Map,
     __libs: {
+      "auth.js": authLib,
       "dismiss.js": dismissLib,
       "offline-queue.js": offlineQueueLib,
     },
