@@ -655,12 +655,14 @@ assert.equal(isSkippableUrl("not-a-valid-url"), false);
 def test_popup_js_permissions_readonly_guard_and_finally_mocked():
     popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
     dismiss_url = json.dumps((EXT_DIR / "lib" / "dismiss.js").as_uri())
+    offline_url = json.dumps((EXT_DIR / "lib" / "offline-queue.js").as_uri())
     harness_url = json.dumps((EXT_DIR / "test" / "fake-dom.mjs").as_uri())
     script = f"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import * as dismissLib from {dismiss_url};
+import * as offlineQueueLib from {offline_url};
 import {{ transformPopupImports }} from {harness_url};
 
 const popupCode = transformPopupImports(fs.readFileSync({popup_js_path}, "utf8"));
@@ -719,7 +721,7 @@ function makeHarness({{
     console,
     URL,
     Date,
-    __libs: {{ "dismiss.js": dismissLib }},
+    __libs: {{ "dismiss.js": dismissLib, "offline-queue.js": offlineQueueLib }},
     setTimeout: () => 0,
     clearTimeout: () => {{}},
     window: {{ close: () => {{ closed = true; }} }},
@@ -1390,12 +1392,14 @@ assert.equal(mcpCalls[1].body.params.arguments.url, "https://example.com/one");
 def test_popup_js_oauth_refresh_and_draft_restore_mocked():
     popup_js_path = json.dumps(str(EXT_DIR / "popup.js"))
     dismiss_url = json.dumps((EXT_DIR / "lib" / "dismiss.js").as_uri())
+    offline_url = json.dumps((EXT_DIR / "lib" / "offline-queue.js").as_uri())
     harness_url = json.dumps((EXT_DIR / "test" / "fake-dom.mjs").as_uri())
     script = f"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import * as dismissLib from {dismiss_url};
+import * as offlineQueueLib from {offline_url};
 import {{ transformPopupImports }} from {harness_url};
 
 const popupCode = transformPopupImports(fs.readFileSync({popup_js_path}, "utf8"));
@@ -1454,7 +1458,7 @@ function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
     URLSearchParams,
     Date,
     Map,
-    __libs: {{ "dismiss.js": dismissLib }},
+    __libs: {{ "dismiss.js": dismissLib, "offline-queue.js": offlineQueueLib }},
     setTimeout: () => 0,
     clearTimeout: () => {{}},
     window: {{ close: () => {{}} }},

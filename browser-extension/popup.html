@@ -181,6 +181,11 @@
       margin-top: 8px;
     }
     .retry-actions.active { display: flex; }
+    .queue-status {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 8px;
+    }
     .btn-small {
       width: auto;
       margin-top: 0;
@@ -316,6 +321,7 @@
       <button id="retry-btn" class="btn btn-secondary btn-small">Retry</button>
       <button id="reauth-btn" class="btn btn-small" style="display: none;">Sign in</button>
     </div>
+    <div id="queue-status" class="status queue-status" style="display: none;"></div>
     <div id="ext-links" class="ext-links">
       <a href="#" id="open-library">
         <span>Open library</span>

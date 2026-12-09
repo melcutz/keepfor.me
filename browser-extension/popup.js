@@ -2,6 +2,14 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
+import {
+  createOfflineQueue,
+  formatQueueWaitingText,
+  getFriendlyErrorMessage,
+  isNetworkError,
+  isOnlineStatus,
+  storageGet,
+} from "./lib/offline-queue.js";
 
 const DEFAULT_SERVER = "https://app.keepfor.me";
 
@@ -281,6 +289,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const retryActions = document.getElementById("retry-actions");
   const retryBtn = document.getElementById("retry-btn");
   const reauthBtn = document.getElementById("reauth-btn");
+  const queueStatusDiv = document.getElementById("queue-status");
 
   const workerUrlInput = document.getElementById("worker-url");
   const patTokenInput = document.getElementById("pat-token");
@@ -295,6 +304,10 @@ document.addEventListener("DOMContentLoaded", () => {
   let activeAttemptId = null;
   let signedOutBy401 = false;
   let showMainTimer = null;
+  let queueNoticeDismissed = false;
+
+  const isOnline = () =>
+    isOnlineStatus(typeof navigator !== "undefined" ? navigator : undefined);
 
   if (openPanelBtn && !chrome.sidePanel?.open) {
     openPanelBtn.style.display = "none";
@@ -327,6 +340,105 @@ document.addEventListener("DOMContentLoaded", () => {
   function clearStatus() {
     hideStatusExtras();
     clearMessage(statusDiv);
+  }
+
+  function renderQueueBanner(items) {
+    if (!queueStatusDiv) return;
+    const count = Array.isArray(items) ? items.length : 0;
+    if (count === 0) {
+      queueNoticeDismissed = false;
+      clearMessage(queueStatusDiv);
+      return;
+    }
+    if (queueNoticeDismissed) return;
+    setMessage(queueStatusDiv, formatQueueWaitingText(count), {
+      className: "status queue-status",
+      dismissible: true,
+      onDismiss: () => {
+        queueNoticeDismissed = true;
+      },
+    });
+  }
+
+  async function performSaveRequest({ url, title = "", tags = [] }) {
+    if (!isOnline()) {
+      const offlineErr = new Error("Offline");
+      offlineErr.isNetworkError = true;
+      throw offlineErr;
+    }
+
+    const oauthRes = await storageGet(chrome.storage?.local, ["kfmOAuth"]);
+    const oauth = oauthRes?.kfmOAuth;
+    if (oauth?.accessToken) {
+      return saveViaMcp(oauth.server, oauth, url, tags);
+    }
+
+    const patRes = await storageGet(chrome.storage?.local, ["workerUrl", "patToken"]);
+    if (!patRes?.workerUrl || !patRes?.patToken) {
+      const cfgErr = new Error("Configure settings first!");
+      cfgErr.unconfigured = true;
+      throw cfgErr;
+    }
+
+    const payload = {
+      url,
+      title: title || undefined,
+      tags: tags,
+    };
+    const base = patRes.workerUrl.trim().replace(/\/+$/, "");
+    const response = await fetch(`${base}/api/save`, {
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${patRes.patToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      const err = new Error(parseApiError(response.status, await response.text()));
+      err.status = response.status;
+      throw err;
+    }
+
+    return response.json();
+  }
+
+  const offlineQueue = createOfflineQueue({
+    storage: () => chrome.storage?.local,
+    isOnline,
+    now: () => Date.now(),
+    setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
+    clearTimeoutFn: (id) => clearTimeout(id),
+    save: (item) =>
+      performSaveRequest({
+        url: item.url,
+        title: item.title || "",
+        tags: item.tags || [],
+      }),
+    onQueueChange: (items) => {
+      renderQueueBanner(items);
+    },
+    onItemSaved: (_item, data) => {
+      showSaveSuccess(data?.is_new ?? true);
+    },
+    onAuthError: () => {
+      markSignedOut({ showStatus: true });
+    },
+  });
+
+  function refreshQueueAndDrain() {
+    offlineQueue
+      .list()
+      .then((items) => {
+        renderQueueBanner(items);
+        if (items.length > 0 && isOnline()) {
+          return offlineQueue.drain({ respectBackoff: true });
+        }
+        return null;
+      })
+      .catch(() => {});
   }
 
   function markSignedOut({ saveDraft = false, url = "", showStatus = true } = {}) {
@@ -518,8 +630,10 @@ document.addEventListener("DOMContentLoaded", () => {
         applyAuthState("oauth", oauth.user, oauth.server);
         if (draft?.autoSave && isDraftFresh(draft)) {
           chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
-            executeSave();
+            executeSave().finally(() => refreshQueueAndDrain());
           });
+        } else {
+          refreshQueueAndDrain();
         }
         return;
       }
@@ -531,6 +645,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (workerUrlInput) workerUrlInput.value = workerUrl;
         if (patTokenInput) patTokenInput.value = patToken;
         applyAuthState("pat", "PAT", workerUrl);
+        refreshQueueAndDrain();
         return;
       }
 
@@ -623,10 +738,13 @@ document.addEventListener("DOMContentLoaded", () => {
               isDraftFresh(currentDraft)
             ) {
               chrome.storage?.local?.remove?.(["kfmPendingSave"], () => {
-                executeSave();
+                executeSave().finally(() => refreshQueueAndDrain());
               });
-            } else if (currentDraft) {
-              chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+            } else {
+              if (currentDraft) {
+                chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+              }
+              refreshQueueAndDrain();
             }
           });
         } else {
@@ -644,6 +762,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   signoutBtn?.addEventListener("click", (e) => {
     e.preventDefault();
+    offlineQueue.clearTimer();
     chrome.runtime?.sendMessage({ type: "kfm-signout" }, () => {
       applyAuthState("none");
     });
@@ -754,7 +873,10 @@ document.addEventListener("DOMContentLoaded", () => {
       if (e.status === 401) {
         markSignedOut({ showStatus: true });
       }
-      setMessage(configStatus, `Connection failed: ${e.message}`, {
+      const errMsg = isNetworkError(e, { isOnline: isOnline() })
+        ? getFriendlyErrorMessage(e, { isOnline: isOnline() })
+        : `Connection failed: ${e.message}`;
+      setMessage(configStatus, errMsg, {
         className: "status error",
         dismissible: true,
       });
@@ -835,87 +957,51 @@ document.addEventListener("DOMContentLoaded", () => {
           .map((t) => t.trim())
           .filter(Boolean)
       : [];
+    const title = titleInput ? titleInput.value.trim() : "";
 
-    chrome.storage?.local?.get?.(["kfmOAuth"], async (localRes) => {
-      const oauth = localRes?.kfmOAuth;
-      if (oauth?.accessToken) {
-        try {
-          const data = await saveViaMcp(oauth.server, oauth, rawUrl, tags);
-          showSaveSuccess(data.is_new);
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-        } catch (err) {
-          if (err.status === 401 || err.message === "Signed out, sign in again") {
-            markSignedOut({ saveDraft: true, url: rawUrl });
-          } else {
-            setStatus(err.message || "Save failed", {
-              className: "status error",
-              dismissible: true,
-            });
-            if (retryBtn) retryBtn.style.display = "inline-flex";
-            if (retryActions) retryActions.classList.add("active");
-          }
-        } finally {
-          if (saveBtn) saveBtn.disabled = false;
-        }
-        return;
+    try {
+      const data = await performSaveRequest({ url: rawUrl, title, tags });
+      showSaveSuccess(data.is_new);
+      chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+    } catch (err) {
+      if (err.unconfigured) {
+        setStatus("Configure settings first!", {
+          className: "status error",
+          dismissible: true,
+        });
+        showConfig();
+      } else if (err.status === 401 || err.message === "Signed out, sign in again") {
+        markSignedOut({ saveDraft: true, url: rawUrl });
+      } else if (isNetworkError(err, { isOnline: isOnline() })) {
+        const onlineNow = isOnline();
+        queueNoticeDismissed = false;
+        await offlineQueue.enqueue({ url: rawUrl, title, tags });
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+        hideStatusExtras();
+        setStatus(getFriendlyErrorMessage(err, { isOnline: onlineNow }), {
+          className: "status",
+          dismissible: true,
+        });
+      } else {
+        setStatus(err.message || "Save failed", {
+          className: "status error",
+          dismissible: true,
+        });
+        if (retryBtn) retryBtn.style.display = "inline-flex";
+        if (retryActions) retryActions.classList.add("active");
       }
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
 
-      chrome.storage?.local?.get(["workerUrl", "patToken"], async (localPatRes) => {
-        const res = localPatRes;
-        if (!res?.workerUrl || !res?.patToken) {
-          setStatus("Configure settings first!", {
-            className: "status error",
-            dismissible: true,
-          });
-          if (saveBtn) saveBtn.disabled = false;
-          showConfig();
-          return;
-        }
-
-        const title = titleInput ? titleInput.value.trim() : "";
-        const payload = {
-          url: rawUrl,
-          title: title || undefined,
-          tags: tags,
-        };
-
-        try {
-          const base = res.workerUrl.trim().replace(/\/+$/, "");
-          const response = await fetch(`${base}/api/save`, {
-            method: "POST",
-            credentials: "omit",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${res.patToken}`,
-            },
-            body: JSON.stringify(payload),
-          });
-
-          if (!response.ok) {
-            const err = new Error(parseApiError(response.status, await response.text()));
-            err.status = response.status;
-            throw err;
-          }
-
-          const data = await response.json();
-          showSaveSuccess(data.is_new);
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-        } catch (err) {
-          if (err.status === 401) {
-            markSignedOut({ saveDraft: true, url: rawUrl });
-          } else {
-            setStatus(err.message || "Save failed", {
-              className: "status error",
-              dismissible: true,
-            });
-            if (retryBtn) retryBtn.style.display = "inline-flex";
-            if (retryActions) retryActions.classList.add("active");
-          }
-        } finally {
-          if (saveBtn) saveBtn.disabled = false;
-        }
-      });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("online", () => {
+      if (currentAuthMode === "none") return;
+      offlineQueue.drain({ resetWake: true, respectBackoff: false }).catch(() => {});
     });
+    window.addEventListener("unload", () => offlineQueue.clearTimer());
+    window.addEventListener("pagehide", () => offlineQueue.clearTimer());
   }
 
   saveBtn?.addEventListener("click", () => {
@@ -963,11 +1049,18 @@ document.addEventListener("DOMContentLoaded", () => {
             showLibraryLink: true,
           });
         } else {
-          setStatus(last.error || "Save failed", {
+          const errText = isNetworkError({ message: last.error })
+            ? getFriendlyErrorMessage({ isNetworkError: true }, { isOnline: isOnline() })
+            : last.error || "Save failed";
+          setStatus(errText, {
             className: "status error",
             dismissible: true,
           });
-          if (retryBtn) retryBtn.style.display = "inline-flex";
+          if (last.status === 401) {
+            if (reauthBtn) reauthBtn.style.display = "inline-flex";
+          } else if (retryBtn) {
+            retryBtn.style.display = "inline-flex";
+          }
           if (retryActions) retryActions.classList.add("active");
         }
       }

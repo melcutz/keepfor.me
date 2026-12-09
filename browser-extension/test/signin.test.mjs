@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import * as dismissLib from "../lib/dismiss.js";
+import * as offlineQueueLib from "../lib/offline-queue.js";
 import { transformPopupImports } from "./fake-dom.mjs";
 
 const backgroundMessageListeners = [];
@@ -94,6 +95,7 @@ function createPopupHarness({ localStore = {}, syncStore = {}, fetchImpl, onSend
     Map,
     __libs: {
       "dismiss.js": dismissLib,
+      "offline-queue.js": offlineQueueLib,
     },
     setTimeout: (fn) => {
       if (typeof fn === "function") setTimeout(fn, 0);
