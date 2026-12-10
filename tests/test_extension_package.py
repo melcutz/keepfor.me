@@ -4,6 +4,7 @@
 import hashlib
 import json
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -63,6 +64,126 @@ def test_build_script_reproducibility():
         firefox_hash1 = sha256_file(Path(td1) / "keepfor-firefox-0.3.0.zip")
         firefox_hash2 = sha256_file(Path(td2) / "keepfor-firefox-0.3.0.zip")
         assert firefox_hash1 == firefox_hash2, "Firefox zip is not reproducible"
+
+
+def test_chrome_store_package_matches_default_without_key():
+    """--store produces keepfor-chrome-store zip identical to default except no key."""
+    with (
+        tempfile.TemporaryDirectory() as td_default,
+        tempfile.TemporaryDirectory() as td_store1,
+        tempfile.TemporaryDirectory() as td_store2,
+    ):
+        subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--out", td_default],
+            check=True,
+        )
+        res1 = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--store", "--out", td_store1],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Built keepfor-chrome-store-0.3.0.zip" in res1.stdout
+        assert "Built keepfor-firefox-0.3.0.zip" in res1.stdout
+
+        subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--store", "--out", td_store2],
+            check=True,
+        )
+
+        default_chrome_zip = Path(td_default) / "keepfor-chrome-0.3.0.zip"
+        store_chrome_zip1 = Path(td_store1) / "keepfor-chrome-store-0.3.0.zip"
+        store_chrome_zip2 = Path(td_store2) / "keepfor-chrome-store-0.3.0.zip"
+
+        assert default_chrome_zip.exists()
+        assert store_chrome_zip1.exists()
+        assert store_chrome_zip2.exists()
+        assert sha256_file(store_chrome_zip1) == sha256_file(store_chrome_zip2), (
+            "Store Chrome zip is not reproducible"
+        )
+
+        # Firefox zip must be unaffected in store mode
+        default_fx_zip = Path(td_default) / "keepfor-firefox-0.3.0.zip"
+        store_fx_zip = Path(td_store1) / "keepfor-firefox-0.3.0.zip"
+        assert sha256_file(default_fx_zip) == sha256_file(store_fx_zip)
+
+        with (
+            zipfile.ZipFile(default_chrome_zip, "r") as zf_def,
+            zipfile.ZipFile(store_chrome_zip1, "r") as zf_store,
+        ):
+            def_names = zf_def.namelist()
+            store_names = zf_store.namelist()
+            assert store_names == def_names
+
+            for name in def_names:
+                if name == "manifest.json":
+                    continue
+                assert zf_store.read(name) == zf_def.read(name), (
+                    f"Non-manifest file differs in store zip: {name}"
+                )
+
+            def_manifest_raw = zf_def.read("manifest.json").decode("utf-8")
+            store_manifest_raw = zf_store.read("manifest.json").decode("utf-8")
+            def_manifest = json.loads(def_manifest_raw)
+            store_manifest = json.loads(store_manifest_raw)
+
+            assert "key" in def_manifest
+            assert "key" not in store_manifest
+
+            expected_manifest = dict(def_manifest)
+            expected_manifest.pop("key")
+            assert store_manifest == expected_manifest
+            assert list(store_manifest.keys()) == [
+                k for k in def_manifest.keys() if k != "key"
+            ]
+            assert store_manifest_raw == json.dumps(expected_manifest, indent=2)
+
+
+def test_chrome_store_build_succeeds_without_public_key_file():
+    """Store mode builds without chrome-public-key.txt; default mode requires it."""
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        src_copy = td_path / "browser-extension"
+        shutil.copytree(REPO_ROOT / "browser-extension", src_copy)
+        (src_copy / "store" / "chrome-public-key.txt").unlink()
+
+        out_default = td_path / "out-default"
+        res_default = subprocess.run(
+            [
+                sys.executable,
+                str(BUILD_SCRIPT),
+                "--source-dir",
+                str(src_copy),
+                "--out",
+                str(out_default),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res_default.returncode != 0
+
+        out_store = td_path / "out-store"
+        subprocess.run(
+            [
+                sys.executable,
+                str(BUILD_SCRIPT),
+                "--store",
+                "--source-dir",
+                str(src_copy),
+                "--out",
+                str(out_store),
+            ],
+            check=True,
+        )
+
+        store_zip = out_store / "keepfor-chrome-store-0.3.0.zip"
+        fx_zip = out_store / "keepfor-firefox-0.3.0.zip"
+        assert store_zip.exists()
+        assert fx_zip.exists()
+
+        with zipfile.ZipFile(store_zip, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert "key" not in manifest
 
 
 def test_chrome_package_manifest_and_contents():
