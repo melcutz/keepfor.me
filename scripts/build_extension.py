@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Reproducible build script for Keepfor browser extension (Chrome & Firefox).
 
-Produces keepfor-chrome-<version>.zip and keepfor-firefox-<version>.zip with
-deterministic timestamps, permissions, entry order, and strict validation.
+Produces keepfor-chrome-<version>.zip (or keepfor-chrome-store-<version>.zip
+with --store) and keepfor-firefox-<version>.zip with deterministic timestamps,
+permissions, entry order, and strict validation.
 """
 
 from __future__ import annotations
@@ -253,7 +254,12 @@ def write_deterministic_zip(files: dict[str, bytes], out_zip_path: Path) -> str:
     return sha
 
 
-def run_build(source_dir: Path, out_dir: Path, check_only: bool = False) -> int:
+def run_build(
+    source_dir: Path,
+    out_dir: Path,
+    check_only: bool = False,
+    store: bool = False,
+) -> int:
     """Execute validation and reproducible package build."""
     manifest_path = source_dir / "manifest.json"
     if not manifest_path.exists():
@@ -296,43 +302,47 @@ def run_build(source_dir: Path, out_dir: Path, check_only: bool = False) -> int:
 
     version = chrome_manifest.get("version", "0.0.0")
 
-    # Read and validate Chrome public key for stable extension ID
-    key_file = source_dir / "store" / "chrome-public-key.txt"
-    if not key_file.exists():
-        print(f"Error: Chrome public key file missing: {key_file}", file=sys.stderr)
-        return 1
-    key_b64 = key_file.read_text("utf-8").strip()
-    try:
-        import base64
+    chrome_manifest_for_zip = json.loads(json.dumps(chrome_manifest))
+    if store:
+        chrome_manifest_for_zip.pop("key", None)
+        chrome_zip = out_dir / f"keepfor-chrome-store-{version}.zip"
+    else:
+        # Read and validate Chrome public key for stable extension ID
+        key_file = source_dir / "store" / "chrome-public-key.txt"
+        if not key_file.exists():
+            print(f"Error: Chrome public key file missing: {key_file}", file=sys.stderr)
+            return 1
+        key_b64 = key_file.read_text("utf-8").strip()
+        try:
+            import base64
 
-        der_bytes = base64.b64decode(key_b64, validate=True)
-        if len(der_bytes) < 32:
-            raise ValueError("Key too short")
-        # Validate derived extension ID
-        h = hashlib.sha256(der_bytes).digest()[:16]
-        ext_id = "".join(
-            chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0x0F)) for b in h
-        )
-        if ext_id != "nnmjlnpeefkmoleblnmfelakaelbbcoh":
-            raise ValueError(
-                f"Extension ID mismatch: got {ext_id}, "
-                "expected nnmjlnpeefkmoleblnmfelakaelbbcoh"
+            der_bytes = base64.b64decode(key_b64, validate=True)
+            if len(der_bytes) < 32:
+                raise ValueError("Key too short")
+            # Validate derived extension ID
+            h = hashlib.sha256(der_bytes).digest()[:16]
+            ext_id = "".join(
+                chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0x0F)) for b in h
             )
-    except Exception as e:
-        print(f"Error: Invalid Chrome public key: {e}", file=sys.stderr)
-        return 1
+            if ext_id != "nnmjlnpeefkmoleblnmfelakaelbbcoh":
+                raise ValueError(
+                    f"Extension ID mismatch: got {ext_id}, "
+                    "expected nnmjlnpeefkmoleblnmfelakaelbbcoh"
+                )
+        except Exception as e:
+            print(f"Error: Invalid Chrome public key: {e}", file=sys.stderr)
+            return 1
 
-    chrome_manifest_with_key = json.loads(json.dumps(chrome_manifest))
-    chrome_manifest_with_key["key"] = key_b64
+        chrome_manifest_for_zip["key"] = key_b64
+        chrome_zip = out_dir / f"keepfor-chrome-{version}.zip"
 
     # 3. Collect files and write zips
     chrome_files = collect_extension_files(source_dir, "chrome", firefox_manifest)
     chrome_files["manifest.json"] = json.dumps(
-        chrome_manifest_with_key, indent=2
+        chrome_manifest_for_zip, indent=2
     ).encode("utf-8")
     firefox_files = collect_extension_files(source_dir, "firefox", firefox_manifest)
 
-    chrome_zip = out_dir / f"keepfor-chrome-{version}.zip"
     firefox_zip = out_dir / f"keepfor-firefox-{version}.zip"
 
     chrome_sha = write_deterministic_zip(chrome_files, chrome_zip)
@@ -364,9 +374,22 @@ def main() -> None:
         action="store_true",
         help="Run validation checks only without building zip files",
     )
+    parser.add_argument(
+        "--store",
+        action="store_true",
+        help=(
+            "Build Chrome Web Store package (keepfor-chrome-store-<version>.zip) "
+            "without manifest key"
+        ),
+    )
 
     args = parser.parse_args()
-    exit_code = run_build(args.source_dir, args.out, check_only=args.check)
+    exit_code = run_build(
+        args.source_dir,
+        args.out,
+        check_only=args.check,
+        store=args.store,
+    )
     sys.exit(exit_code)
 
 

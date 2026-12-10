@@ -17,7 +17,7 @@ This directory contains metadata, descriptions, review answers, and screenshot a
 * `chrome/screenshot-4-offline-queue.png`: 1280x800 Chrome screenshot showing the offline save notice and queue waiting count.
 * `chrome/screenshot-5-signed-out.png`: 1280x800 Chrome screenshot showing the one-click sign-in view.
 * `firefox/screenshot-1-signed-in.png`, `firefox/screenshot-2-saved.png`, `firefox/screenshot-3-already-in-library.png`, `firefox/screenshot-4-offline-queue.png`, `firefox/screenshot-5-signed-out.png`: 1280x800 Firefox counterparts (without the Chrome-only "Side panel" footer link).
-* `chrome-public-key.txt`: Public key (base64 DER) used to ensure a stable Chrome extension ID (`nnmjlnpeefkmoleblnmfelakaelbbcoh`). The build script injects this key into the Chrome build manifest so the extension ID remains stable across package builds and store updates. The repository source manifest (`browser-extension/manifest.json`) remains without it so unpacked developer builds are unaffected.
+* `chrome-public-key.txt`: Public key (base64 DER) used to ensure a stable Chrome extension ID (`nnmjlnpeefkmoleblnmfelakaelbbcoh`). The default build injects this key into `keepfor-chrome-<version>.zip` for pinned local/dev builds. Because the Chrome Web Store rejects a manifest `"key"` field for a new item and assigns the published extension ID itself, pass `--store` to `scripts/build_extension.py` to build `keepfor-chrome-store-<version>.zip` without `"key"`. The repository source manifest (`browser-extension/manifest.json`) remains without it so unpacked developer builds are unaffected.
 
 ## Regenerating Screenshots
 
