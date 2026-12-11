@@ -16,7 +16,7 @@ Keepfor.me is a thin, ultra-fast read-it-later and personal library application 
 An edge-native, single-tenant personal knowledge vault with dual HTML snapshots and first-class Model Context Protocol (MCP) integration. Unlike bloated hosted services (Pocket, Instapaper, Omnivore) or heavy Docker self-hosted setups (Wallabag), Keepfor.me runs serverless at the edge on Cloudflare Python Workers, costs near zero to operate, guarantees data permanence with raw and clean R2 snapshots, and serves both human readers and AI agents natively.
 
 ## Operating Context
-- **Capture**: Drag-and-drop bookmarklet, unpacked Manifest V3 browser extension, mobile PWA Web Share Target on Android, 1-tap Apple Shortcuts on iOS with Safari session auth, and smart clipboard detection.
+- **Capture**: Drag-and-drop bookmarklet, Manifest V3 browser extension (Chrome Web Store), mobile PWA Web Share Target on Android, 1-tap Apple Shortcuts on iOS with Safari session auth, and smart clipboard detection.
 - **Reading & Triage**: Distraction-free clean reader view with customizable typography (Sans, Serif, Mono), themes (Light, Sepia, Dark), adjustable font sizing, tag chips, status tracking (unread, archived, starred), and Listen text-to-speech audio reader with paragraph progress tracking, floating controls, and lock-screen media session support.
 - **Search & Retrieval**: Hybrid search combining D1 FTS5 BM25 keyword matching with Vectorize semantic vector embeddings (`bge-base-en-v1.5`), plus tag filtering.
 - **AI Agent Interaction**: Remote Streamable HTTP MCP server (`/api/mcp`) authenticating with Bearer Personal Access Tokens (PATs) for Claude Desktop, opencode, Cursor, etc.
