@@ -30,7 +30,7 @@ A thin, fast read-it-later and personal library application running entirely on 
 - **Trash, Not Data Loss**: Deleting (from the UI or from an agent) moves an item to the Trash instead of destroying it. The row, the snapshots and the vectors stay, so **Restore** is instant; **Delete forever** in the Trash view is the only permanent path, and a scheduled purge clears the Trash after 30 days.
 - **Zero-Config Single-Tenant Lock**: First registration automatically claims admin ownership and locks out external signups.
 - **Model Context Protocol (MCP)**: Remote Streamable HTTP server at `/api/mcp` (stateless, Bearer PAT auth) for opencode, Claude Desktop, and Cursor — no local install needed.
-- **Instant Browser Capture**: Drag-and-drop JavaScript bookmarklet and unpacked Manifest V3 extension.
+- **Instant Browser Capture**: Drag-and-drop JavaScript bookmarklet and Manifest V3 browser extension (Chrome Web Store).
 - **Import & Export**: Ingest Pocket, Instapaper, Omnivore, and browser bookmark exports (Netscape HTML & CSV). Chrome folder names are preserved as tags. Notes import from **Google Keep Takeout zips**, **Mem exports**, **Evernote `.enex`** files, and **zips of Markdown/text files** (Obsidian vaults, Apple Notes via Exporter, Simplenote): tags and original dates are kept, links inside notes become regular saves, attachments are listed but not stored, and re-imports never duplicate (50 MB cap for zips and `.enex`, 10 MB for HTML/CSV; inside a zip: 2 MB per file, 200 MB total and 20,000 files, so decompression bombs are refused). Every notes upload keeps a **status record** with its progress and final counts (notes imported, duplicates skipped, links queued, attachments not imported, parse errors, plan-limit skips) and a capped list of error messages, so the result survives a refresh.
 - **Mobile-First UI**: Bottom tab bar and tag chip strip on phones, ≥32px touch targets, no horizontal overflow down to 360px.
 
@@ -424,7 +424,7 @@ bar. Click it on any page to open a quick-save dialog.
 
 ### 4. Browser Extension (Manifest V3)
 
-Install from the Chrome Web Store or Firefox Add-ons once listed. Official store links will be published here as soon as the listings are approved and live.
+Install from the [Chrome Web Store](https://chromewebstore.google.com/detail/odjbhbkhclblmfcbfpalabfbcabaejoi). Firefox Add-ons: coming soon.
 
 #### Sign in with one click
 1. Click the Keepfor extension icon in your browser toolbar.
