@@ -913,6 +913,20 @@ button {
   flex-shrink: 0;
 }
 
+.pillar-inline-link {
+  color: var(--brand-indigo);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-weight: 700;
+  white-space: nowrap;
+  border-radius: 3px;
+  transition: color 0.15s ease;
+}
+
+.pillar-inline-link:hover {
+  color: var(--brand-blue);
+}
+
 /* ==========================================================================
    Everyday Scenarios Section
    ========================================================================== */
