@@ -15,7 +15,9 @@ Two scripts provide end-to-end verification without manual clicking:
 | --- | --- | --- | --- |
 | `KEEPFOR_FF_SMOKE_EMAIL` | For sign-in steps | unset | QA account email. Local part must contain `qa+` (for example, `qa+example@<domain>`). |
 | `KEEPFOR_FF_SMOKE_PASSWORD` | For sign-in steps | unset | Password for the `qa+` account. Never printed or logged. |
-| `KEEPFOR_FF_SMOKE_SERVER` | No | `https://app.keepfor.me` | Target Keepfor server base URL. |
+| `KEEPFOR_FF_SMOKE_SERVER` | No | `https://app.keepfor.me` | Target Keepfor server base URL (for example, `https://staging.keepfor.me`). |
+| `CF_ACCESS_CLIENT_ID` | For staging / `--cf-access` | unset | Cloudflare Access service token client ID header value. Never printed or logged. |
+| `CF_ACCESS_CLIENT_SECRET` | For staging / `--cf-access` | unset | Cloudflare Access service token client secret header value. Never printed or logged. |
 | `FIREFOX_BIN` | No | `firefox` on `PATH` | Path to the Firefox binary. |
 | `GECKODRIVER_PATH` | No | `geckodriver` on `PATH` | Path to the `geckodriver` executable. |
 
@@ -25,7 +27,7 @@ Safety guard: if `KEEPFOR_FF_SMOKE_EMAIL` is set and its local part (before `@`)
 
 Each step is reported as `PASS`, `FAIL`, or `SKIP`:
 
-1. `install`: Installs the built Firefox extension zip as a temporary add-on (`extensions.webextensions.uuids` pins the extension UUID).
+1. `install`: Installs the built Firefox extension zip as a temporary add-on (`extensions.webextensions.uuids` pins the extension UUID). When targeting a server other than `https://app.keepfor.me`, a temporary copy of the package is used with the target origin added to `host_permissions` (leaving `browser-extension/` untouched).
 2. `popup`: Opens `popup.html` as a tab and verifies the signed-out view with the "Sign in to Keepfor" button.
 3. `oauth_start`: Clicks Sign in, switches to the `identity.launchWebAuthFlow` window, and verifies the protocol parameters on `/oauth/authorize` (or `/auth/login` redirecting to `/oauth/authorize`): `response_type=code`, `code_challenge_method=S256`, non-empty `code_challenge`, non-empty `state`, `scope` containing `offline_access`, and extension `redirect_uri`. Secret values (`state`, `code_challenge`) are never printed.
 4. `sign_in`: Logs in with the `qa+` credentials, approves consent if shown, and confirms the popup switches to the authenticated view.
@@ -62,6 +64,14 @@ KEEPFOR_FF_SMOKE_EMAIL="qa+example@<domain>" \
 KEEPFOR_FF_SMOKE_PASSWORD="..." \
 python3 scripts/firefox_smoke.py --headless --json firefox-smoke.json
 
+# Staging smoke behind Cloudflare Access (requires mitmproxy + Access env vars)
+KEEPFOR_FF_SMOKE_SERVER="https://staging.keepfor.me" \
+CF_ACCESS_CLIENT_ID="..." \
+CF_ACCESS_CLIENT_SECRET="..." \
+KEEPFOR_FF_SMOKE_EMAIL="qa+example@<domain>" \
+KEEPFOR_FF_SMOKE_PASSWORD="..." \
+python3 scripts/firefox_smoke.py --headless --json firefox-smoke.json
+
 # Read-only AMO listing check
 python3 scripts/amo_button_check.py --headless --json amo-check.json
 
@@ -71,6 +81,17 @@ xvfb-run -a python3 scripts/amo_button_check.py --no-headless
 # Unit tests (no browser, no network, no selenium required)
 python3 -m pytest tests/test_firefox_smoke.py -q
 ```
+
+## Staging and Cloudflare Access
+
+When `KEEPFOR_FF_SMOKE_SERVER` is set to `https://staging.keepfor.me` (or when `--cf-access` is passed, or `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set for a custom server):
+
+1. `scripts/firefox_smoke.py` verifies both `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are present before starting Firefox, failing early if either is missing.
+2. It starts an in-process `mitmproxy` instance bound to localhost on an ephemeral port and injects `CF-Access-Client-Id` and `CF-Access-Client-Secret` only on requests whose host matches the configured server.
+3. Firefox trusts the temporary `mitmproxy` CA certificate via `certutil` (`libnss3-tools`) when available, or via a temporary Firefox enterprise policy (`Certificates.Install`) cleaned up in `finally`.
+4. A temporary copy of the built Firefox add-on includes the target server origin in `host_permissions` so `chrome.permissions.request` resolves without an interactive doorhanger prompt.
+
+Default production runs (`https://app.keepfor.me` without `--cf-access`) do not start `mitmproxy` and do not modify the extension manifest.
 
 ## AMO Click-Test Caveat
 
