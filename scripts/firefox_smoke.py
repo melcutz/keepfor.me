@@ -348,6 +348,34 @@ def sanitize_reason(text: str, secrets_to_redact: Sequence[str] = ()) -> str:
     return cleaned
 
 
+def classify_save_failure(kind: str | None, text: str | None) -> str:
+    """Classify a popup save failure into an actionable smoke-step reason."""
+    clean_kind = str(kind or "").strip().lower()
+    clean_text = str(text or "").strip()
+    lower_text = clean_text.lower()
+    if clean_kind == "plan_limit" or "plan doesn't allow new saves" in lower_text:
+        return (
+            "save refused: plan limit or read-only account (-32001). "
+            "Use an active (not trial-expired) qa+ account"
+        )
+    if clean_kind == "insufficient_scope" or "grant access" in lower_text:
+        return (
+            "save refused: insufficient scope, sign in again to grant access (-32001)"
+        )
+    if clean_text == "Signed out, sign in again":
+        return (
+            "save failed with a sign-out message after sign-in; on builds before "
+            "the plan-limit fix this is also what a plan-limit refusal (-32001) "
+            "looks like, check the account plan (trial expired / read-only)"
+        )
+    return f"Save failed in popup: {clean_text}"
+
+
+def _is_missing_oauth_token_error(message: str) -> bool:
+    lowered = str(message or "").lower()
+    return "no stored oauth" in lowered and "token" in lowered
+
+
 def extract_item_id_from_library_href(href: str | None) -> str | None:
     """Extract the item ID from a '#status-open-library' href if present."""
     if not href or href == "#":
@@ -1290,6 +1318,7 @@ def run_smoke(
                         signed_in=signed_in,
                         deadline=deadline,
                         secrets_to_redact=secrets_to_redact,
+                        save_failed=True,
                     )
                 )
                 report = format_report(steps, server=config.server, headless=headless)
@@ -1313,6 +1342,7 @@ def run_smoke(
                     if (statusEl) {
                       statusEl.className = "status";
                       statusEl.style.display = "none";
+                      statusEl.removeAttribute("data-error-kind");
                     }
                     if (urlEl) { urlEl.readOnly = false; urlEl.value = arguments[0]; }
                     if (titleEl) { titleEl.value = "Firefox Smoke Test"; }
@@ -1329,8 +1359,16 @@ def run_smoke(
                     if "success" in cls and status_el.is_displayed():
                         return "success"
                     if "error" in cls and status_el.is_displayed():
-                        txt = d.find_element(by_cls.ID, "status-text").text.strip()
-                        raise RuntimeError(f"Save failed in popup: {txt}")
+                        kind = status_el.get_attribute("data-error-kind")
+                        try:
+                            txt = (
+                                d.find_element(by_cls.ID, "status-text").text or ""
+                            ).strip()
+                        except Exception:
+                            txt = ""
+                        if not txt:
+                            txt = (getattr(status_el, "text", "") or "").strip()
+                        raise RuntimeError(classify_save_failure(kind, txt))
                     return False
 
                 wait_cls(driver, _remaining_timeout(deadline)).until(_save_done)
@@ -1372,6 +1410,7 @@ def run_smoke(
                         signed_in=signed_in,
                         deadline=deadline,
                         secrets_to_redact=secrets_to_redact,
+                        save_failed=True,
                     )
                 )
                 report = format_report(steps, server=config.server, headless=headless)
@@ -1483,6 +1522,7 @@ def _run_cleanup(
     signed_in: bool,
     deadline: float,
     secrets_to_redact: Sequence[str],
+    save_failed: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     notes: list[str] = []
@@ -1507,7 +1547,10 @@ def _run_cleanup(
                             notes.append("deleted leftover smoke item")
                 except Exception as exc:
                     safe_err = sanitize_reason(str(exc), secrets_to_redact)
-                    notes.append(f"leftover check error: {safe_err}")
+                    if save_failed and _is_missing_oauth_token_error(safe_err):
+                        notes.append(safe_err)
+                    else:
+                        notes.append(f"leftover check error: {safe_err}")
 
             if signed_in:
                 signout_btns = driver.find_elements(by_cls.ID, "signout-btn")

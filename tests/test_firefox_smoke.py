@@ -968,3 +968,414 @@ def test_run_smoke_staging_proxy_and_manifest_wiring(monkeypatch, tmp_path):
     dumped = json.dumps(report)
     assert "cf-id-secret-xyz" not in dumped
     assert "cf-sec-secret-xyz" not in dumped
+
+
+@pytest.mark.parametrize(
+    ("kind", "text", "expected"),
+    [
+        (
+            "plan_limit",
+            "Couldn't save: your plan doesn't allow new saves right now.",
+            "save refused: plan limit or read-only account (-32001). "
+            "Use an active (not trial-expired) qa+ account",
+        ),
+        (
+            " PLAN_LIMIT ",
+            "Unrelated message",
+            "save refused: plan limit or read-only account (-32001). "
+            "Use an active (not trial-expired) qa+ account",
+        ),
+        (
+            None,
+            "Couldn't save: your plan doesn't allow new saves right now "
+            "(trial ended or daily limit reached). You're still signed in.",
+            "save refused: plan limit or read-only account (-32001). "
+            "Use an active (not trial-expired) qa+ account",
+        ),
+        (
+            "insufficient_scope",
+            "Scope error",
+            "save refused: insufficient scope, sign in again to grant access (-32001)",
+        ),
+        (
+            "",
+            "Couldn't save: please sign in again to grant access.",
+            "save refused: insufficient scope, sign in again to grant access (-32001)",
+        ),
+        (
+            None,
+            "Signed out, sign in again",
+            "save failed with a sign-out message after sign-in; on builds before "
+            "the plan-limit fix this is also what a plan-limit refusal (-32001) "
+            "looks like, check the account plan (trial expired / read-only)",
+        ),
+        (
+            "",
+            "  Signed out, sign in again  ",
+            "save failed with a sign-out message after sign-in; on builds before "
+            "the plan-limit fix this is also what a plan-limit refusal (-32001) "
+            "looks like, check the account plan (trial expired / read-only)",
+        ),
+        (
+            None,
+            "Signed out, sign in again later",
+            "Save failed in popup: Signed out, sign in again later",
+        ),
+        (
+            "",
+            "Network error",
+            "Save failed in popup: Network error",
+        ),
+        (
+            None,
+            None,
+            "Save failed in popup: ",
+        ),
+    ],
+)
+def test_classify_save_failure(kind, text, expected):
+    assert firefox_smoke.classify_save_failure(kind, text) == expected
+
+
+@pytest.mark.parametrize(
+    (
+        "error_kind",
+        "status_text",
+        "signed_out_in_popup",
+        "expected_save_reason",
+        "expected_cleanup_reason",
+    ),
+    [
+        (
+            "plan_limit",
+            "Couldn't save: your plan doesn't allow new saves right now "
+            "(trial ended or daily limit reached). You're still signed in.",
+            False,
+            "save refused: plan limit or read-only account (-32001). "
+            "Use an active (not trial-expired) qa+ account",
+            "signed out",
+        ),
+        (
+            "insufficient_scope",
+            "Sign in again to grant access",
+            False,
+            "save refused: insufficient scope, sign in again to grant access (-32001)",
+            "signed out",
+        ),
+        (
+            None,
+            "Signed out, sign in again",
+            True,
+            "save failed with a sign-out message after sign-in; on builds before "
+            "the plan-limit fix this is also what a plan-limit refusal (-32001) "
+            "looks like, check the account plan (trial expired / read-only)",
+            "No stored OAuth accessToken",
+        ),
+        (
+            None,
+            "Unexpected error for qa+ff@example.invalid pw_secret_value",
+            False,
+            "Save failed in popup: Unexpected error for [REDACTED] [REDACTED]",
+            "signed out",
+        ),
+    ],
+)
+def test_run_smoke_save_failure_reason_plumbing(
+    monkeypatch,
+    tmp_path,
+    error_kind,
+    status_text,
+    signed_out_in_popup,
+    expected_save_reason,
+    expected_cleanup_reason,
+):
+    dummy_xpi = tmp_path / "dummy.xpi"
+    dummy_xpi.write_bytes(b"zip")
+
+    oauth_url = "https://app.keepfor.me/auth/login?next=" + quote(
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": "cid",
+                "redirect_uri": "https://abc.extensions.allizom.org/",
+                "code_challenge": "challenge123",
+                "code_challenge_method": "S256",
+                "state": "state123",
+                "scope": "write offline_access",
+            }
+        ),
+        safe="",
+    )
+
+    state = {
+        "signed_in": False,
+        "save_clicked": False,
+    }
+
+    class FakeElement:
+        def __init__(
+            self,
+            elem_id: str,
+            *,
+            text: str = "",
+            attrs: dict[str, str] | None = None,
+            displayed: bool = True,
+            on_click=None,
+        ):
+            self.elem_id = elem_id
+            self.text = text
+            self._attrs = dict(attrs or {})
+            self._displayed = displayed
+            self._on_click = on_click
+
+        def is_displayed(self) -> bool:
+            return self._displayed
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def get_attribute(self, name: str) -> str | None:
+            return self._attrs.get(name)
+
+        def clear(self) -> None:
+            pass
+
+        def send_keys(self, _val: str) -> None:
+            pass
+
+        def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+    class FakeDriver:
+        def __init__(self, options=None, service=None):
+            self.window_handles = ["popup"]
+            self.current_window_handle = "popup"
+            self.current_url = "about:blank"
+            self.switch_to = SimpleNamespace(window=self._switch_window)
+
+        def _switch_window(self, handle: str) -> None:
+            self.current_window_handle = handle
+            if handle == "auth":
+                self.current_url = oauth_url
+            else:
+                self.current_url = "moz-extension://uuid/popup.html"
+
+        def set_page_load_timeout(self, _timeout: int) -> None:
+            pass
+
+        def set_script_timeout(self, _timeout: int) -> None:
+            pass
+
+        def install_web_extension(self, _path: str, permanent: bool = False):
+            return SimpleNamespace(id="keepfor@keepfor.me")
+
+        def get(self, url: str) -> None:
+            self.current_url = url
+
+        def execute_script(self, _script: str, *_args) -> None:
+            pass
+
+        def execute_async_script(self, _script: str, *_args):
+            if signed_out_in_popup:
+                return {"ok": False, "error": "No stored OAuth accessToken"}
+            return {"ok": True, "payload": {"items": []}}
+
+        def _click_signin(self) -> None:
+            if "auth" not in self.window_handles:
+                self.window_handles.append("auth")
+
+        def _click_login_submit(self) -> None:
+            if "auth" in self.window_handles:
+                self.window_handles.remove("auth")
+            state["signed_in"] = True
+
+        def _click_save(self) -> None:
+            state["save_clicked"] = True
+
+        def _click_signout(self) -> None:
+            state["signed_in"] = False
+
+        def find_elements(self, _by, value: str):
+            if self.current_window_handle == "auth":
+                if value == 'input[name="email"]':
+                    return [FakeElement(value)]
+                return []
+            if value == "signout-btn":
+                return [
+                    FakeElement(
+                        value,
+                        displayed=state["signed_in"] and not signed_out_in_popup,
+                        on_click=self._click_signout,
+                    )
+                ]
+            return []
+
+        def find_element(self, _by, value: str) -> FakeElement:
+            if value == "signin-btn":
+                return FakeElement(
+                    value, text="Sign in to Keepfor", on_click=self._click_signin
+                )
+            if value == 'form button[type="submit"]':
+                return FakeElement(value, on_click=self._click_login_submit)
+            if value == "signin-view":
+                return FakeElement(value, displayed=not state["signed_in"])
+            if value == "main-view":
+                cls = "main-view" if state["signed_in"] else "main-view hidden"
+                return FakeElement(value, attrs={"class": cls})
+            if value == "user-display":
+                return FakeElement(value, displayed=state["signed_in"])
+            if value == "save-btn":
+                return FakeElement(value, on_click=self._click_save)
+            if value == "status":
+                attrs = {"class": "status error"} if state["save_clicked"] else {}
+                if state["save_clicked"] and error_kind is not None:
+                    attrs["data-error-kind"] = error_kind
+                return FakeElement(
+                    value,
+                    attrs=attrs,
+                    displayed=state["save_clicked"],
+                )
+            if value == "status-text":
+                return FakeElement(
+                    value,
+                    text=status_text if state["save_clicked"] else "",
+                )
+            return FakeElement(value)
+
+        def close(self) -> None:
+            if self.current_window_handle in self.window_handles:
+                self.window_handles.remove(self.current_window_handle)
+
+        def quit(self) -> None:
+            pass
+
+    class FakeWait:
+        def __init__(self, driver, _timeout):
+            self._driver = driver
+
+        def until(self, pred):
+            return pred(self._driver)
+
+    class FakeOptions:
+        def __init__(self):
+            self.args = []
+            self.prefs = {}
+            self.binary_location = ""
+
+        def add_argument(self, arg: str) -> None:
+            self.args.append(arg)
+
+        def set_preference(self, key: str, val) -> None:
+            self.prefs[key] = val
+
+    class FakeService:
+        def __init__(self, executable_path=None, env=None):
+            self.env = env
+
+    fake_by = SimpleNamespace(ID="id", CSS_SELECTOR="css selector")
+    fake_wd = SimpleNamespace(Firefox=FakeDriver)
+    monkeypatch.setattr(
+        firefox_smoke,
+        "_import_selenium",
+        lambda: (fake_wd, FakeOptions, FakeService, fake_by, FakeWait),
+    )
+
+    cfg = firefox_smoke.SmokeConfig(
+        email="qa+ff@example.invalid",
+        password="pw_secret_value",
+        server="https://app.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+    )
+    rc, report = firefox_smoke.run_smoke(config=cfg, addon_path=dummy_xpi)
+    assert rc == firefox_smoke.EXIT_FAIL
+    by_name = {s["name"]: s for s in report["steps"]}
+    assert [s["status"] for s in report["steps"]] == [
+        "PASS",
+        "PASS",
+        "PASS",
+        "PASS",
+        "FAIL",
+        "SKIP",
+        "PASS",
+    ]
+    assert by_name["save"]["reason"] == expected_save_reason
+    assert by_name["delete"]["reason"] == "Skipped after save failure"
+    assert by_name["cleanup"]["reason"] == expected_cleanup_reason
+    dumped = json.dumps(report)
+    assert "pw_secret_value" not in dumped
+    assert "qa+ff@example.invalid" not in dumped
+
+
+def test_run_cleanup_no_stored_token_after_save_failure(monkeypatch):
+    class FakeDriver:
+        def __init__(self):
+            self.window_handles = ["popup"]
+            self.switch_to = SimpleNamespace(window=lambda _h: None)
+
+        def find_elements(self, _by, _val):
+            return []
+
+    fake_by = SimpleNamespace(ID="id")
+    fake_wait = SimpleNamespace()
+
+    def _raise_missing_token(*_args, **_kwargs):
+        raise RuntimeError("No stored OAuth accessToken")
+
+    monkeypatch.setattr(
+        firefox_smoke, "_find_matching_smoke_items", _raise_missing_token
+    )
+
+    after_save_fail = firefox_smoke._run_cleanup(
+        FakeDriver(),
+        fake_by,
+        fake_wait,
+        popup_handle="popup",
+        server="https://app.keepfor.me",
+        target_url="https://example.com/?keepfor_ff_smoke=abc",
+        signed_in=True,
+        deadline=9999999999.0,
+        secrets_to_redact=(),
+        save_failed=True,
+    )
+    assert after_save_fail["status"] == "PASS"
+    assert after_save_fail["reason"] == "No stored OAuth accessToken"
+    assert "leftover check error" not in after_save_fail["reason"]
+
+    without_save_fail = firefox_smoke._run_cleanup(
+        FakeDriver(),
+        fake_by,
+        fake_wait,
+        popup_handle="popup",
+        server="https://app.keepfor.me",
+        target_url="https://example.com/?keepfor_ff_smoke=abc",
+        signed_in=True,
+        deadline=9999999999.0,
+        secrets_to_redact=(),
+        save_failed=False,
+    )
+    assert without_save_fail["status"] == "PASS"
+    assert without_save_fail["reason"] == (
+        "leftover check error: No stored OAuth accessToken"
+    )
+
+    def _raise_http_error(*_args, **_kwargs):
+        raise RuntimeError("HTTP 500")
+
+    monkeypatch.setattr(firefox_smoke, "_find_matching_smoke_items", _raise_http_error)
+    other_error_after_save_fail = firefox_smoke._run_cleanup(
+        FakeDriver(),
+        fake_by,
+        fake_wait,
+        popup_handle="popup",
+        server="https://app.keepfor.me",
+        target_url="https://example.com/?keepfor_ff_smoke=abc",
+        signed_in=True,
+        deadline=9999999999.0,
+        secrets_to_redact=(),
+        save_failed=True,
+    )
+    assert other_error_after_save_fail["status"] == "PASS"
+    assert other_error_after_save_fail["reason"] == "leftover check error: HTTP 500"
