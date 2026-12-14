@@ -207,8 +207,12 @@ async function loadSidepanelHarness(
     }
   });
 
+  const createdTabs = [];
   globalThis.chrome = {
-    tabs: { query: async () => tabs },
+    tabs: {
+      query: async () => tabs,
+      create: (opts) => createdTabs.push(opts),
+    },
     permissions: {
       contains: async () => true,
       request: async () => true,
@@ -227,6 +231,7 @@ async function loadSidepanelHarness(
     doc,
     clock,
     localStore,
+    createdTabs,
     el: (id) => doc.getElementById(id),
   };
 }
@@ -894,6 +899,12 @@ test("sidepanel batch save and search handle -32001 without wiping auth or showi
   assert.strictEqual(s.localStore.kfmSignedOut, undefined);
   assert.strictEqual(s.localStore.kfmOfflineQueue, undefined);
   assert.strictEqual(s.el("tabs-err").querySelector(".msg-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  const tabsUpgrade = s.el("tabs-err").querySelector("a");
+  assert.ok(tabsUpgrade);
+  assert.strictEqual(tabsUpgrade.textContent, "Upgrade");
+  assert.strictEqual(tabsUpgrade.href, "https://app.keepfor.me/billing");
+  assert.strictEqual(tabsUpgrade.getAttribute("target"), "_blank");
+  assert.strictEqual(tabsUpgrade.getAttribute("rel"), "noopener noreferrer");
 
   s.el("s-q").value = "articles";
   await s.el("s-go").click();
@@ -907,4 +918,391 @@ test("sidepanel batch save and search handle -32001 without wiping auth or showi
   const searchErr = errBox.querySelector(".msg-text").textContent;
   assert.ok(searchErr.includes("permission to search"));
   assert.strictEqual(searchErr.includes("Signed out"), false);
+});
+
+test("popup normal Save and Retry with no initial draft store kfmPendingSave (autoSave: false) on plan_limit and insufficient_scope", async (t) => {
+  // 1. Normal Save click -> plan_limit with no pre-existing kfmPendingSave
+  const limitStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "valid-at",
+      user: "tester",
+    },
+  };
+  const hLimit = createPopupDomHarness({
+    localStore: limitStore,
+    tabs: [{ url: "https://example.com/initial", title: "Initial Title" }],
+    fetchImpl: async () => makeRpcErrorResponse({ code: -32001, message: "limit" }),
+  });
+  t.after(() => hLimit.clearTimers());
+
+  await hLimit.ready();
+  assert.strictEqual(limitStore.kfmPendingSave, undefined);
+  hLimit.el("url-input").value = "https://example.com/typed-url";
+  hLimit.el("title-input").value = "Typed Plan Limit Title";
+  hLimit.el("tags-input").value = "work, deep-read";
+
+  await hLimit.el("save-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(hLimit.el("status-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  assert.ok(limitStore.kfmPendingSave);
+  assert.strictEqual(limitStore.kfmPendingSave.url, "https://example.com/typed-url");
+  assert.strictEqual(limitStore.kfmPendingSave.title, "Typed Plan Limit Title");
+  assert.strictEqual(limitStore.kfmPendingSave.tags, "work, deep-read");
+  assert.strictEqual(limitStore.kfmPendingSave.autoSave, false);
+  assert.strictEqual(typeof limitStore.kfmPendingSave.createdAt, "number");
+  assert.match(limitStore.kfmPendingSave.attemptId, /^att_/);
+
+  // 2. Retry path -> plan_limit after an initial transient HTTP 500
+  let retryCalls = 0;
+  const retryStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "valid-at",
+      user: "tester",
+    },
+  };
+  const hRetry = createPopupDomHarness({
+    localStore: retryStore,
+    tabs: [{ url: "https://example.com/retry-page", title: "Tab Title" }],
+    fetchImpl: async () => {
+      retryCalls += 1;
+      if (retryCalls === 1) {
+        return { ok: false, status: 500, text: async () => "Server error" };
+      }
+      return makeRpcErrorResponse({ code: -32001, message: "limit" });
+    },
+  });
+  t.after(() => hRetry.clearTimers());
+
+  await hRetry.ready();
+  hRetry.el("title-input").value = "Retry Typed Title";
+  hRetry.el("tags-input").value = "retry, tag";
+  await hRetry.el("save-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(hRetry.el("retry-btn").style.display, "inline-flex");
+  assert.strictEqual(retryStore.kfmPendingSave, undefined);
+
+  await hRetry.el("retry-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(retryCalls, 2);
+  assert.strictEqual(hRetry.el("status-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  assert.ok(retryStore.kfmPendingSave);
+  assert.strictEqual(retryStore.kfmPendingSave.url, "https://example.com/retry-page");
+  assert.strictEqual(retryStore.kfmPendingSave.title, "Retry Typed Title");
+  assert.strictEqual(retryStore.kfmPendingSave.tags, "retry, tag");
+  assert.strictEqual(retryStore.kfmPendingSave.autoSave, false);
+
+  // 3. Normal Save click -> insufficient_scope with no pre-existing kfmPendingSave
+  const scopeStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "read-only-at",
+      user: "tester",
+    },
+  };
+  const hScope = createPopupDomHarness({
+    localStore: scopeStore,
+    tabs: [{ url: "https://example.com/scope-tab", title: "Scope Tab" }],
+    fetchImpl: async () =>
+      makeRpcErrorResponse({
+        code: -32001,
+        message: "insufficient_scope",
+        data: { type: "insufficient_scope", code: "insufficient_scope" },
+      }),
+  });
+  t.after(() => hScope.clearTimers());
+
+  await hScope.ready();
+  assert.strictEqual(scopeStore.kfmPendingSave, undefined);
+  hScope.el("url-input").value = "https://example.com/scope-typed";
+  hScope.el("title-input").value = "Scope Typed Title";
+  hScope.el("tags-input").value = "scope-tag";
+
+  await hScope.el("save-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(hScope.el("status-text").textContent, EXACT_INSUFFICIENT_SCOPE_MSG);
+  assert.ok(scopeStore.kfmPendingSave);
+  assert.strictEqual(scopeStore.kfmPendingSave.url, "https://example.com/scope-typed");
+  assert.strictEqual(scopeStore.kfmPendingSave.title, "Scope Typed Title");
+  assert.strictEqual(scopeStore.kfmPendingSave.tags, "scope-tag");
+  assert.strictEqual(scopeStore.kfmPendingSave.autoSave, false);
+});
+
+test("popup reopen restores fresh draft url, title, and tags over tab defaults regardless of callback order", async (t) => {
+  const draft = {
+    attemptId: "att_reopen",
+    createdAt: Date.now(),
+    url: "https://example.com/saved-article",
+    title: "My Draft Title",
+    tags: "research, important",
+    autoSave: false,
+  };
+  const billingTab = [{ url: "https://app.keepfor.me/billing", title: "Billing Tab" }];
+
+  // Order 1: tabs.query fires first, then storage.local.get fires after
+  const hTabFirst = createPopupDomHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+      kfmPendingSave: structuredClone(draft),
+    },
+    tabs: billingTab,
+  });
+  t.after(() => hTabFirst.clearTimers());
+
+  const origStorageGet = hTabFirst.sandbox.chrome.storage.local.get;
+  const deferredStorageGets = [];
+  hTabFirst.sandbox.chrome.storage.local.get = (keys, cb) => {
+    let resolveDeferred;
+    const p = new Promise((r) => {
+      resolveDeferred = r;
+    });
+    deferredStorageGets.push(() => origStorageGet(keys, (out) => {
+      cb?.(out);
+      resolveDeferred(out);
+    }));
+    return p;
+  };
+
+  await hTabFirst.ready();
+  // Tab defaults were applied before storage returned
+  assert.strictEqual(hTabFirst.el("url-input").value, "https://app.keepfor.me/billing");
+  assert.strictEqual(hTabFirst.el("title-input").value, "Billing Tab");
+
+  for (const run of deferredStorageGets) run();
+  await flushMicrotasks();
+
+  assert.strictEqual(hTabFirst.el("url-input").value, draft.url);
+  assert.strictEqual(hTabFirst.el("title-input").value, draft.title);
+  assert.strictEqual(hTabFirst.el("tags-input").value, draft.tags);
+
+  // Order 2: storage.local.get fires first, then tabs.query fires after (even on skippable tab)
+  const hStorageFirst = createPopupDomHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+      kfmPendingSave: structuredClone(draft),
+    },
+    tabs: [{ url: "chrome://newtab/", title: "New Tab" }],
+  });
+  t.after(() => hStorageFirst.clearTimers());
+
+  let runTabsCallback = null;
+  hStorageFirst.sandbox.chrome.tabs.query = (_q, cb) => {
+    runTabsCallback = () => cb([{ url: "chrome://newtab/", title: "New Tab" }]);
+  };
+
+  await hStorageFirst.ready();
+  assert.strictEqual(hStorageFirst.el("url-input").value, draft.url);
+  assert.strictEqual(hStorageFirst.el("title-input").value, draft.title);
+  assert.strictEqual(hStorageFirst.el("tags-input").value, draft.tags);
+
+  assert.ok(runTabsCallback);
+  runTabsCallback();
+  await flushMicrotasks();
+
+  assert.strictEqual(hStorageFirst.el("url-input").value, draft.url);
+  assert.strictEqual(hStorageFirst.el("title-input").value, draft.title);
+  assert.strictEqual(hStorageFirst.el("tags-input").value, draft.tags);
+  assert.strictEqual(hStorageFirst.el("save-btn").disabled, false);
+
+  // Control: when no fresh draft exists, active tab fills url and title as before
+  const hNoDraft = createPopupDomHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+    },
+    tabs: billingTab,
+  });
+  t.after(() => hNoDraft.clearTimers());
+  await hNoDraft.ready();
+  assert.strictEqual(hNoDraft.el("url-input").value, "https://app.keepfor.me/billing");
+  assert.strictEqual(hNoDraft.el("title-input").value, "Billing Tab");
+  assert.strictEqual(hNoDraft.el("tags-input").value, "");
+
+  // Control: fresh draft with autoSave: true still auto-saves with draft fields
+  let autoSavedUrl = "";
+  const hAuto = createPopupDomHarness({
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+      kfmPendingSave: {
+        ...draft,
+        autoSave: true,
+      },
+    },
+    tabs: billingTab,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      autoSavedUrl = body.params?.arguments?.url || "";
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify({ id: "item-auto", is_new: true }) }] },
+          }),
+      };
+    },
+  });
+  t.after(() => hAuto.clearTimers());
+  await hAuto.ready();
+  await flushMicrotasks(10);
+  assert.strictEqual(autoSavedUrl, draft.url);
+  assert.strictEqual(hAuto.el("status-text").textContent, "Saved");
+});
+
+test("sidepanel batch save and queue drain show dismissible Upgrade link on plan_limit and none on insufficient_scope", async (t) => {
+  // 1. Batch save plan_limit (Tabs + History) -> Upgrade link to custom server /billing, dismissible
+  const sBatch = await loadSidepanelHarness(t, {
+    tag: "sp_batch_upgrade",
+    isOnline: true,
+    tabs: [{ url: "https://example.com/b1", title: "Batch 1", favIconUrl: "" }],
+    localStore: {
+      kfmOAuth: {
+        server: "https://custom.keepfor.example/",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+    },
+    fetchImpl: async () => makeRpcErrorResponse({ code: -32001, message: "limit" }),
+  });
+
+  await sBatch.el("tabs-save").click();
+  await flushMicrotasks();
+
+  const tabsErr = sBatch.el("tabs-err");
+  assert.strictEqual(tabsErr.querySelector(".msg-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  const tabsUpgrade = tabsErr.querySelector("a");
+  assert.ok(tabsUpgrade);
+  assert.strictEqual(tabsUpgrade.textContent, "Upgrade");
+  assert.strictEqual(tabsUpgrade.href, "https://custom.keepfor.example/billing");
+  assert.strictEqual(tabsUpgrade.getAttribute("target"), "_blank");
+  assert.strictEqual(tabsUpgrade.getAttribute("rel"), "noopener noreferrer");
+
+  await tabsUpgrade.click();
+  assert.strictEqual(sBatch.createdTabs.length, 1);
+  assert.strictEqual(sBatch.createdTabs[0].url, "https://custom.keepfor.example/billing");
+
+  const tabsDismiss = tabsErr.querySelector('button[aria-label="Dismiss"]');
+  assert.ok(tabsDismiss);
+  await tabsDismiss.click();
+  assert.strictEqual(tabsErr.style.display, "none");
+  assert.strictEqual(tabsUpgrade.style.display, "none");
+  assert.strictEqual(tabsErr.querySelector("a"), null);
+
+  // History batch save also shows Upgrade link
+  sBatch.el("hist-list").innerHTML = `<label class="item"><input type="checkbox" checked></label>`;
+  const histInput = sBatch.el("hist-list").querySelector("input");
+  histInput.checked = true;
+  histInput._row = { url: "https://example.com/h1", title: "Hist 1" };
+  await sBatch.el("hist-save").click();
+  await flushMicrotasks();
+
+  const histErr = sBatch.el("hist-err");
+  assert.strictEqual(histErr.querySelector(".msg-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  const histUpgrade = histErr.querySelector("a");
+  assert.ok(histUpgrade);
+  assert.strictEqual(histUpgrade.textContent, "Upgrade");
+  assert.strictEqual(histUpgrade.href, "https://custom.keepfor.example/billing");
+
+  // 2. Offline queue drain plan_limit (onNonRetryableError) -> Upgrade link, dismissible
+  const sDrainLimit = await loadSidepanelHarness(t, {
+    tag: "sp_drain_upgrade",
+    isOnline: true,
+    tabs: [],
+    localStore: {
+      kfmOAuth: {
+        server: "https://custom.keepfor.example",
+        accessToken: "valid-at",
+        user: "tester",
+      },
+      kfmOfflineQueue: [
+        {
+          id: "q_sp_pl",
+          url: "https://example.com/queued-sp",
+          title: "Queued SP",
+          tags: [],
+          queuedAt: 1000,
+          attempts: 0,
+        },
+      ],
+    },
+    fetchImpl: async () => makeRpcErrorResponse({ code: -32001, message: "limit" }),
+  });
+  await flushMicrotasks(10);
+
+  const drainErr = sDrainLimit.el("tabs-err");
+  assert.strictEqual(drainErr.querySelector(".msg-text").textContent, EXACT_PLAN_LIMIT_MSG);
+  const drainUpgrade = drainErr.querySelector("a");
+  assert.ok(drainUpgrade);
+  assert.strictEqual(drainUpgrade.textContent, "Upgrade");
+  assert.strictEqual(drainUpgrade.href, "https://custom.keepfor.example/billing");
+  assert.strictEqual(drainUpgrade.getAttribute("target"), "_blank");
+  assert.strictEqual(drainUpgrade.getAttribute("rel"), "noopener noreferrer");
+
+  const drainDismiss = drainErr.querySelector('button[aria-label="Dismiss"]');
+  assert.ok(drainDismiss);
+  await drainDismiss.click();
+  assert.strictEqual(drainErr.style.display, "none");
+  assert.strictEqual(drainErr.querySelector("a"), null);
+
+  // 3. Batch save and queue drain insufficient_scope -> NO Upgrade link
+  const sScope = await loadSidepanelHarness(t, {
+    tag: "sp_scope_no_upgrade",
+    isOnline: true,
+    tabs: [{ url: "https://example.com/s1", title: "Scope 1", favIconUrl: "" }],
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        accessToken: "read-only-at",
+        user: "tester",
+      },
+      kfmOfflineQueue: [
+        {
+          id: "q_sp_sc",
+          url: "https://example.com/queued-scope",
+          title: "Queued Scope",
+          tags: [],
+          queuedAt: 1000,
+          attempts: 0,
+        },
+      ],
+    },
+    fetchImpl: async () =>
+      makeRpcErrorResponse({
+        code: -32001,
+        message: "insufficient_scope",
+        data: { type: "insufficient_scope", code: "insufficient_scope" },
+      }),
+  });
+  await flushMicrotasks(10);
+
+  assert.strictEqual(sScope.el("tabs-err").querySelector(".msg-text").textContent, EXACT_INSUFFICIENT_SCOPE_MSG);
+  assert.strictEqual(sScope.el("tabs-err").querySelector("a"), null);
+
+  await sScope.el("tabs-save").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(sScope.el("tabs-err").querySelector(".msg-text").textContent, EXACT_INSUFFICIENT_SCOPE_MSG);
+  assert.strictEqual(sScope.el("tabs-err").querySelector("a"), null);
 });
