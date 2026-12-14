@@ -51,6 +51,17 @@ Each step is reported as `PASS`, `FAIL`, or `SKIP`:
 
 Note: The click check in `scripts/amo_button_check.py` is reported as `INFO` and does not affect the exit code.
 
+## Plan limit
+
+The authenticated `qa+` smoke account (`KEEPFOR_FF_SMOKE_EMAIL`) must be active (not trial-expired or read-only). When an account cannot save because its trial ended, its plan is read-only, or it hit a daily call cap, `/api/mcp` refuses the save with JSON-RPC `-32001` (`limit`).
+
+On a failed `save` step, `scripts/firefox_smoke.py` reads the popup `#status` element's `data-error-kind` attribute and message text to report a specific reason (keeping `save` as `FAIL`, exit code `1`, `delete` as `SKIP`, and `cleanup` running without adding `leftover check error` noise if the stored OAuth token was cleared):
+
+- `save refused: plan limit or read-only account (-32001). Use an active (not trial-expired) qa+ account` (when `data-error-kind="plan_limit"` or text contains `"plan doesn't allow new saves"`)
+- `save refused: insufficient scope, sign in again to grant access (-32001)` (when `data-error-kind="insufficient_scope"` or text contains `"grant access"`)
+- `save failed with a sign-out message after sign-in; on builds before the plan-limit fix this is also what a plan-limit refusal (-32001) looks like, check the account plan (trial expired / read-only)` (when the popup displays `"Signed out, sign in again"` immediately after a successful `sign_in`)
+- `Save failed in popup: <text>` (for any other popup save error)
+
 ## Running Locally
 
 Install `selenium` in your Python environment, ensure Firefox and `geckodriver` are available (via `PATH` or `FIREFOX_BIN` / `GECKODRIVER_PATH`), and run from the repository root:
