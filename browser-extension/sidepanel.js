@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import { buildBillingUrl, clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
@@ -387,6 +387,88 @@ async function saveQueuedItem(item) {
   return saveOne(auth.server, auth.token, item.url, item.tags || []);
 }
 
+function clearSidepanelErrorKind(errEl) {
+  if (!errEl) return;
+  if (typeof errEl.removeAttribute === "function") {
+    errEl.removeAttribute("data-error-kind");
+  } else if (errEl.dataset) {
+    delete errEl.dataset.errorKind;
+  }
+}
+
+function hideSidepanelUpgradeLink(errEl) {
+  if (!errEl || typeof errEl.querySelector !== "function") return;
+  const link = errEl.querySelector(".upgrade-link");
+  if (link) {
+    link.href = "#";
+    if (link.style) link.style.display = "none";
+    link.remove?.();
+  }
+}
+
+function clearSidepanelError(errEl) {
+  clearSidepanelErrorKind(errEl);
+  hideSidepanelUpgradeLink(errEl);
+  clearMessage(errEl);
+}
+
+function renderSidepanelError(errEl, text, { errorKind = "", server = "" } = {}) {
+  if (!errEl) return;
+  hideSidepanelUpgradeLink(errEl);
+  if (text && (errorKind === "plan_limit" || errorKind === "insufficient_scope")) {
+    if (typeof errEl.setAttribute === "function") {
+      errEl.setAttribute("data-error-kind", errorKind);
+    } else if (errEl.dataset) {
+      errEl.dataset.errorKind = errorKind;
+    }
+  } else {
+    clearSidepanelErrorKind(errEl);
+  }
+  setMessage(errEl, text, {
+    className: "err",
+    dismissible: true,
+    onDismiss: () => {
+      clearSidepanelErrorKind(errEl);
+      hideSidepanelUpgradeLink(errEl);
+    },
+  });
+  if (
+    text &&
+    errorKind === "plan_limit" &&
+    typeof document !== "undefined" &&
+    typeof document.createElement === "function" &&
+    typeof errEl.appendChild === "function"
+  ) {
+    const billingHref = buildBillingUrl(server);
+    if (billingHref) {
+      const upgradeLink = document.createElement("a");
+      upgradeLink.href = billingHref;
+      upgradeLink.className = "status-link upgrade-link";
+      upgradeLink.setAttribute?.("target", "_blank");
+      upgradeLink.setAttribute?.("rel", "noopener noreferrer");
+      upgradeLink.target = "_blank";
+      upgradeLink.rel = "noopener noreferrer";
+      upgradeLink.textContent = "Upgrade";
+      upgradeLink.style.display = "inline-flex";
+      upgradeLink.addEventListener("click", (e) => {
+        const dest = buildBillingUrl(server);
+        if (!dest) return;
+        if (typeof chrome !== "undefined" && chrome.tabs?.create) {
+          e?.preventDefault?.();
+          chrome.tabs.create({ url: dest });
+        }
+      });
+      const dismissBtn =
+        typeof errEl.querySelector === "function" ? errEl.querySelector(".msg-dismiss") : null;
+      if (dismissBtn && typeof errEl.insertBefore === "function") {
+        errEl.insertBefore(upgradeLink, dismissBtn);
+      } else {
+        errEl.appendChild(upgradeLink);
+      }
+    }
+  }
+}
+
 const offlineQueue = createOfflineQueue({
   storage: () => globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local,
   isOnline: () => isOnlineStatus(),
@@ -401,10 +483,17 @@ const offlineQueue = createOfflineQueue({
   onAuthError: () => {
     clearAuthOnUnauthorized().catch(() => {});
   },
-  onNonRetryableError: (_err, _item, errMsg) => {
-    setMessage($("tabs-err"), errMsg, {
-      className: "err",
-      dismissible: true,
+  onNonRetryableError: async (err, _item, errMsg) => {
+    const isPlanLimit = isPlanLimitError(err);
+    const errorKind = isPlanLimit
+      ? "plan_limit"
+      : isInsufficientScopeError(err)
+        ? "insufficient_scope"
+        : "";
+    const auth = isPlanLimit ? await getAuth() : null;
+    renderSidepanelError($("tabs-err"), errMsg, {
+      errorKind,
+      server: auth?.server,
     });
   },
 });
@@ -438,7 +527,7 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
 
   if (!isOnlineStatus()) {
     await offlineQueue.enqueueMany(items);
-    clearMessage(errEl);
+    clearSidepanelError(errEl);
     if (progEl) {
       progEl.style.color = "";
       setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
@@ -447,7 +536,7 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
   }
 
   if (saveBtn) saveBtn.disabled = true;
-  clearMessage(errEl);
+  clearSidepanelError(errEl);
   setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
   const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
@@ -489,12 +578,12 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     for (const f of otherFails) {
       errLines.push(`${f.url}: ${f.error}`);
     }
-    setMessage(errEl, errLines.join("\n"), {
-      className: "err",
-      dismissible: true,
+    renderSidepanelError(errEl, errLines.join("\n"), {
+      errorKind: limitFail ? "plan_limit" : scopeFail ? "insufficient_scope" : "",
+      server: auth.server,
     });
   } else {
-    clearMessage(errEl);
+    clearSidepanelError(errEl);
   }
   markSaved(listId, savedUrls);
   updateSaveLabels();
@@ -676,10 +765,7 @@ if (typeof window !== "undefined" && (window.LanguageModel || window.ai?.canCrea
         tagsEl.value = out.split(/[,\n]/).map((t) => t.trim().toLowerCase()).filter(Boolean).slice(0, 8).join(", ");
       }
     } catch (e) {
-      setMessage($("tabs-err"), `On-device AI unavailable: ${e.message}`, {
-        className: "err",
-        dismissible: true,
-      });
+      renderSidepanelError($("tabs-err"), `On-device AI unavailable: ${e.message}`);
     }
   });
   $("tab-tabs")?.appendChild(b);
