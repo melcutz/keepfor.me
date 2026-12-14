@@ -21,14 +21,20 @@ without a browser or selenium installed.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +42,10 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urljoin, urlparse
 
 DEFAULT_SERVER = "https://app.keepfor.me"
+STAGING_SERVER = "https://staging.keepfor.me"
+STAGING_HOST = "staging.keepfor.me"
+CF_ACCESS_ID_HEADER = "CF-Access-Client-Id"
+CF_ACCESS_SECRET_HEADER = "CF-Access-Client-Secret"
 DEFAULT_TARGET_BASE = "https://example.com/"
 GECKO_ADDON_ID = "keepfor@keepfor.me"
 DEFAULT_OVERALL_TIMEOUT = 240
@@ -66,6 +76,8 @@ class SmokeConfig:
     server: str
     firefox_bin: str
     geckodriver_path: str
+    cf_access_client_id: str = ""
+    cf_access_client_secret: str = ""
 
 
 def normalize_server_url(server: str | None) -> str:
@@ -105,7 +117,204 @@ def load_config_from_env(env: Mapping[str, str] | None = None) -> SmokeConfig:
         server=normalize_server_url(source.get("KEEPFOR_FF_SMOKE_SERVER")),
         firefox_bin=(source.get("FIREFOX_BIN") or "").strip(),
         geckodriver_path=(source.get("GECKODRIVER_PATH") or "").strip(),
+        cf_access_client_id=(source.get("CF_ACCESS_CLIENT_ID") or "").strip(),
+        cf_access_client_secret=(source.get("CF_ACCESS_CLIENT_SECRET") or "").strip(),
     )
+
+
+def server_origin_pattern(server: str) -> str:
+    """Return the WebExtension match pattern for the server origin."""
+    parsed = urlparse(normalize_server_url(server))
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}/*"
+
+
+def is_staging_server(server: str) -> bool:
+    """Return True when the normalized server points to the staging host."""
+    parsed = urlparse(normalize_server_url(server))
+    return (parsed.hostname or "").lower() == STAGING_HOST
+
+
+def resolve_cf_access_config(
+    config: SmokeConfig, *, explicit_cf_access: bool = False
+) -> bool:
+    """Return whether Cloudflare Access proxy injection should run, or raise.
+
+    Default production (https://app.keepfor.me) runs without a proxy unless
+    --cf-access is passed explicitly. Staging or --cf-access requires both
+    CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET to be set.
+    """
+    norm_server = normalize_server_url(config.server)
+    is_default_prod = norm_server == DEFAULT_SERVER
+    has_id = bool((config.cf_access_client_id or "").strip())
+    has_secret = bool((config.cf_access_client_secret or "").strip())
+
+    if is_default_prod and not explicit_cf_access:
+        return False
+
+    needs_access = (
+        is_staging_server(norm_server) or explicit_cf_access or has_id or has_secret
+    )
+    if not needs_access:
+        return False
+
+    if not (has_id and has_secret):
+        raise ValueError(
+            "Cloudflare Access credentials required for this server: set both "
+            "CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET"
+        )
+    return True
+
+
+def _effective_port(parsed: Any) -> int | None:
+    if parsed.port is not None:
+        return int(parsed.port)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def should_inject_cf_access_headers(
+    request_host: str | None,
+    target_server: str,
+    *,
+    request_scheme: str | None = None,
+    request_port: int | None = None,
+) -> bool:
+    """Return True only when the request targets the protected server host."""
+    if not request_host:
+        return False
+    clean_req_host = request_host.strip().rstrip(".").lower()
+    if not clean_req_host:
+        return False
+
+    parsed_target = urlparse(normalize_server_url(target_server))
+    target_host = (parsed_target.hostname or "").strip().rstrip(".").lower()
+    if not target_host or clean_req_host != target_host:
+        return False
+
+    if request_scheme is not None:
+        if request_scheme.strip().lower() != parsed_target.scheme.lower():
+            return False
+
+    if request_port is not None:
+        expected_port = _effective_port(parsed_target)
+        if expected_port is not None and int(request_port) != expected_port:
+            return False
+
+    return True
+
+
+def add_host_permission_to_manifest(
+    manifest: Mapping[str, Any], server: str
+) -> tuple[dict[str, Any], str | None]:
+    """Return a manifest copy with custom server origin in host_permissions."""
+    cloned: dict[str, Any] = json.loads(json.dumps(manifest))
+    norm_server = normalize_server_url(server)
+    if norm_server == DEFAULT_SERVER:
+        return cloned, None
+
+    origin_pattern = server_origin_pattern(norm_server)
+    hosts = [str(h) for h in (cloned.get("host_permissions") or []) if h]
+    if origin_pattern not in hosts:
+        hosts.append(origin_pattern)
+    cloned["host_permissions"] = hosts
+    return cloned, origin_pattern
+
+
+def prepare_addon_for_server(
+    source_addon: Path, server: str, out_dir: Path
+) -> tuple[Path, str | None]:
+    """Prepare a temporary add-on copy with custom server host_permissions if needed."""
+    norm_server = normalize_server_url(server)
+    if norm_server == DEFAULT_SERVER:
+        return source_addon, None
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if source_addon.is_dir():
+        dest_dir = out_dir / f"{source_addon.name}-custom-host"
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        shutil.copytree(source_addon, dest_dir)
+        manifest_path = dest_dir / "manifest.json"
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        updated, added_origin = add_host_permission_to_manifest(
+            manifest_data, norm_server
+        )
+        manifest_path.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+        return dest_dir, added_origin
+
+    dest_suffix = source_addon.suffix or ".zip"
+    dest_zip = out_dir / f"{source_addon.stem}-custom-host{dest_suffix}"
+    added_origin: str | None = None
+    saw_manifest = False
+    with (
+        zipfile.ZipFile(source_addon, "r") as zin,
+        zipfile.ZipFile(
+            dest_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as zout,
+    ):
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "manifest.json":
+                saw_manifest = True
+                manifest_data = json.loads(data.decode("utf-8"))
+                updated, added_origin = add_host_permission_to_manifest(
+                    manifest_data, norm_server
+                )
+                data = json.dumps(updated, indent=2).encode("utf-8")
+            zout.writestr(info, data)
+    if not saw_manifest:
+        raise FileNotFoundError("Extension archive is missing manifest.json")
+    return dest_zip, added_origin
+
+
+def build_ca_policies_json(
+    ca_cert_path: Path, existing_policy: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build or merge a Firefox policies.json dict that installs ca_cert_path."""
+    doc: dict[str, Any] = (
+        json.loads(json.dumps(existing_policy)) if existing_policy else {}
+    )
+    policies = doc.setdefault("policies", {})
+    if not isinstance(policies, dict):
+        policies = {}
+        doc["policies"] = policies
+    certs = policies.setdefault("Certificates", {})
+    if not isinstance(certs, dict):
+        certs = {}
+        policies["Certificates"] = certs
+    install_list = [str(p) for p in (certs.get("Install") or []) if p]
+    cert_str = str(ca_cert_path)
+    if cert_str not in install_list:
+        install_list.append(cert_str)
+    certs["Install"] = install_list
+    return doc
+
+
+class CfAccessAddon:
+    """Mitmproxy addon injecting Cloudflare Access headers for the target host only."""
+
+    def __init__(self, target_server: str, client_id: str, client_secret: str) -> None:
+        self.target_server = normalize_server_url(target_server)
+        self.client_id = client_id
+        self.client_secret = client_secret
+
+    def request(self, flow: Any) -> None:
+        req = flow.request
+        req_host = getattr(req, "pretty_host", None) or getattr(req, "host", "")
+        req_scheme = getattr(req, "scheme", None)
+        req_port = getattr(req, "port", None)
+        if should_inject_cf_access_headers(
+            req_host,
+            self.target_server,
+            request_scheme=req_scheme,
+            request_port=req_port,
+        ):
+            req.headers[CF_ACCESS_ID_HEADER] = self.client_id
+            req.headers[CF_ACCESS_SECRET_HEADER] = self.client_secret
 
 
 def generate_nonce() -> str:
@@ -276,9 +485,209 @@ def format_report(
 def _build_geckodriver_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build geckodriver env with system access enabled and smoke secrets stripped."""
     source = os.environ if env is None else env
-    clean = {k: v for k, v in source.items() if not k.startswith("KEEPFOR_FF_SMOKE_")}
+    clean = {
+        k: v
+        for k, v in source.items()
+        if not k.startswith("KEEPFOR_FF_SMOKE_") and not k.startswith("CF_ACCESS_")
+    }
     clean["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
     return clean
+
+
+def _import_mitmproxy() -> tuple[Any, Any]:
+    try:
+        from mitmproxy import options as mitm_options
+        from mitmproxy.tools.dump import DumpMaster
+    except ImportError as exc:
+        raise RuntimeError(
+            "mitmproxy is required for Cloudflare Access proxy support; "
+            "install mitmproxy in the active Python environment"
+        ) from exc
+    return mitm_options, DumpMaster
+
+
+class _CfAccessProxy:
+    """In-process mitmproxy instance bound to 127.0.0.1 on an ephemeral port."""
+
+    def __init__(
+        self, *, target_server: str, client_id: str, client_secret: str, confdir: Path
+    ) -> None:
+        self._target_server = target_server
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._confdir = confdir
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._master: Any = None
+        self.port: int = 0
+        self.ca_cert_path: Path = confdir / "mitmproxy-ca-cert.pem"
+
+    def start(self, timeout: float = 10.0) -> None:
+        mitm_options, dump_master_cls = _import_mitmproxy()
+        self._confdir.mkdir(parents=True, exist_ok=True)
+        opts = mitm_options.Options(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            confdir=str(self._confdir),
+        )
+        addon = CfAccessAddon(self._target_server, self._client_id, self._client_secret)
+        ready = threading.Event()
+        errors: list[BaseException] = []
+
+        def _worker() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+
+            async def _run() -> None:
+                master = dump_master_cls(
+                    opts, loop=loop, with_termlog=False, with_dumper=False
+                )
+                master.addons.add(addon)
+                self._master = master
+                run_task = asyncio.create_task(master.run())
+                try:
+                    for _ in range(200):
+                        proxyserver = master.addons.get("proxyserver")
+                        addrs = proxyserver.listen_addrs() if proxyserver else ()
+                        if addrs and self.ca_cert_path.exists():
+                            self.port = int(addrs[0][1])
+                            ready.set()
+                            break
+                        if run_task.done():
+                            break
+                        await asyncio.sleep(0.05)
+                    await run_task
+                finally:
+                    ready.set()
+
+            try:
+                loop.run_until_complete(_run())
+            except BaseException as exc:  # pragma: no cover - defensive cleanup
+                errors.append(exc)
+                ready.set()
+            finally:
+                loop.close()
+
+        self._thread = threading.Thread(
+            target=_worker, name="keepfor-cf-access-proxy", daemon=True
+        )
+        self._thread.start()
+        if not ready.wait(timeout=timeout):
+            self.stop()
+            raise TimeoutError("Timed out waiting for local mitmproxy to start")
+        if errors:
+            self.stop()
+            raise RuntimeError(f"Local mitmproxy failed: {errors[0]}") from errors[0]
+        if not self.port or not self.ca_cert_path.exists():
+            self.stop()
+            raise RuntimeError("Local mitmproxy started without port or CA certificate")
+
+    def stop(self) -> None:
+        if self._loop is not None and self._master is not None:
+            try:
+                if not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(self._master.shutdown)
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+def _configure_firefox_proxy(options: Any, port: int) -> None:
+    options.set_preference("network.proxy.type", 1)
+    options.set_preference("network.proxy.http", "127.0.0.1")
+    options.set_preference("network.proxy.http_port", port)
+    options.set_preference("network.proxy.ssl", "127.0.0.1")
+    options.set_preference("network.proxy.ssl_port", port)
+    options.set_preference("network.proxy.no_proxies_on", "")
+    options.set_preference("network.http.http3.enable", False)
+
+
+def _resolve_firefox_binary(configured_bin: str) -> str:
+    if configured_bin:
+        return configured_bin
+    return shutil.which("firefox") or ""
+
+
+def _configure_ca_trust(
+    ca_cert_path: Path,
+    *,
+    tmp_dir: Path,
+    options: Any,
+    firefox_bin: str,
+) -> Callable[[], None]:
+    """Trust mitmproxy CA in Firefox via certutil or enterprise policies.json."""
+    certutil_bin = shutil.which("certutil")
+    if certutil_bin:
+        profile_dir = tmp_dir / "firefox-profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [certutil_bin, "-N", "-d", f"sql:{profile_dir}", "--empty-password"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                certutil_bin,
+                "-A",
+                "-n",
+                "mitmproxy",
+                "-t",
+                "C,,",
+                "-i",
+                str(ca_cert_path),
+                "-d",
+                f"sql:{profile_dir}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        options.add_argument("-profile")
+        options.add_argument(str(profile_dir))
+        return lambda: None
+
+    resolved_bin = _resolve_firefox_binary(firefox_bin)
+    if not resolved_bin:
+        raise RuntimeError(
+            "certutil (libnss3-tools) is not installed and Firefox binary could not "
+            "be located for enterprise policy CA installation"
+        )
+    ff_dir = Path(resolved_bin).resolve().parent
+    if str(ff_dir).startswith("/etc/"):
+        raise RuntimeError("Refusing to write enterprise policy under /etc")
+    dist_dir = ff_dir / "distribution"
+    check_dir = dist_dir if dist_dir.exists() else ff_dir
+    if not os.access(check_dir, os.W_OK):
+        raise RuntimeError(
+            f"certutil (libnss3-tools) is not installed and Firefox distribution "
+            f"directory is not writable: {dist_dir}"
+        )
+
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    policies_path = dist_dir / "policies.json"
+    backup_bytes: bytes | None = None
+    existing_policy: Mapping[str, Any] | None = None
+    if policies_path.exists():
+        backup_bytes = policies_path.read_bytes()
+        existing_policy = json.loads(backup_bytes.decode("utf-8"))
+
+    merged = build_ca_policies_json(ca_cert_path, existing_policy=existing_policy)
+    policies_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+
+    def _restore_policies() -> None:
+        try:
+            if backup_bytes is not None:
+                policies_path.write_bytes(backup_bytes)
+            elif policies_path.exists():
+                policies_path.unlink()
+        except Exception:
+            pass
+
+    return _restore_policies
 
 
 def _install_temp_addon(driver: Any, addon_path: Path) -> str:
@@ -455,9 +864,31 @@ def _click_consent_if_present(driver: Any, by_cls: Any) -> bool:
     return False
 
 
-def _set_custom_server_in_popup(driver: Any, server: str) -> None:
+def _set_custom_server_in_popup(
+    driver: Any,
+    server: str,
+    *,
+    by_cls: Any = None,
+    wait_cls: Any = None,
+    timeout: float = 10.0,
+) -> None:
     if normalize_server_url(server) == DEFAULT_SERVER:
         return
+    if by_cls is not None and wait_cls is not None and hasattr(driver, "find_elements"):
+        links = driver.find_elements(by_cls.ID, "signin-self-hosted")
+        if links and links[0].is_displayed():
+            links[0].click()
+            wait_cls(driver, timeout).until(
+                lambda d: d.find_element(by_cls.ID, "worker-url").is_displayed()
+            )
+            worker_input = driver.find_element(by_cls.ID, "worker-url")
+            worker_input.clear()
+            worker_input.send_keys(server)
+            driver.find_element(by_cls.ID, "config-oauth-link").click()
+            wait_cls(driver, timeout).until(
+                lambda d: d.find_element(by_cls.ID, "signin-btn").is_displayed()
+            )
+            return
     driver.execute_script(
         """
         const workerInput = document.getElementById("worker-url");
@@ -478,9 +909,19 @@ def run_smoke(
     addon_path: Path | None = None,
     headless: bool = True,
     overall_timeout: int = DEFAULT_OVERALL_TIMEOUT,
+    cf_access: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run the Firefox extension smoke suite and return (exit_code, report)."""
-    secrets_to_redact = [s for s in (config.password, config.email) if s]
+    secrets_to_redact = [
+        s
+        for s in (
+            config.password,
+            config.email,
+            config.cf_access_client_id,
+            config.cf_access_client_secret,
+        )
+        if s
+    ]
 
     # Safety guard: refuse if an email is configured without 'qa+' in local part.
     if config.email and not is_qa_email(config.email):
@@ -499,11 +940,28 @@ def run_smoke(
         )
         return EXIT_GUARD_REFUSED, report
 
+    try:
+        use_cf_access = resolve_cf_access_config(config, explicit_cf_access=cf_access)
+    except ValueError as exc:
+        steps = [
+            _step_entry(
+                "install",
+                "FAIL",
+                sanitize_reason(str(exc), secrets_to_redact),
+                time.monotonic(),
+            )
+        ]
+        _skip_remaining(steps, 1, "Skipped after Cloudflare Access configuration error")
+        report = format_report(steps, server=config.server, headless=headless)
+        return compute_exit_code(steps), report
+
     webdriver, options_cls, service_cls, by_cls, wait_cls = _import_selenium()
     deadline = time.monotonic() + overall_timeout
     steps: list[dict[str, Any]] = []
     pinned_uuid = str(uuid.uuid4())
     driver = None
+    proxy: _CfAccessProxy | None = None
+    ca_cleanup: Callable[[], None] | None = None
     popup_handle: str | None = None
     auth_handle: str | None = None
     target_url: str | None = None
@@ -526,6 +984,10 @@ def run_smoke(
                         f"Extension package not found: {resolved_addon}"
                     )
 
+                install_addon_path, added_origin = prepare_addon_for_server(
+                    resolved_addon, config.server, tmp_dir
+                )
+
                 options = options_cls()
                 if headless:
                     options.add_argument("-headless")
@@ -537,6 +999,22 @@ def run_smoke(
                 )
                 options.set_preference("browser.tabs.warnOnClose", False)
 
+                if use_cf_access:
+                    proxy = _CfAccessProxy(
+                        target_server=config.server,
+                        client_id=config.cf_access_client_id,
+                        client_secret=config.cf_access_client_secret,
+                        confdir=tmp_dir / "mitmproxy",
+                    )
+                    proxy.start()
+                    _configure_firefox_proxy(options, proxy.port)
+                    ca_cleanup = _configure_ca_trust(
+                        proxy.ca_cert_path,
+                        tmp_dir=tmp_dir,
+                        options=options,
+                        firefox_bin=config.firefox_bin,
+                    )
+
                 service_env = _build_geckodriver_env()
                 service = (
                     service_cls(
@@ -547,14 +1025,21 @@ def run_smoke(
                 )
                 driver = webdriver.Firefox(options=options, service=service)
                 driver.set_page_load_timeout(45)
-                installed_id = _install_temp_addon(driver, resolved_addon)
+                installed_id = _install_temp_addon(driver, install_addon_path)
                 if not installed_id:
                     raise RuntimeError("install_addon returned empty add-on ID")
+                install_reason = f"Installed temporary add-on ({installed_id})"
+                if added_origin:
+                    install_reason += (
+                        f"; added host_permissions for {added_origin} in temp copy"
+                    )
+                if use_cf_access:
+                    install_reason += "; enabled local Cloudflare Access header proxy"
                 steps.append(
                     _step_entry(
                         "install",
                         "PASS",
-                        f"Installed temporary add-on ({installed_id})",
+                        install_reason,
                         t0,
                     )
                 )
@@ -612,12 +1097,32 @@ def run_smoke(
             # Step 3: oauth_start
             t0 = time.monotonic()
             try:
-                _set_custom_server_in_popup(driver, config.server)
+                _set_custom_server_in_popup(
+                    driver,
+                    config.server,
+                    by_cls=by_cls,
+                    wait_cls=wait_cls,
+                    timeout=_remaining_timeout(deadline),
+                )
                 before_handles = list(driver.window_handles)
                 driver.find_element(by_cls.ID, "signin-btn").click()
 
+                def _auth_window_or_error(d: Any) -> bool:
+                    if len(d.window_handles) > len(before_handles):
+                        return True
+                    if hasattr(d, "find_elements"):
+                        status_els = d.find_elements(by_cls.ID, "signin-status")
+                        if status_els:
+                            cls = (status_els[0].get_attribute("class") or "").split()
+                            if "error" in cls and status_els[0].is_displayed():
+                                txt = status_els[0].text.strip()
+                                raise RuntimeError(
+                                    f"Sign-in failed before OAuth redirect: {txt}"
+                                )
+                    return False
+
                 wait_cls(driver, _remaining_timeout(deadline)).until(
-                    lambda d: len(d.window_handles) > len(before_handles)
+                    _auth_window_or_error
                 )
                 new_handles = [
                     h for h in driver.window_handles if h not in before_handles
@@ -952,6 +1457,16 @@ def run_smoke(
                     driver.quit()
                 except Exception:
                     pass
+            if ca_cleanup is not None:
+                try:
+                    ca_cleanup()
+                except Exception:
+                    pass
+            if proxy is not None:
+                try:
+                    proxy.stop()
+                except Exception:
+                    pass
 
     report = format_report(steps, server=config.server, headless=headless)
     return compute_exit_code(steps), report
@@ -1065,6 +1580,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_OVERALL_TIMEOUT,
         help=f"Overall timeout in seconds (default: {DEFAULT_OVERALL_TIMEOUT})",
     )
+    parser.add_argument(
+        "--cf-access",
+        action="store_true",
+        default=False,
+        help=(
+            "Force local mitmproxy Cloudflare Access header injection "
+            "(uses CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1079,6 +1603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         addon_path=addon_path,
         headless=bool(args.headless),
         overall_timeout=max(30, int(args.timeout)),
+        cf_access=bool(args.cf_access),
     )
 
     if args.json_path:
