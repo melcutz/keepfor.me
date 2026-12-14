@@ -3,6 +3,11 @@ name: Firefox Extension Smoke
 
 on:
   workflow_dispatch:
+  pull_request:
+    types: [synchronize]
+    branches: [main]
+    paths:
+      - '.github/workflows/firefox-smoke.yml'
 
 permissions:
   contents: read
