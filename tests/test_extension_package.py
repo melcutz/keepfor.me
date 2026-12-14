@@ -45,8 +45,8 @@ def test_build_script_reproducibility():
             text=True,
             check=True,
         )
-        assert "Built keepfor-chrome-0.3.0.zip" in res1.stdout
-        assert "Built keepfor-firefox-0.3.0.zip" in res1.stdout
+        assert "Built keepfor-chrome-0.3.1.zip" in res1.stdout
+        assert "Built keepfor-firefox-0.3.1.zip" in res1.stdout
 
         res2 = subprocess.run(
             [sys.executable, str(BUILD_SCRIPT), "--out", td2],
@@ -54,15 +54,15 @@ def test_build_script_reproducibility():
             text=True,
             check=True,
         )
-        assert "Built keepfor-chrome-0.3.0.zip" in res2.stdout
-        assert "Built keepfor-firefox-0.3.0.zip" in res2.stdout
+        assert "Built keepfor-chrome-0.3.1.zip" in res2.stdout
+        assert "Built keepfor-firefox-0.3.1.zip" in res2.stdout
 
-        chrome_hash1 = sha256_file(Path(td1) / "keepfor-chrome-0.3.0.zip")
-        chrome_hash2 = sha256_file(Path(td2) / "keepfor-chrome-0.3.0.zip")
+        chrome_hash1 = sha256_file(Path(td1) / "keepfor-chrome-0.3.1.zip")
+        chrome_hash2 = sha256_file(Path(td2) / "keepfor-chrome-0.3.1.zip")
         assert chrome_hash1 == chrome_hash2, "Chrome zip is not reproducible"
 
-        firefox_hash1 = sha256_file(Path(td1) / "keepfor-firefox-0.3.0.zip")
-        firefox_hash2 = sha256_file(Path(td2) / "keepfor-firefox-0.3.0.zip")
+        firefox_hash1 = sha256_file(Path(td1) / "keepfor-firefox-0.3.1.zip")
+        firefox_hash2 = sha256_file(Path(td2) / "keepfor-firefox-0.3.1.zip")
         assert firefox_hash1 == firefox_hash2, "Firefox zip is not reproducible"
 
 
@@ -83,17 +83,17 @@ def test_chrome_store_package_matches_default_without_key():
             text=True,
             check=True,
         )
-        assert "Built keepfor-chrome-store-0.3.0.zip" in res1.stdout
-        assert "Built keepfor-firefox-0.3.0.zip" in res1.stdout
+        assert "Built keepfor-chrome-store-0.3.1.zip" in res1.stdout
+        assert "Built keepfor-firefox-0.3.1.zip" in res1.stdout
 
         subprocess.run(
             [sys.executable, str(BUILD_SCRIPT), "--store", "--out", td_store2],
             check=True,
         )
 
-        default_chrome_zip = Path(td_default) / "keepfor-chrome-0.3.0.zip"
-        store_chrome_zip1 = Path(td_store1) / "keepfor-chrome-store-0.3.0.zip"
-        store_chrome_zip2 = Path(td_store2) / "keepfor-chrome-store-0.3.0.zip"
+        default_chrome_zip = Path(td_default) / "keepfor-chrome-0.3.1.zip"
+        store_chrome_zip1 = Path(td_store1) / "keepfor-chrome-store-0.3.1.zip"
+        store_chrome_zip2 = Path(td_store2) / "keepfor-chrome-store-0.3.1.zip"
 
         assert default_chrome_zip.exists()
         assert store_chrome_zip1.exists()
@@ -103,8 +103,8 @@ def test_chrome_store_package_matches_default_without_key():
         )
 
         # Firefox zip must be unaffected in store mode
-        default_fx_zip = Path(td_default) / "keepfor-firefox-0.3.0.zip"
-        store_fx_zip = Path(td_store1) / "keepfor-firefox-0.3.0.zip"
+        default_fx_zip = Path(td_default) / "keepfor-firefox-0.3.1.zip"
+        store_fx_zip = Path(td_store1) / "keepfor-firefox-0.3.1.zip"
         assert sha256_file(default_fx_zip) == sha256_file(store_fx_zip)
 
         with (
@@ -176,8 +176,8 @@ def test_chrome_store_build_succeeds_without_public_key_file():
             check=True,
         )
 
-        store_zip = out_store / "keepfor-chrome-store-0.3.0.zip"
-        fx_zip = out_store / "keepfor-firefox-0.3.0.zip"
+        store_zip = out_store / "keepfor-chrome-store-0.3.1.zip"
+        fx_zip = out_store / "keepfor-firefox-0.3.1.zip"
         assert store_zip.exists()
         assert fx_zip.exists()
 
@@ -193,7 +193,7 @@ def test_chrome_package_manifest_and_contents():
             [sys.executable, str(BUILD_SCRIPT), "--out", td],
             check=True,
         )
-        chrome_zip = Path(td) / "keepfor-chrome-0.3.0.zip"
+        chrome_zip = Path(td) / "keepfor-chrome-0.3.1.zip"
 
         with zipfile.ZipFile(chrome_zip, "r") as zf:
             names = zf.namelist()
@@ -214,7 +214,7 @@ def test_chrome_package_manifest_and_contents():
             manifest = json.loads(manifest_bytes.decode("utf-8"))
 
             assert manifest.get("manifest_version") == 3
-            assert manifest.get("version") == "0.3.0"
+            assert manifest.get("version") == "0.3.1"
             assert manifest.get("homepage_url") == "https://keepfor.me"
             assert "key" in manifest
             assert manifest["key"].startswith(
@@ -252,14 +252,14 @@ def test_firefox_package_manifest_and_contents():
             [sys.executable, str(BUILD_SCRIPT), "--out", td],
             check=True,
         )
-        firefox_zip = Path(td) / "keepfor-firefox-0.3.0.zip"
+        firefox_zip = Path(td) / "keepfor-firefox-0.3.1.zip"
 
         with zipfile.ZipFile(firefox_zip, "r") as zf:
             manifest_bytes = zf.read("manifest.json")
             manifest = json.loads(manifest_bytes.decode("utf-8"))
 
             assert manifest.get("manifest_version") == 3
-            assert manifest.get("version") == "0.3.0"
+            assert manifest.get("version") == "0.3.1"
 
             gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
             assert gecko.get("id") == "keepfor@keepfor.me"
@@ -286,7 +286,7 @@ def test_packaged_js_security_and_safe_apis():
             [sys.executable, str(BUILD_SCRIPT), "--out", td],
             check=True,
         )
-        for zip_name in ["keepfor-chrome-0.3.0.zip", "keepfor-firefox-0.3.0.zip"]:
+        for zip_name in ["keepfor-chrome-0.3.1.zip", "keepfor-firefox-0.3.1.zip"]:
             with zipfile.ZipFile(Path(td) / zip_name, "r") as zf:
                 for name in zf.namelist():
                     if not name.endswith(".js"):
