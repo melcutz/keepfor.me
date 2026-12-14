@@ -21,6 +21,39 @@ export function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
 }
 
+export function toSafeServerUrl(server) {
+  const trimmed = normBase(server);
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    const normalized = new URL(`${parsed.origin}${basePath}`);
+    if (normalized.protocol !== "http:" && normalized.protocol !== "https:") {
+      return "";
+    }
+    return normalized.pathname === "/" ? normalized.origin : normalized.href;
+  } catch {
+    return "";
+  }
+}
+
+export function buildBillingUrl(server) {
+  const base = toSafeServerUrl(server || DEFAULT_SERVER);
+  if (!base) return "";
+  try {
+    const billingUrl = new URL(`${base}/billing`);
+    if (billingUrl.protocol !== "http:" && billingUrl.protocol !== "https:") {
+      return "";
+    }
+    return billingUrl.href;
+  } catch {
+    return "";
+  }
+}
+
 function base64UrlEncode(buffer) {
   const bytes = new Uint8Array(buffer);
   let binary = "";

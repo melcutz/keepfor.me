@@ -2,10 +2,14 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import {
+  DEFAULT_SERVER,
   SIGNED_OUT_KEY,
+  buildBillingUrl,
   clearAuthOnUnauthorized,
   clearSignedOutState,
+  normBase,
   saveViaMcp,
+  toSafeServerUrl,
 } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
@@ -26,31 +30,6 @@ import {
   storageRemove,
 } from "./lib/offline-queue.js";
 
-const DEFAULT_SERVER = "https://app.keepfor.me";
-
-function normBase(u) {
-  return (u || "").trim().replace(/\/+$/, "");
-}
-
-function toSafeServerUrl(server) {
-  const trimmed = normBase(server);
-  if (!trimmed) return "";
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "";
-    }
-    const basePath = parsed.pathname.replace(/\/+$/, "");
-    const normalized = new URL(`${parsed.origin}${basePath}`);
-    if (normalized.protocol !== "http:" && normalized.protocol !== "https:") {
-      return "";
-    }
-    return normalized.pathname === "/" ? normalized.origin : normalized.href;
-  } catch {
-    return "";
-  }
-}
-
 function buildItemUrl(server, itemId) {
   const base = toSafeServerUrl(server);
   if (!base) return "";
@@ -62,20 +41,6 @@ function buildItemUrl(server, itemId) {
       return "";
     }
     return itemUrl.href;
-  } catch {
-    return "";
-  }
-}
-
-function buildBillingUrl(server) {
-  const base = toSafeServerUrl(server || DEFAULT_SERVER);
-  if (!base) return "";
-  try {
-    const billingUrl = new URL(`${base}/billing`);
-    if (billingUrl.protocol !== "http:" && billingUrl.protocol !== "https:") {
-      return "";
-    }
-    return billingUrl.href;
   } catch {
     return "";
   }
@@ -196,6 +161,8 @@ document.addEventListener("DOMContentLoaded", () => {
   let lastSavedItemId = "";
   let inFlightSave = null;
   let hasSavedInSession = false;
+  let appliedDraft = null;
+  let skippableTabStatusShown = false;
   const inFlightSavesByUrl = new Map();
   const completedSavesByKey = new Map();
 
@@ -561,13 +528,44 @@ document.addEventListener("DOMContentLoaded", () => {
     configView?.classList.add("active");
   }
 
+  function applyFreshDraft(draft) {
+    if (!draft || !isDraftFresh(draft)) return false;
+    appliedDraft = draft;
+    if (draft.attemptId) {
+      activeAttemptId = draft.attemptId;
+    }
+    if (typeof draft.url === "string" && draft.url && urlInput) {
+      urlInput.value = draft.url;
+      if (!isSkippableUrl(draft.url)) {
+        if (saveBtn) saveBtn.disabled = false;
+        if (skippableTabStatusShown) {
+          skippableTabStatusShown = false;
+          clearStatus();
+        }
+      }
+    }
+    if (typeof draft.title === "string" && titleInput) {
+      titleInput.value = draft.title;
+    }
+    if (typeof draft.tags === "string" && tagsInput) {
+      tagsInput.value = draft.tags;
+    } else if (Array.isArray(draft.tags) && tagsInput) {
+      tagsInput.value = draft.tags.join(", ");
+    }
+    return true;
+  }
+
   chrome.tabs?.query({ active: true, currentWindow: true }, (tabs) => {
     if (tabs && tabs[0]) {
       const tabUrl = tabs[0].url || "";
-      if (urlInput) urlInput.value = tabUrl;
-      if (titleInput) titleInput.value = tabs[0].title || "";
-      if (isSkippableUrl(tabUrl)) {
+      const hasDraftUrl = Boolean(appliedDraft?.url);
+      const hasDraftTitle = typeof appliedDraft?.title === "string";
+      if (urlInput && !hasDraftUrl) urlInput.value = tabUrl;
+      if (titleInput && !hasDraftTitle) titleInput.value = tabs[0].title || "";
+      const effectiveUrl = hasDraftUrl ? appliedDraft.url : tabUrl;
+      if (isSkippableUrl(effectiveUrl)) {
         if (saveBtn) saveBtn.disabled = true;
+        skippableTabStatusShown = !hasDraftUrl;
         hideStatusExtras();
         setStatus("Cannot save this browser page", {
           className: "status error",
@@ -579,14 +577,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
     const draft = res?.kfmPendingSave;
-    if (draft) {
-      if (isDraftFresh(draft)) {
-        if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
-        if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
-        if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
-      } else {
-        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-      }
+    if (draft && !applyFreshDraft(draft)) {
+      chrome.storage?.local?.remove?.(["kfmPendingSave"]);
     }
   });
 
@@ -650,9 +642,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  async function showSaveError(err, { restoreDraft = false, url = "" } = {}) {
+  async function showSaveError(err, { url = "" } = {}) {
     if (isPlanLimitError(err)) {
-      if (restoreDraft && url) {
+      if (url) {
         savePendingDraftInactive(url);
       }
       hideStatusExtras();
@@ -665,7 +657,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     if (isInsufficientScopeError(err)) {
-      if (restoreDraft && url) {
+      if (url) {
         savePendingDraftInactive(url);
       }
       hideStatusExtras();
@@ -748,14 +740,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const draft = localRes?.kfmPendingSave;
-      if (draft && isDraftFresh(draft)) {
-        if (draft.attemptId) {
-          activeAttemptId = draft.attemptId;
-        }
-        if (draft.url && urlInput && !urlInput.value) urlInput.value = draft.url;
-        if (draft.tags && tagsInput && !tagsInput.value) tagsInput.value = draft.tags;
-        if (draft.title && titleInput && !titleInput.value) titleInput.value = draft.title;
-      } else if (draft) {
+      if (draft && !applyFreshDraft(draft)) {
         chrome.storage?.local?.remove?.(["kfmPendingSave"]);
       }
 
@@ -1165,7 +1150,7 @@ document.addEventListener("DOMContentLoaded", () => {
           isInsufficientScopeError(err) ||
           isAuthError(err)
         ) {
-          await showSaveError(err, { restoreDraft: clearPendingFirst, url: rawUrl });
+          await showSaveError(err, { url: rawUrl });
         } else if (isNetworkError(err, { isOnline: isOnline() })) {
           const browserOnline = isOnline();
           queueNoticeDismissed = false;
