@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
@@ -19,9 +20,11 @@ import pytest
 from scripts import amo_button_check, firefox_smoke
 
 
-def test_modules_import_without_selenium(monkeypatch):
+def test_modules_import_without_selenium_or_mitmproxy(monkeypatch):
     monkeypatch.setitem(sys.modules, "selenium", None)
+    monkeypatch.setitem(sys.modules, "mitmproxy", None)
     assert hasattr(firefox_smoke, "run_smoke")
+    assert hasattr(firefox_smoke, "CfAccessAddon")
     assert hasattr(amo_button_check, "run_amo_check")
 
 
@@ -476,3 +479,492 @@ def test_amo_helpers_mode_classification_and_exit_code():
     assert report["exit_code"] == 0
     assert report["button_check"]["status"] == "PASS"
     assert report["click_test"]["status"] == "INFO"
+
+
+@pytest.mark.parametrize(
+    ("req_host", "req_scheme", "req_port", "target_server", "expected"),
+    [
+        ("staging.keepfor.me", None, None, "https://staging.keepfor.me", True),
+        ("STAGING.KEEPFOR.ME.", "https", 443, "https://staging.keepfor.me", True),
+        ("app.keepfor.me", "https", 443, "https://staging.keepfor.me", False),
+        ("example.com", "https", 443, "https://staging.keepfor.me", False),
+        ("addons.mozilla.org", "https", 443, "https://staging.keepfor.me", False),
+        ("evil-staging.keepfor.me", "https", 443, "https://staging.keepfor.me", False),
+        ("a.staging.keepfor.me", "https", 443, "https://staging.keepfor.me", False),
+        ("keepfor.me", "https", 443, "https://staging.keepfor.me", False),
+        ("staging.keepfor.me", "http", 80, "https://staging.keepfor.me", False),
+        ("staging.keepfor.me", "https", 8443, "https://staging.keepfor.me", False),
+        ("localhost", "http", 8787, "http://localhost:8787/sub", True),
+        ("localhost", "http", 8788, "http://localhost:8787/sub", False),
+        ("", None, None, "https://staging.keepfor.me", False),
+        (None, None, None, "https://staging.keepfor.me", False),
+    ],
+)
+def test_should_inject_cf_access_headers_host_matching(
+    req_host, req_scheme, req_port, target_server, expected
+):
+    assert (
+        firefox_smoke.should_inject_cf_access_headers(
+            req_host,
+            target_server,
+            request_scheme=req_scheme,
+            request_port=req_port,
+        )
+        is expected
+    )
+
+
+def test_cf_access_addon_injects_only_for_target_host(monkeypatch):
+    monkeypatch.setitem(sys.modules, "mitmproxy", None)
+    addon = firefox_smoke.CfAccessAddon(
+        "https://staging.keepfor.me", "access-id-val", "access-secret-val"
+    )
+
+    staging_flow = SimpleNamespace(
+        request=SimpleNamespace(
+            pretty_host="staging.keepfor.me",
+            host="staging.keepfor.me",
+            scheme="https",
+            port=443,
+            headers={},
+        )
+    )
+    addon.request(staging_flow)
+    assert staging_flow.request.headers == {
+        "CF-Access-Client-Id": "access-id-val",
+        "CF-Access-Client-Secret": "access-secret-val",
+    }
+
+    for other_host in ("app.keepfor.me", "example.com", "evil-staging.keepfor.me"):
+        other_flow = SimpleNamespace(
+            request=SimpleNamespace(
+                pretty_host=other_host,
+                host=other_host,
+                scheme="https",
+                port=443,
+                headers={"User-Agent": "Firefox"},
+            )
+        )
+        addon.request(other_flow)
+        assert other_flow.request.headers == {"User-Agent": "Firefox"}
+
+
+def test_resolve_cf_access_config_and_early_failure():
+    # Default prod stays proxy-free even if Access env vars are present
+    prod_cfg = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://app.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+        cf_access_client_id="id1",
+        cf_access_client_secret="sec1",
+    )
+    assert firefox_smoke.resolve_cf_access_config(prod_cfg) is False
+
+    # Explicit --cf-access on prod without creds fails early
+    prod_missing = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://app.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+    )
+    with pytest.raises(ValueError, match="CF_ACCESS_CLIENT_ID"):
+        firefox_smoke.resolve_cf_access_config(prod_missing, explicit_cf_access=True)
+
+    # Staging without both Access vars fails early
+    for cid, csec in (("", ""), ("id1", ""), ("", "sec1")):
+        staging_missing = firefox_smoke.SmokeConfig(
+            email="",
+            password="",
+            server="https://staging.keepfor.me",
+            firefox_bin="",
+            geckodriver_path="",
+            cf_access_client_id=cid,
+            cf_access_client_secret=csec,
+        )
+        with pytest.raises(ValueError, match="CF_ACCESS_CLIENT_ID"):
+            firefox_smoke.resolve_cf_access_config(staging_missing)
+
+    # Staging with both Access vars succeeds
+    staging_ok = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://staging.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+        cf_access_client_id="id1",
+        cf_access_client_secret="sec1",
+    )
+    assert firefox_smoke.resolve_cf_access_config(staging_ok) is True
+
+    # Unprotected custom server without Access env runs without proxy
+    local_cfg = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="http://localhost:8787",
+        firefox_bin="",
+        geckodriver_path="",
+    )
+    assert firefox_smoke.resolve_cf_access_config(local_cfg) is False
+
+    # Custom server with only one Access var fails early
+    partial_custom = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://preview.example",
+        firefox_bin="",
+        geckodriver_path="",
+        cf_access_client_id="only-id",
+        cf_access_client_secret="",
+    )
+    with pytest.raises(ValueError, match="CF_ACCESS_CLIENT_SECRET"):
+        firefox_smoke.resolve_cf_access_config(partial_custom)
+
+
+def test_run_smoke_staging_missing_access_fails_early_without_browser(monkeypatch):
+    def _boom():
+        raise AssertionError("Selenium must not be imported when Access env is missing")
+
+    monkeypatch.setattr(firefox_smoke, "_import_selenium", _boom)
+    cfg = firefox_smoke.SmokeConfig(
+        email="qa+ff@example.invalid",
+        password="pw_secret_value",
+        server="https://staging.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+        cf_access_client_id="only-id-secret",
+        cf_access_client_secret="",
+    )
+    rc, report = firefox_smoke.run_smoke(config=cfg)
+    assert rc == firefox_smoke.EXIT_FAIL
+    assert report["steps"][0]["name"] == "install"
+    assert report["steps"][0]["status"] == "FAIL"
+    assert "CF_ACCESS_CLIENT_ID" in report["steps"][0]["reason"]
+    assert all(s["status"] == "SKIP" for s in report["steps"][1:])
+    dumped = json.dumps(report)
+    assert "only-id-secret" not in dumped
+    assert "pw_secret_value" not in dumped
+
+
+def test_load_config_and_geckodriver_env_strips_cf_access():
+    cfg = firefox_smoke.load_config_from_env(
+        {
+            "KEEPFOR_FF_SMOKE_SERVER": "https://staging.keepfor.me/",
+            "CF_ACCESS_CLIENT_ID": " id-secret ",
+            "CF_ACCESS_CLIENT_SECRET": " sec-secret ",
+        }
+    )
+    assert cfg.server == "https://staging.keepfor.me"
+    assert cfg.cf_access_client_id == "id-secret"
+    assert cfg.cf_access_client_secret == "sec-secret"
+
+    clean_env = firefox_smoke._build_geckodriver_env(
+        {
+            "PATH": "/usr/bin",
+            "CF_ACCESS_CLIENT_ID": "id-secret",
+            "CF_ACCESS_CLIENT_SECRET": "sec-secret",
+            "KEEPFOR_FF_SMOKE_PASSWORD": "pw",
+        }
+    )
+    assert "CF_ACCESS_CLIENT_ID" not in clean_env
+    assert "CF_ACCESS_CLIENT_SECRET" not in clean_env
+    assert "KEEPFOR_FF_SMOKE_PASSWORD" not in clean_env
+
+
+def test_add_host_permission_to_manifest_and_prepare_addon_copy(tmp_path):
+    base_manifest = {
+        "manifest_version": 3,
+        "name": "Keepfor.me",
+        "host_permissions": ["https://app.keepfor.me/*"],
+    }
+
+    # Default prod returns unchanged manifest and None added origin
+    unchanged, added = firefox_smoke.add_host_permission_to_manifest(
+        base_manifest, "https://app.keepfor.me"
+    )
+    assert added is None
+    assert unchanged == base_manifest
+
+    # Staging returns copy with staging origin appended; input dict untouched
+    updated, added = firefox_smoke.add_host_permission_to_manifest(
+        base_manifest, "https://staging.keepfor.me"
+    )
+    assert added == "https://staging.keepfor.me/*"
+    assert updated["host_permissions"] == [
+        "https://app.keepfor.me/*",
+        "https://staging.keepfor.me/*",
+    ]
+    assert base_manifest["host_permissions"] == ["https://app.keepfor.me/*"]
+
+    # Idempotent if already present
+    updated2, added2 = firefox_smoke.add_host_permission_to_manifest(
+        updated, "https://staging.keepfor.me"
+    )
+    assert added2 == "https://staging.keepfor.me/*"
+    assert updated2["host_permissions"] == updated["host_permissions"]
+
+    # Zip preparation leaves original zip untouched for staging
+    src_zip = tmp_path / "src" / "keepfor-firefox-0.3.0.zip"
+    src_zip.parent.mkdir(parents=True)
+    with zipfile.ZipFile(src_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(base_manifest))
+        zf.writestr("popup.js", "console.log('hi');")
+
+    out_dir = tmp_path / "work"
+    same_path, same_origin = firefox_smoke.prepare_addon_for_server(
+        src_zip, "https://app.keepfor.me", out_dir
+    )
+    assert same_path == src_zip
+    assert same_origin is None
+
+    copied_zip, copied_origin = firefox_smoke.prepare_addon_for_server(
+        src_zip, "https://staging.keepfor.me", out_dir
+    )
+    assert copied_zip != src_zip
+    assert copied_zip.exists()
+    assert copied_origin == "https://staging.keepfor.me/*"
+
+    with zipfile.ZipFile(src_zip, "r") as zorig:
+        orig_manifest = json.loads(zorig.read("manifest.json").decode("utf-8"))
+        assert orig_manifest["host_permissions"] == ["https://app.keepfor.me/*"]
+
+    with zipfile.ZipFile(copied_zip, "r") as zmod:
+        mod_manifest = json.loads(zmod.read("manifest.json").decode("utf-8"))
+        assert mod_manifest["host_permissions"] == [
+            "https://app.keepfor.me/*",
+            "https://staging.keepfor.me/*",
+        ]
+        assert zmod.read("popup.js") == b"console.log('hi');"
+
+    # Unpacked directory copy also works without touching original
+    src_dir = tmp_path / "unpacked"
+    src_dir.mkdir()
+    (src_dir / "manifest.json").write_text(json.dumps(base_manifest), encoding="utf-8")
+    copied_dir, dir_origin = firefox_smoke.prepare_addon_for_server(
+        src_dir, "https://staging.keepfor.me", out_dir
+    )
+    assert copied_dir != src_dir
+    assert dir_origin == "https://staging.keepfor.me/*"
+    assert json.loads((src_dir / "manifest.json").read_text())["host_permissions"] == [
+        "https://app.keepfor.me/*"
+    ]
+    assert json.loads((copied_dir / "manifest.json").read_text())[
+        "host_permissions"
+    ] == ["https://app.keepfor.me/*", "https://staging.keepfor.me/*"]
+
+
+def test_build_ca_policies_json_and_missing_mitmproxy(monkeypatch, tmp_path):
+    ca_path = tmp_path / "mitmproxy-ca-cert.pem"
+    fresh = firefox_smoke.build_ca_policies_json(ca_path)
+    assert fresh == {"policies": {"Certificates": {"Install": [str(ca_path)]}}}
+
+    merged = firefox_smoke.build_ca_policies_json(
+        ca_path,
+        existing_policy={
+            "policies": {
+                "DisableTelemetry": True,
+                "Certificates": {"Install": ["/other/ca.pem", str(ca_path)]},
+            }
+        },
+    )
+    assert merged["policies"]["DisableTelemetry"] is True
+    assert merged["policies"]["Certificates"]["Install"] == [
+        "/other/ca.pem",
+        str(ca_path),
+    ]
+
+    monkeypatch.setitem(sys.modules, "mitmproxy", None)
+    with pytest.raises(RuntimeError, match="mitmproxy"):
+        firefox_smoke._import_mitmproxy()
+
+
+def test_run_smoke_staging_proxy_and_manifest_wiring(monkeypatch, tmp_path):
+    src_zip = tmp_path / "keepfor-firefox-0.3.0.zip"
+    with zipfile.ZipFile(src_zip, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "manifest_version": 3,
+                    "name": "Keepfor.me",
+                    "host_permissions": ["https://app.keepfor.me/*"],
+                }
+            ),
+        )
+
+    oauth_url = "https://staging.keepfor.me/auth/login?next=" + quote(
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": "cid",
+                "redirect_uri": "https://abc.extensions.allizom.org/",
+                "code_challenge": "challenge123",
+                "code_challenge_method": "S256",
+                "state": "state123",
+                "scope": "write offline_access",
+            }
+        ),
+        safe="",
+    )
+
+    recorded: dict[str, object] = {"proxy_stopped": False, "ca_cleaned": False}
+
+    class FakeProxy:
+        def __init__(self, *, target_server, client_id, client_secret, confdir):
+            recorded["proxy_args"] = (target_server, client_id, client_secret)
+            self.port = 41234
+            self.ca_cert_path = confdir / "mitmproxy-ca-cert.pem"
+
+        def start(self):
+            self.ca_cert_path.parent.mkdir(parents=True, exist_ok=True)
+            self.ca_cert_path.write_text("FAKE-CA", encoding="utf-8")
+
+        def stop(self):
+            recorded["proxy_stopped"] = True
+
+    def fake_ca_trust(ca_cert_path, *, tmp_dir, options, firefox_bin):
+        recorded["ca_cert_path"] = ca_cert_path
+
+        def _cleanup():
+            recorded["ca_cleaned"] = True
+
+        return _cleanup
+
+    class FakeElement:
+        def __init__(self, elem_id: str, on_click=None):
+            self.elem_id = elem_id
+            self._on_click = on_click
+            self.text = "Sign in to Keepfor" if elem_id == "signin-btn" else ""
+
+        def is_displayed(self) -> bool:
+            return True
+
+        def clear(self) -> None:
+            pass
+
+        def send_keys(self, val: str) -> None:
+            recorded["worker_url_sent"] = val
+
+        def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+    class FakeDriver:
+        def __init__(self, options=None, service=None):
+            recorded["prefs"] = dict(options.prefs)
+            self.window_handles = ["popup"]
+            self.current_window_handle = "popup"
+            self.current_url = "about:blank"
+            self.switch_to = SimpleNamespace(window=self._switch_window)
+
+        def _switch_window(self, handle: str) -> None:
+            self.current_window_handle = handle
+            self.current_url = (
+                oauth_url if handle == "auth" else "moz-extension://uuid/popup.html"
+            )
+
+        def set_page_load_timeout(self, _timeout: int) -> None:
+            pass
+
+        def install_web_extension(self, path: str, permanent: bool = False):
+            recorded["installed_path"] = Path(path)
+            return SimpleNamespace(id="keepfor@keepfor.me")
+
+        def get(self, url: str) -> None:
+            self.current_url = url
+
+        def find_elements(self, _by, value: str):
+            if value == "signin-self-hosted":
+                return [FakeElement(value)]
+            return []
+
+        def find_element(self, _by, value: str) -> FakeElement:
+            if value == "signin-btn":
+                return FakeElement(
+                    value,
+                    on_click=lambda: (
+                        self.window_handles.append("auth")
+                        if "auth" not in self.window_handles
+                        else None
+                    ),
+                )
+            return FakeElement(value)
+
+        def close(self) -> None:
+            if self.current_window_handle in self.window_handles:
+                self.window_handles.remove(self.current_window_handle)
+
+        def quit(self) -> None:
+            pass
+
+    class FakeWait:
+        def __init__(self, driver, _timeout):
+            self._driver = driver
+
+        def until(self, pred):
+            return pred(self._driver)
+
+    class FakeOptions:
+        def __init__(self):
+            self.args = []
+            self.prefs = {}
+            self.binary_location = ""
+
+        def add_argument(self, arg: str) -> None:
+            self.args.append(arg)
+
+        def set_preference(self, key: str, val) -> None:
+            self.prefs[key] = val
+
+    class FakeService:
+        def __init__(self, executable_path=None, env=None):
+            self.env = env
+
+    fake_by = SimpleNamespace(ID="id", CSS_SELECTOR="css selector")
+    fake_wd = SimpleNamespace(Firefox=FakeDriver)
+    monkeypatch.setattr(
+        firefox_smoke,
+        "_import_selenium",
+        lambda: (fake_wd, FakeOptions, FakeService, fake_by, FakeWait),
+    )
+    monkeypatch.setattr(firefox_smoke, "_CfAccessProxy", FakeProxy)
+    monkeypatch.setattr(firefox_smoke, "_configure_ca_trust", fake_ca_trust)
+
+    cfg = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://staging.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+        cf_access_client_id="cf-id-secret-xyz",
+        cf_access_client_secret="cf-sec-secret-xyz",
+    )
+    rc, report = firefox_smoke.run_smoke(config=cfg, addon_path=src_zip)
+    assert rc == firefox_smoke.EXIT_CREDS_MISSING
+    assert recorded["proxy_args"] == (
+        "https://staging.keepfor.me",
+        "cf-id-secret-xyz",
+        "cf-sec-secret-xyz",
+    )
+    assert recorded["proxy_stopped"] is True
+    assert recorded["ca_cleaned"] is True
+    assert recorded["worker_url_sent"] == "https://staging.keepfor.me"
+    assert recorded["installed_path"] != src_zip
+    assert recorded["prefs"]["network.proxy.type"] == 1
+    assert recorded["prefs"]["network.proxy.http"] == "127.0.0.1"
+    assert recorded["prefs"]["network.proxy.http_port"] == 41234
+    assert recorded["prefs"]["network.proxy.ssl"] == "127.0.0.1"
+    assert recorded["prefs"]["network.proxy.ssl_port"] == 41234
+    assert recorded["prefs"]["network.proxy.no_proxies_on"] == ""
+
+    install_step = report["steps"][0]
+    assert install_step["status"] == "PASS"
+    assert "https://staging.keepfor.me/*" in install_step["reason"]
+    assert "Cloudflare Access" in install_step["reason"]
+
+    dumped = json.dumps(report)
+    assert "cf-id-secret-xyz" not in dumped
+    assert "cf-sec-secret-xyz" not in dumped
