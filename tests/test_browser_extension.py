@@ -597,7 +597,7 @@ def test_manifest_custom_host_and_optional_permissions():
         "sidePanel",
     }
     assert set(data["optional_permissions"]) == {"tabs", "history"}
-    assert data["version"] == "0.3.0"
+    assert data["version"] == "0.3.1"
     assert data["homepage_url"] == "https://keepfor.me"
 
 

@@ -239,6 +239,24 @@ export function createFakeDocument() {
       getAttribute(name) {
         return attrs.has(String(name)) ? attrs.get(String(name)) : null;
       },
+      removeAttribute(name) {
+        const k = String(name);
+        const prev = attrs.get(k);
+        attrs.delete(k);
+        if (k === "id" && prev && byId.get(prev) === el) {
+          byId.delete(prev);
+        }
+        if (k === "class") {
+          classes.clear();
+        }
+        if (k === "checked") {
+          el.checked = false;
+        }
+        if (k.startsWith("data-")) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          delete el.dataset[camel];
+        }
+      },
       get firstChild() {
         return el.children[0] || null;
       },

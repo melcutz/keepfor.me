@@ -256,6 +256,9 @@ export const offlineQueue = createOfflineQueue({
     });
     setBadge(false);
   },
+  onNonRetryableError: () => {
+    setBadge(false);
+  },
 });
 
 function triggerBackgroundDrain({ resetWake = false, respectBackoff = true } = {}) {
@@ -310,6 +313,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         ok: false,
         url,
         error: errMsg,
+        ...(e?.kind ? { errorKind: e.kind } : {}),
+        ...(typeof e?.code === "number" ? { code: e.code } : {}),
         ...(typeof e?.status === "number" ? { status: e.status } : {}),
         at: Date.now(),
       },

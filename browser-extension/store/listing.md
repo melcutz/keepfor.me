@@ -12,7 +12,7 @@ This file provides store listing details and instructions for the repository own
 * **Primary Language**: English
 * **Homepage / Support URL**: https://keepfor.me
 * **Privacy Policy URL**: https://app.keepfor.me/privacy
-* **Version**: 0.3.0
+* **Version**: 0.3.1
 
 ## Chrome Web Store Submission Instructions
 
@@ -21,13 +21,13 @@ This file provides store listing details and instructions for the repository own
    ```bash
    python3 scripts/build_extension.py --out dist/extension
    ```
-   This generates `dist/extension/keepfor-chrome-0.3.0.zip`.
+   This generates `dist/extension/keepfor-chrome-0.3.1.zip`.
 
 2. **Open the Developer Dashboard**:
    Navigate to the Chrome Web Store Developer Dashboard and sign in with your developer account.
 
 3. **Upload Item**:
-   Click "Add new item" and upload `keepfor-chrome-0.3.0.zip`.
+   Click "Add new item" and upload `keepfor-chrome-0.3.1.zip`.
 
 4. **Store Listing Tab**:
    * Set Title to "Keepfor.me".
@@ -58,7 +58,7 @@ This file provides store listing details and instructions for the repository own
    ```bash
    python3 scripts/build_extension.py --out dist/extension
    ```
-   This generates `dist/extension/keepfor-firefox-0.3.0.zip`.
+   This generates `dist/extension/keepfor-firefox-0.3.1.zip`.
 
    Optionally verify with the official web-ext linter:
    ```bash
@@ -71,7 +71,7 @@ This file provides store listing details and instructions for the repository own
 3. **Submit a New Add-on**:
    * Click "Submit a New Add-on".
    * Choose distribution channel: "On this site" (Listed).
-   * Upload `keepfor-firefox-0.3.0.zip`.
+   * Upload `keepfor-firefox-0.3.1.zip`.
    * Source Code: Select "No" (all JavaScript and CSS is provided as unminified, human-readable source code directly in the zip).
 
 4. **Listing Details and Data Disclosure**:

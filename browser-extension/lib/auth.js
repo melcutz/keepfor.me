@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { resolveIsNew, storageGet, storageRemove, storageSet } from "./offline-queue.js";
+import {
+  MSG_INSUFFICIENT_SCOPE,
+  MSG_PLAN_LIMIT,
+  resolveIsNew,
+  storageGet,
+  storageRemove,
+  storageSet,
+} from "./offline-queue.js";
 
 export { resolveIsNew };
 
@@ -12,6 +19,39 @@ export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
 
 export function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
+}
+
+export function toSafeServerUrl(server) {
+  const trimmed = normBase(server);
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "";
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    const normalized = new URL(`${parsed.origin}${basePath}`);
+    if (normalized.protocol !== "http:" && normalized.protocol !== "https:") {
+      return "";
+    }
+    return normalized.pathname === "/" ? normalized.origin : normalized.href;
+  } catch {
+    return "";
+  }
+}
+
+export function buildBillingUrl(server) {
+  const base = toSafeServerUrl(server || DEFAULT_SERVER);
+  if (!base) return "";
+  try {
+    const billingUrl = new URL(`${base}/billing`);
+    if (billingUrl.protocol !== "http:" && billingUrl.protocol !== "https:") {
+      return "";
+    }
+    return billingUrl.href;
+  } catch {
+    return "";
+  }
 }
 
 function base64UrlEncode(buffer) {
@@ -267,20 +307,38 @@ function parseMcpJsonRpcPayload(payload) {
   return events[events.length - 1];
 }
 
+function throwMcpRpcError(rpcError) {
+  const code = rpcError?.code;
+  const msg = rpcError?.message || `RPC Error ${code}`;
+  if (code === -32001) {
+    if (rpcError?.data?.type === "insufficient_scope") {
+      const err = new Error(MSG_INSUFFICIENT_SCOPE);
+      err.code = -32001;
+      err.kind = "insufficient_scope";
+      if (rpcError.data !== undefined) err.data = rpcError.data;
+      throw err;
+    }
+    const err = new Error(MSG_PLAN_LIMIT);
+    err.code = -32001;
+    err.kind = "plan_limit";
+    if (rpcError?.data !== undefined) err.data = rpcError.data;
+    throw err;
+  }
+  if (code === 401) {
+    const err = new Error("Signed out, sign in again");
+    err.status = 401;
+    throw err;
+  }
+  const err = new Error(msg);
+  err.code = code;
+  throw err;
+}
+
 export function parseMcpResult(payload) {
   const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
-    const code = data.error.code;
-    const msg = data.error.message || `RPC Error ${code}`;
-    if (code === -32001 || code === 401) {
-      const err = new Error("Signed out, sign in again");
-      err.status = 401;
-      throw err;
-    }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+    throwMcpRpcError(data.error);
   }
 
   const result = data?.result ?? data;
@@ -542,16 +600,7 @@ export function parseMcpSearchResult(payload) {
   const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
-    const code = data.error.code;
-    const msg = data.error.message || `RPC Error ${code}`;
-    if (code === -32001 || code === 401) {
-      const err = new Error("Signed out, sign in again");
-      err.status = 401;
-      throw err;
-    }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+    throwMcpRpcError(data.error);
   }
 
   const result = data?.result ?? data;
