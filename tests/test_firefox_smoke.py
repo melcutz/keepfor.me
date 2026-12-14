@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Claudiu Branzan
+
+"""Unit tests for scripts/firefox_smoke.py and scripts/amo_button_check.py.
+
+Pure tests only: no browser launch, no network access, no selenium required.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, urlencode
+
+import pytest
+
+from scripts import amo_button_check, firefox_smoke
+
+
+def test_modules_import_without_selenium(monkeypatch):
+    monkeypatch.setitem(sys.modules, "selenium", None)
+    assert hasattr(firefox_smoke, "run_smoke")
+    assert hasattr(amo_button_check, "run_amo_check")
+
+
+@pytest.mark.parametrize(
+    ("email", "expected"),
+    [
+        ("qa+ff@example.invalid", True),
+        ("user+qa+1@example.invalid", True),
+        ("QA+smoke@example.invalid", True),
+        ("user@example.invalid", False),
+        ("user@qa+example.invalid", False),
+        ("qa@example.invalid", False),
+        ("", False),
+        (None, False),
+        ("qa+nodomain", False),
+        ("qa+bad@nodot", False),
+    ],
+)
+def test_is_qa_email_guard(email, expected):
+    assert firefox_smoke.is_qa_email(email) is expected
+
+
+def test_normalize_server_url():
+    assert firefox_smoke.normalize_server_url(None) == "https://app.keepfor.me"
+    assert firefox_smoke.normalize_server_url("") == "https://app.keepfor.me"
+    assert (
+        firefox_smoke.normalize_server_url("https://app.keepfor.me///")
+        == "https://app.keepfor.me"
+    )
+    assert (
+        firefox_smoke.normalize_server_url("http://localhost:8787/sub/")
+        == "http://localhost:8787/sub"
+    )
+    with pytest.raises(ValueError):
+        firefox_smoke.normalize_server_url("ftp://app.keepfor.me")
+    with pytest.raises(ValueError):
+        firefox_smoke.normalize_server_url("not-a-url")
+
+
+def test_nonce_and_target_url():
+    nonce = firefox_smoke.generate_nonce()
+    assert len(nonce) == 16
+    assert nonce.isalnum()
+    url = firefox_smoke.build_smoke_target_url(nonce)
+    assert url == f"https://example.com/?keepfor_ff_smoke={nonce}"
+    with pytest.raises(ValueError):
+        firefox_smoke.build_smoke_target_url("")
+
+
+def test_build_uuids_pref():
+    raw = firefox_smoke.build_uuids_pref("keepfor@keepfor.me", "1234-5678")
+    assert json.loads(raw) == {"keepfor@keepfor.me": "1234-5678"}
+
+
+def test_sanitize_reason_redacts_secrets():
+    msg = "Failed for qa+ff@example.invalid with secret_pw_123"
+    cleaned = firefox_smoke.sanitize_reason(
+        msg, ["secret_pw_123", "qa+ff@example.invalid"]
+    )
+    assert "secret_pw_123" not in cleaned
+    assert "qa+ff@example.invalid" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_extract_item_id_from_library_href():
+    assert (
+        firefox_smoke.extract_item_id_from_library_href(
+            "https://app.keepfor.me/items/item_abc123"
+        )
+        == "item_abc123"
+    )
+    assert firefox_smoke.extract_item_id_from_library_href("#") is None
+    assert firefox_smoke.extract_item_id_from_library_href(None) is None
+
+
+def test_validate_pkce_authorize_url_direct_and_login_redirect():
+    params = {
+        "response_type": "code",
+        "client_id": "client_xyz",
+        "redirect_uri": "https://abc.extensions.allizom.org/",
+        "code_challenge": "challenge_secret_value_999",
+        "code_challenge_method": "S256",
+        "state": "state_secret_value_777",
+        "scope": "write offline_access",
+    }
+    direct_url = f"https://app.keepfor.me/oauth/authorize?{urlencode(params)}"
+    ok, reason = firefox_smoke.validate_pkce_authorize_url(
+        direct_url, "https://app.keepfor.me"
+    )
+    assert ok is True
+    assert "direct" in reason
+    assert "state_secret_value_777" not in reason
+    assert "challenge_secret_value_999" not in reason
+
+    next_rel = f"/oauth/authorize?{urlencode(params)}"
+    login_url = f"https://app.keepfor.me/auth/login?next={quote(next_rel, safe='')}"
+    ok, reason = firefox_smoke.validate_pkce_authorize_url(
+        login_url, "https://app.keepfor.me"
+    )
+    assert ok is True
+    assert "login_redirect" in reason
+    assert "state_secret_value_777" not in reason
+    assert "challenge_secret_value_999" not in reason
+
+
+def test_validate_pkce_authorize_url_failures():
+    base_params = {
+        "response_type": "code",
+        "client_id": "client_xyz",
+        "redirect_uri": "https://abc.extensions.allizom.org/",
+        "code_challenge": "challenge_val",
+        "code_challenge_method": "S256",
+        "state": "state_val",
+        "scope": "write offline_access",
+    }
+
+    # Wrong origin
+    ok, _ = firefox_smoke.validate_pkce_authorize_url(
+        f"https://evil.example/oauth/authorize?{urlencode(base_params)}",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+
+    # Missing next on /auth/login
+    ok, _ = firefox_smoke.validate_pkce_authorize_url(
+        "https://app.keepfor.me/auth/login",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+
+    # External next redirect
+    ok, _ = firefox_smoke.validate_pkce_authorize_url(
+        "https://app.keepfor.me/auth/login?next=https://evil.example/oauth/authorize",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+
+    # Non-S256 PKCE method
+    bad_method = dict(base_params, code_challenge_method="plain")
+    ok, reason = firefox_smoke.validate_pkce_authorize_url(
+        f"https://app.keepfor.me/oauth/authorize?{urlencode(bad_method)}",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+    assert "S256" in reason
+
+    # Missing offline_access
+    bad_scope = dict(base_params, scope="write")
+    ok, reason = firefox_smoke.validate_pkce_authorize_url(
+        f"https://app.keepfor.me/oauth/authorize?{urlencode(bad_scope)}",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+    assert "offline_access" in reason
+
+    # Missing state
+    no_state = dict(base_params)
+    del no_state["state"]
+    ok, reason = firefox_smoke.validate_pkce_authorize_url(
+        f"https://app.keepfor.me/oauth/authorize?{urlencode(no_state)}",
+        "https://app.keepfor.me",
+    )
+    assert ok is False
+    assert "state" in reason
+
+
+def test_compute_exit_code_and_format_report():
+    all_pass = [{"name": n, "status": "PASS"} for n in firefox_smoke.STEP_NAMES]
+    assert firefox_smoke.compute_exit_code(all_pass) == 0
+
+    with_skip = [
+        {"name": "install", "status": "PASS"},
+        {"name": "popup", "status": "PASS"},
+        {"name": "oauth_start", "status": "PASS"},
+        {"name": "sign_in", "status": "SKIP"},
+    ]
+    assert firefox_smoke.compute_exit_code(with_skip) == 3
+
+    with_fail_and_skip = [
+        {"name": "install", "status": "PASS"},
+        {"name": "popup", "status": "FAIL"},
+        {"name": "oauth_start", "status": "SKIP"},
+    ]
+    assert firefox_smoke.compute_exit_code(with_fail_and_skip) == 1
+
+    assert firefox_smoke.compute_exit_code(with_skip, guard_refused=True) == 2
+    assert firefox_smoke.compute_exit_code(with_fail_and_skip, guard_refused=True) == 1
+
+    report = firefox_smoke.format_report(
+        with_skip, server="https://app.keepfor.me", headless=True
+    )
+    assert report["exit_code"] == 3
+    assert report["server"] == "https://app.keepfor.me"
+    assert report["headless"] is True
+    assert len(report["steps"]) == 4
+
+
+def test_load_config_and_geckodriver_env():
+    cfg = firefox_smoke.load_config_from_env(
+        {
+            "KEEPFOR_FF_SMOKE_EMAIL": " qa+1@example.invalid ",
+            "KEEPFOR_FF_SMOKE_PASSWORD": "pw",
+            "KEEPFOR_FF_SMOKE_SERVER": "https://app.keepfor.me/",
+            "FIREFOX_BIN": "/opt/firefox/firefox",
+            "GECKODRIVER_PATH": "/opt/geckodriver",
+        }
+    )
+    assert cfg.email == "qa+1@example.invalid"
+    assert cfg.password == "pw"
+    assert cfg.server == "https://app.keepfor.me"
+    assert cfg.firefox_bin == "/opt/firefox/firefox"
+    assert cfg.geckodriver_path == "/opt/geckodriver"
+
+    clean_env = firefox_smoke._build_geckodriver_env(
+        {
+            "PATH": "/usr/bin",
+            "KEEPFOR_FF_SMOKE_EMAIL": "qa+1@example.invalid",
+            "KEEPFOR_FF_SMOKE_PASSWORD": "secret",
+        }
+    )
+    assert "KEEPFOR_FF_SMOKE_EMAIL" not in clean_env
+    assert "KEEPFOR_FF_SMOKE_PASSWORD" not in clean_env
+    assert clean_env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] == "1"
+
+
+def test_run_smoke_refuses_non_qa_email_without_launching_browser(monkeypatch):
+    def _boom():
+        raise AssertionError("Selenium must not be imported when qa+ guard refuses")
+
+    monkeypatch.setattr(firefox_smoke, "_import_selenium", _boom)
+    cfg = firefox_smoke.SmokeConfig(
+        email="user@example.invalid",
+        password="secret",
+        server="https://app.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+    )
+    rc, report = firefox_smoke.run_smoke(config=cfg)
+    assert rc == firefox_smoke.EXIT_GUARD_REFUSED
+    assert report["exit_code"] == 2
+    assert all(step["status"] == "SKIP" for step in report["steps"])
+    assert "secret" not in json.dumps(report)
+    assert "user@example.invalid" not in json.dumps(report)
+
+
+def test_run_smoke_missing_credentials_skips_after_oauth_start(monkeypatch, tmp_path):
+    dummy_xpi = tmp_path / "dummy.xpi"
+    dummy_xpi.write_bytes(b"zip")
+
+    oauth_url = "https://app.keepfor.me/auth/login?next=" + quote(
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": "cid",
+                "redirect_uri": "https://abc.extensions.allizom.org/",
+                "code_challenge": "challenge123",
+                "code_challenge_method": "S256",
+                "state": "state123",
+                "scope": "write offline_access",
+            }
+        ),
+        safe="",
+    )
+
+    class FakeElement:
+        def __init__(self, elem_id: str, on_click=None):
+            self.elem_id = elem_id
+            self._on_click = on_click
+            self.text = "Sign in to Keepfor" if elem_id == "signin-btn" else ""
+
+        def is_displayed(self) -> bool:
+            return True
+
+        def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+    class FakeDriver:
+        def __init__(self, options=None, service=None):
+            self.window_handles = ["popup"]
+            self.current_window_handle = "popup"
+            self.current_url = "about:blank"
+            self.quit_called = False
+            self.switch_to = SimpleNamespace(window=self._switch_window)
+
+        def _switch_window(self, handle: str) -> None:
+            self.current_window_handle = handle
+            if handle == "auth":
+                self.current_url = oauth_url
+            else:
+                self.current_url = "moz-extension://uuid/popup.html"
+
+        def set_page_load_timeout(self, _timeout: int) -> None:
+            pass
+
+        def install_web_extension(self, _path: str, permanent: bool = False):
+            return SimpleNamespace(id="keepfor@keepfor.me")
+
+        def get(self, url: str) -> None:
+            self.current_url = url
+
+        def find_element(self, _by, value: str) -> FakeElement:
+            if value == "signin-btn":
+
+                def _open_auth():
+                    if "auth" not in self.window_handles:
+                        self.window_handles.append("auth")
+
+                return FakeElement(value, on_click=_open_auth)
+            return FakeElement(value)
+
+        def close(self) -> None:
+            if self.current_window_handle in self.window_handles:
+                self.window_handles.remove(self.current_window_handle)
+
+        def quit(self) -> None:
+            self.quit_called = True
+
+    class FakeWait:
+        def __init__(self, driver, _timeout):
+            self._driver = driver
+
+        def until(self, pred):
+            return pred(self._driver)
+
+    class FakeOptions:
+        def __init__(self):
+            self.args = []
+            self.prefs = {}
+            self.binary_location = ""
+
+        def add_argument(self, arg: str) -> None:
+            self.args.append(arg)
+
+        def set_preference(self, key: str, val: str) -> None:
+            self.prefs[key] = val
+
+    class FakeService:
+        def __init__(self, executable_path=None, env=None):
+            self.executable_path = executable_path
+            self.env = env
+
+    fake_by = SimpleNamespace(ID="id", CSS_SELECTOR="css selector")
+    fake_wd = SimpleNamespace(Firefox=FakeDriver)
+    monkeypatch.setattr(
+        firefox_smoke,
+        "_import_selenium",
+        lambda: (fake_wd, FakeOptions, FakeService, fake_by, FakeWait),
+    )
+
+    cfg = firefox_smoke.SmokeConfig(
+        email="",
+        password="",
+        server="https://app.keepfor.me",
+        firefox_bin="",
+        geckodriver_path="",
+    )
+    rc, report = firefox_smoke.run_smoke(config=cfg, addon_path=Path(dummy_xpi))
+    assert rc == firefox_smoke.EXIT_CREDS_MISSING
+    by_name = {s["name"]: s["status"] for s in report["steps"]}
+    assert by_name == {
+        "install": "PASS",
+        "popup": "PASS",
+        "oauth_start": "PASS",
+        "sign_in": "SKIP",
+        "save": "SKIP",
+        "delete": "SKIP",
+        "cleanup": "SKIP",
+    }
+
+
+def test_validate_amo_install_href():
+    ok, path, reason = amo_button_check.validate_amo_install_href(
+        "https://addons.mozilla.org/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi?src=dp-btn-primary",
+        "0.3.0",
+    )
+    assert ok is True
+    assert path == "/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi"
+    assert "src=" not in reason
+    assert "addons.mozilla.org" not in reason
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-0.3.0-fx.xpi",
+        "0.3.0",
+    )
+    assert ok is True
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-0.2.9.xpi",
+        "0.3.0",
+    )
+    assert ok is False
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-10.3.0.xpi",
+        "0.3.0",
+    )
+    assert ok is False
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        "https://addons.mozilla.org/en-US/firefox/addon/keepfor-me/",
+        "0.3.0",
+    )
+    assert ok is False
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(None, "0.3.0")
+    assert ok is False
+    assert path == ""
+
+
+def test_amo_helpers_mode_classification_and_exit_code():
+    assert amo_button_check.detect_execution_mode(True) == "headless"
+    assert (
+        amo_button_check.detect_execution_mode(False, {"DISPLAY": ":99"})
+        == "xvfb (--no-headless)"
+    )
+    assert amo_button_check.detect_execution_mode(False, {}) == "no-headless"
+
+    behavior, detail = amo_button_check.classify_click_observation(
+        chrome_notification_ids=["addon-webext-permissions"],
+        popup_state="open",
+    )
+    assert behavior == "prompt_shown"
+    assert "addon-webext-permissions" in detail
+
+    behavior, _ = amo_button_check.classify_click_observation(
+        chrome_notification_ids=["addon-install-blocked-notification"],
+    )
+    assert behavior == "blocked"
+
+    behavior, detail = amo_button_check.classify_click_observation(
+        chrome_notification_ids=[],
+        nav_urls=["https://addons.mozilla.org/firefox/downloads/file/1/a.xpi"],
+    )
+    assert behavior == "nothing_happened"
+    assert "suppress" in detail.lower()
+
+    assert amo_button_check.amo_exit_code(True) == 0
+    assert amo_button_check.amo_exit_code(False) == 1
+
+    report = amo_button_check.format_amo_report(
+        listing_url=amo_button_check.DEFAULT_AMO_URL,
+        expected_version="0.3.0",
+        mode="headless",
+        button_passed=True,
+        button_reason="ok",
+        href_path="/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi",
+        click_behavior="nothing_happened",
+        click_detail="suppressed",
+    )
+    assert report["exit_code"] == 0
+    assert report["button_check"]["status"] == "PASS"
+    assert report["click_test"]["status"] == "INFO"
