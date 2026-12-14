@@ -798,10 +798,17 @@ def run_smoke(
                 driver.switch_to.window(popup_handle)
                 driver.execute_script(
                     """
+                    const api = globalThis.browser ?? globalThis.chrome;
+                    api?.storage?.local?.remove?.(["kfmPendingSave"]);
                     const urlEl = document.getElementById("url-input");
                     const titleEl = document.getElementById("title-input");
                     const tagsEl = document.getElementById("tags-input");
                     const saveEl = document.getElementById("save-btn");
+                    const statusEl = document.getElementById("status");
+                    if (statusEl) {
+                      statusEl.className = "status";
+                      statusEl.style.display = "none";
+                    }
                     if (urlEl) { urlEl.readOnly = false; urlEl.value = arguments[0]; }
                     if (titleEl) { titleEl.value = "Firefox Smoke Test"; }
                     if (tagsEl) { tagsEl.value = "ff-smoke"; }

@@ -13,7 +13,7 @@ Two scripts provide end-to-end verification without manual clicking:
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `KEEPFOR_FF_SMOKE_EMAIL` | For sign-in steps | unset | QA account email. Local part must contain `qa+` (for example, `qa+example@example.invalid`). |
+| `KEEPFOR_FF_SMOKE_EMAIL` | For sign-in steps | unset | QA account email. Local part must contain `qa+` (for example, `qa+example@<domain>`). |
 | `KEEPFOR_FF_SMOKE_PASSWORD` | For sign-in steps | unset | Password for the `qa+` account. Never printed or logged. |
 | `KEEPFOR_FF_SMOKE_SERVER` | No | `https://app.keepfor.me` | Target Keepfor server base URL. |
 | `FIREFOX_BIN` | No | `firefox` on `PATH` | Path to the Firefox binary. |
@@ -58,7 +58,7 @@ Install `selenium` in your Python environment, ensure Firefox and `geckodriver` 
 python3 scripts/firefox_smoke.py --headless --json firefox-smoke.json
 
 # Full authenticated smoke (requires a qa+ test account)
-KEEPFOR_FF_SMOKE_EMAIL="qa+example@example.invalid" \
+KEEPFOR_FF_SMOKE_EMAIL="qa+example@<domain>" \
 KEEPFOR_FF_SMOKE_PASSWORD="..." \
 python3 scripts/firefox_smoke.py --headless --json firefox-smoke.json
 
