@@ -9,6 +9,9 @@ CHROME_STORE_URL = "https://chromewebstore.google.com/detail/odjbhbkhclblmfcbfpa
 FIREFOX_ADDON_URL = "https://addons.mozilla.org/en-US/firefox/addon/keepfor-me/"
 FIREFOX_LINK_PAGES = [
     "index.html",
+    "alternatives/readwise/index.html",
+    "keepfor-vs-raindrop/index.html",
+    "alternatives/best-read-it-later-apps-2026/index.html",
 ]
 
 
@@ -17,15 +20,6 @@ def _read_file(rel_path: str) -> str:
     assert os.path.isfile(full_path), f"Missing file: {rel_path}"
     with open(full_path, "r", encoding="utf-8") as f:
         return f.read()
-
-
-def _iter_html_files():
-    for root, dirs, files in os.walk(BASE_DIR):
-        dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
-        for name in sorted(files):
-            if name.endswith(".html"):
-                full_path = os.path.join(root, name)
-                yield os.path.relpath(full_path, BASE_DIR), full_path
 
 
 def test_chrome_store_link_exists_and_attributes():
