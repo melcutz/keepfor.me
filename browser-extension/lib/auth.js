@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { resolveIsNew, storageGet, storageRemove, storageSet } from "./offline-queue.js";
+import {
+  MSG_INSUFFICIENT_SCOPE,
+  MSG_PLAN_LIMIT,
+  resolveIsNew,
+  storageGet,
+  storageRemove,
+  storageSet,
+} from "./offline-queue.js";
 
 export { resolveIsNew };
 
@@ -267,20 +274,38 @@ function parseMcpJsonRpcPayload(payload) {
   return events[events.length - 1];
 }
 
+function throwMcpRpcError(rpcError) {
+  const code = rpcError?.code;
+  const msg = rpcError?.message || `RPC Error ${code}`;
+  if (code === -32001) {
+    if (rpcError?.data?.type === "insufficient_scope") {
+      const err = new Error(MSG_INSUFFICIENT_SCOPE);
+      err.code = -32001;
+      err.kind = "insufficient_scope";
+      if (rpcError.data !== undefined) err.data = rpcError.data;
+      throw err;
+    }
+    const err = new Error(MSG_PLAN_LIMIT);
+    err.code = -32001;
+    err.kind = "plan_limit";
+    if (rpcError?.data !== undefined) err.data = rpcError.data;
+    throw err;
+  }
+  if (code === 401) {
+    const err = new Error("Signed out, sign in again");
+    err.status = 401;
+    throw err;
+  }
+  const err = new Error(msg);
+  err.code = code;
+  throw err;
+}
+
 export function parseMcpResult(payload) {
   const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
-    const code = data.error.code;
-    const msg = data.error.message || `RPC Error ${code}`;
-    if (code === -32001 || code === 401) {
-      const err = new Error("Signed out, sign in again");
-      err.status = 401;
-      throw err;
-    }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+    throwMcpRpcError(data.error);
   }
 
   const result = data?.result ?? data;
@@ -542,16 +567,7 @@ export function parseMcpSearchResult(payload) {
   const data = parseMcpJsonRpcPayload(payload);
 
   if (data?.error) {
-    const code = data.error.code;
-    const msg = data.error.message || `RPC Error ${code}`;
-    if (code === -32001 || code === 401) {
-      const err = new Error("Signed out, sign in again");
-      err.status = 401;
-      throw err;
-    }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+    throwMcpRpcError(data.error);
   }
 
   const result = data?.result ?? data;

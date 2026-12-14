@@ -17,6 +17,10 @@ export const MSG_OFFLINE_BATCH =
   "You're offline. Keepfor will save these when you're back online.";
 export const MSG_UNREACHABLE_BATCH =
   "Can't reach Keepfor right now. It will retry saving these automatically.";
+export const MSG_PLAN_LIMIT =
+  "Couldn't save: your plan doesn't allow new saves right now (trial ended or daily limit reached). You're still signed in.";
+export const MSG_INSUFFICIENT_SCOPE =
+  "Couldn't save: this sign-in doesn't have permission to save. Sign in again to grant access.";
 
 const NETWORK_ERROR_MSG_RE =
   /\b(failed to fetch|networkerror|load failed|fetch failed|network request failed|network error|internet disconnected|connection refused|connection reset)\b/i;
@@ -58,7 +62,22 @@ export function isAuthError(err) {
   );
 }
 
+export function isPlanLimitError(err) {
+  return Boolean(err && err.kind === "plan_limit");
+}
+
+export function isInsufficientScopeError(err) {
+  return Boolean(err && err.kind === "insufficient_scope");
+}
+
+export function isNonRetryableQueueError(err) {
+  return isPlanLimitError(err) || isInsufficientScopeError(err);
+}
+
 export function isNetworkError(err, { isOnline } = {}) {
+  if (err && (isNonRetryableQueueError(err) || typeof err.code === "number")) {
+    return false;
+  }
   if (err && typeof err.status === "number" && err.status >= 100) {
     return false;
   }
@@ -309,6 +328,7 @@ export function createOfflineQueue({
   onItemSaved,
   onItemDropped,
   onAuthError,
+  onNonRetryableError,
 } = {}) {
   let activeDrain = null;
   let storageLock = Promise.resolve();
@@ -529,6 +549,7 @@ export function createOfflineQueue({
       let saved = 0;
       let failed = 0;
       let stoppedByAuth = false;
+      let stoppedByLimit = false;
       let earliestNextRetryAt = null;
 
       const limit = Math.min(snapshot.length, maxSize);
@@ -580,6 +601,34 @@ export function createOfflineQueue({
               error: String(err.message || err),
             });
             await onAuthError?.(err, item);
+            break;
+          }
+
+          if (isNonRetryableQueueError(err)) {
+            stoppedByLimit = true;
+            clearTimer();
+            attempted += 1;
+            failed += 1;
+            const errMsg = getFriendlyErrorMessage(err, { isOnline: isOnline() });
+            await storageSet(storage, {
+              [LAST_STORAGE_KEY]: {
+                ok: false,
+                url: item.url,
+                error: errMsg,
+                errorKind: err.kind,
+                ...(typeof err.code === "number" ? { code: err.code } : {}),
+                at: now(),
+              },
+            });
+            results.push({
+              id: item.id,
+              url: item.url,
+              ok: false,
+              dropped: false,
+              errorKind: err.kind,
+              error: errMsg,
+            });
+            await onNonRetryableError?.(err, item, errMsg);
             break;
           }
 
@@ -648,6 +697,7 @@ export function createOfflineQueue({
         remainingItems.length > 0 &&
         isOnline() &&
         !stoppedByAuth &&
+        !stoppedByLimit &&
         passesThisWake < maxPassesPerWake
       ) {
         const delay =
@@ -664,6 +714,7 @@ export function createOfflineQueue({
         saved,
         failed,
         stoppedByAuth,
+        stoppedByLimit,
         offline: !isOnline(),
         remaining: remainingItems.length,
         results,
