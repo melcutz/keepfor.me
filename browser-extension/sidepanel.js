@@ -7,8 +7,12 @@ import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
   createOfflineQueue,
+  isAuthError,
+  isInsufficientScopeError,
   isNetworkError,
+  isNonRetryableQueueError,
   isOnlineStatus,
+  isPlanLimitError,
 } from "./lib/offline-queue.js";
 
 const $ = (id) => document.getElementById(id);
@@ -397,6 +401,12 @@ const offlineQueue = createOfflineQueue({
   onAuthError: () => {
     clearAuthOnUnauthorized().catch(() => {});
   },
+  onNonRetryableError: (_err, _item, errMsg) => {
+    setMessage($("tabs-err"), errMsg, {
+      className: "err",
+      dismissible: true,
+    });
+  },
 });
 
 async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg }) {
@@ -467,10 +477,19 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
   if (httpFails.length) {
-    if (httpFails.some((f) => f.status === 401 || f.err?.message === "Signed out, sign in again")) {
+    if (httpFails.some((f) => isAuthError(f.err || f))) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }
-    setMessage(errEl, httpFails.map((f) => `${f.url}: ${f.error}`).join("\n"), {
+    const limitFail = httpFails.find((f) => isPlanLimitError(f.err));
+    const scopeFail = httpFails.find((f) => isInsufficientScopeError(f.err));
+    const otherFails = httpFails.filter((f) => !isNonRetryableQueueError(f.err));
+    const errLines = [];
+    if (limitFail) errLines.push(limitFail.error);
+    if (scopeFail) errLines.push(scopeFail.error);
+    for (const f of otherFails) {
+      errLines.push(`${f.url}: ${f.error}`);
+    }
+    setMessage(errEl, errLines.join("\n"), {
       className: "err",
       dismissible: true,
     });
@@ -596,12 +615,19 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
-    if (e?.status === 401 || e?.message === "Signed out, sign in again") {
+    if (isAuthError(e)) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }
-    const msg = isNetworkError(e, { isOnline: isOnlineStatus() })
-      ? "You're offline. Search requires a connection."
-      : String(e.message || e);
+    let msg;
+    if (isPlanLimitError(e)) {
+      msg = "Search unavailable: your plan limit or trial cap was reached. You're still signed in.";
+    } else if (isInsufficientScopeError(e)) {
+      msg = "Search unavailable: this sign-in doesn't have permission to search. Sign in again to grant access.";
+    } else if (isNetworkError(e, { isOnline: isOnlineStatus() })) {
+      msg = "You're offline. Search requires a connection.";
+    } else {
+      msg = String(e.message || e);
+    }
     renderListDeniedMessage(listEl, msg);
   }
 }

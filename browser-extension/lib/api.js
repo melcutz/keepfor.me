@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Claudiu Branzan
 
-import { isNetworkError, isOnlineStatus } from "./offline-queue.js";
+import { isNetworkError, isNonRetryableQueueError, isOnlineStatus } from "./offline-queue.js";
 
 // Shared fetch helpers. workerUrl normalized (no trailing slash). All calls use Bearer PAT.
 export function normBase(u) { return (u || "").trim().replace(/\/+$/, ""); }
@@ -66,9 +66,11 @@ export async function saveMany(base, pat, items, { concurrency = 5, onProgress, 
   let done = 0;
   let i = 0;
   let networkAborted = false;
+  let limitAborted = false;
+  let limitErr = null;
   const processed = new Set();
   async function worker() {
-    while (i < items.length && !networkAborted) {
+    while (i < items.length && !networkAborted && !limitAborted) {
       const idx = i++;
       const item = items[idx];
       processed.add(idx);
@@ -85,9 +87,13 @@ export async function saveMany(base, pat, items, { concurrency = 5, onProgress, 
         };
         onProgress && onProgress(++done, items.length, item, true);
       } catch (err) {
-        const network = isNetworkError(err, { isOnline: isOnlineStatus() });
+        const nonRetryable = isNonRetryableQueueError(err);
+        const network = !nonRetryable && isNetworkError(err, { isOnline: isOnlineStatus() });
         if (network) {
           networkAborted = true;
+        } else if (nonRetryable) {
+          limitAborted = true;
+          limitErr = err;
         }
         results[idx] = {
           url: item.url,
@@ -95,6 +101,8 @@ export async function saveMany(base, pat, items, { concurrency = 5, onProgress, 
           tags: item.tags || [],
           ok: false,
           network,
+          ...(err?.kind ? { errorKind: err.kind } : {}),
+          ...(typeof err?.code === "number" ? { code: err.code } : {}),
           status: err?.status,
           err,
           error: network ? "Network error" : String(err.message || err),
@@ -107,15 +115,30 @@ export async function saveMany(base, pat, items, { concurrency = 5, onProgress, 
   for (let idx = 0; idx < items.length; idx++) {
     if (!processed.has(idx)) {
       const item = items[idx];
-      results[idx] = {
-        url: item.url,
-        title: item.title || "",
-        tags: item.tags || [],
-        ok: false,
-        network: true,
-        skipped: true,
-        error: "Network error",
-      };
+      if (limitAborted && limitErr) {
+        results[idx] = {
+          url: item.url,
+          title: item.title || "",
+          tags: item.tags || [],
+          ok: false,
+          network: false,
+          skipped: true,
+          ...(limitErr.kind ? { errorKind: limitErr.kind } : {}),
+          ...(typeof limitErr.code === "number" ? { code: limitErr.code } : {}),
+          err: limitErr,
+          error: String(limitErr.message || limitErr),
+        };
+      } else {
+        results[idx] = {
+          url: item.url,
+          title: item.title || "",
+          tags: item.tags || [],
+          ok: false,
+          network: true,
+          skipped: true,
+          error: "Network error",
+        };
+      }
     }
   }
   return results;
