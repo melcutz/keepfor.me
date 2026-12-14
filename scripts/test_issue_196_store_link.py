@@ -129,10 +129,11 @@ def test_firefox_addon_link_exists_near_chrome_store_link():
             f"Firefox Add-ons link must appear immediately after Chrome Web Store link in {rel_path}"
         )
 
+        assert "Add to Firefox" in link.get_text(" ", strip=True), (
+            f"Expected 'Add to Firefox' link text in {rel_path}, got {link.get_text(' ', strip=True)!r}"
+        )
+
         if rel_path == "index.html":
-            assert "Add to Firefox" in link.get_text(" ", strip=True), (
-                f"Expected 'Add to Firefox' link text in index.html, got {link.get_text(' ', strip=True)!r}"
-            )
             classes = link.get("class", [])
             assert "pillar-inline-link" in classes, (
                 f"Expected 'pillar-inline-link' class on Firefox link in index.html, got {classes!r}"
