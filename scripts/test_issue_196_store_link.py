@@ -1,4 +1,4 @@
-"""Tests for Chrome Web Store 'Add to Chrome' link on landing page (#196)."""
+"""Tests for Chrome Web Store and Firefox Add-ons extension links (#196, #740)."""
 
 import os
 import re
@@ -6,6 +6,10 @@ from bs4 import BeautifulSoup
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CHROME_STORE_URL = "https://chromewebstore.google.com/detail/odjbhbkhclblmfcbfpalabfbcabaejoi"
+FIREFOX_ADDON_URL = "https://addons.mozilla.org/en-US/firefox/addon/keepfor-me/"
+FIREFOX_LINK_PAGES = [
+    "index.html",
+]
 
 
 def _read_file(rel_path: str) -> str:
@@ -94,13 +98,54 @@ def test_chrome_store_link_in_chrome_edge_bullet():
     )
 
 
-def test_no_firefox_addons_mozilla_link_anywhere():
-    for rel_path, full_path in _iter_html_files():
-        with open(full_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        assert "addons.mozilla.org" not in content, (
-            f"Found forbidden 'addons.mozilla.org' reference in {rel_path}"
+def test_firefox_addon_link_exists_near_chrome_store_link():
+    for rel_path in FIREFOX_LINK_PAGES:
+        html = _read_file(rel_path)
+        soup = BeautifulSoup(html, "html.parser")
+
+        firefox_anchors = [a for a in soup.find_all("a") if a.get("href") == FIREFOX_ADDON_URL]
+        assert len(firefox_anchors) == 1, (
+            f"Expected exactly 1 anchor with href '{FIREFOX_ADDON_URL}' in {rel_path}, "
+            f"found {len(firefox_anchors)}"
         )
+
+        link = firefox_anchors[0]
+        assert link.get("target") == "_blank", (
+            f"Expected target='_blank' in {rel_path}, got {link.get('target')!r}"
+        )
+
+        rel = link.get("rel", [])
+        if isinstance(rel, str):
+            rel = rel.split()
+        assert "noopener" in rel, f"rel attribute must include 'noopener' in {rel_path}, got: {rel}"
+        assert "noreferrer" in rel, f"rel attribute must include 'noreferrer' in {rel_path}, got: {rel}"
+
+        chrome_anchors = [a for a in soup.find_all("a") if a.get("href") == CHROME_STORE_URL]
+        assert len(chrome_anchors) >= 1, (
+            f"Expected Chrome Web Store anchor in {rel_path}"
+        )
+        chrome_link = chrome_anchors[0]
+        assert link.parent is chrome_link.parent, (
+            f"Firefox Add-ons link must be in the same parent container as Chrome Web Store link in {rel_path}"
+        )
+        parent_anchors = chrome_link.parent.find_all("a")
+        chrome_idx = parent_anchors.index(chrome_link)
+        firefox_idx = parent_anchors.index(link)
+        assert firefox_idx == chrome_idx + 1, (
+            f"Firefox Add-ons link must appear immediately after Chrome Web Store link in {rel_path}"
+        )
+
+        if rel_path == "index.html":
+            assert "Add to Firefox" in link.get_text(" ", strip=True), (
+                f"Expected 'Add to Firefox' link text in index.html, got {link.get_text(' ', strip=True)!r}"
+            )
+            classes = link.get("class", [])
+            assert "pillar-inline-link" in classes, (
+                f"Expected 'pillar-inline-link' class on Firefox link in index.html, got {classes!r}"
+            )
+            assert link.get("aria-label") == "Add to Firefox: Keepfor extension on Firefox Add-ons", (
+                f"Unexpected aria-label in index.html: {link.get('aria-label')!r}"
+            )
 
 
 def test_no_em_or_en_dashes_in_landing_or_modified_files():
