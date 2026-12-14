@@ -1,0 +1,58 @@
+# Manual only: run on demand from the Actions tab.
+name: Firefox Extension Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firefox-smoke:
+    name: Firefox Extension & AMO Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Selenium
+        run: |
+          python -m pip install --upgrade pip
+          pip install selenium
+
+      - name: Verify preinstalled Firefox and geckodriver
+        run: |
+          firefox --version
+          geckodriver --version
+
+      - name: Run Firefox extension smoke test
+        env:
+          KEEPFOR_FF_SMOKE_EMAIL: ${{ secrets.KEEPFOR_FF_SMOKE_EMAIL }}
+          KEEPFOR_FF_SMOKE_PASSWORD: ${{ secrets.KEEPFOR_FF_SMOKE_PASSWORD }}
+        run: |
+          mkdir -p reports
+          python scripts/firefox_smoke.py --headless --json reports/firefox-smoke.json
+
+      - name: Run AMO listing button check
+        if: always()
+        run: |
+          mkdir -p reports
+          python scripts/amo_button_check.py --headless --json reports/amo-button-check.json
+
+      - name: Upload smoke reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-smoke-reports
+          path: reports/*.json
+          if-no-files-found: warn
+          retention-days: 14
