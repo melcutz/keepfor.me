@@ -9,11 +9,16 @@ import {
 } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
+  MSG_INSUFFICIENT_SCOPE,
+  MSG_PLAN_LIMIT,
   createOfflineQueue,
   formatQueueWaitingText,
   getFriendlyErrorMessage,
+  isAuthError,
+  isInsufficientScopeError,
   isNetworkError,
   isOnlineStatus,
+  isPlanLimitError,
   normalizeQueueUrl,
   normalizeTags,
   resolveIsNew,
@@ -57,6 +62,20 @@ function buildItemUrl(server, itemId) {
       return "";
     }
     return itemUrl.href;
+  } catch {
+    return "";
+  }
+}
+
+function buildBillingUrl(server) {
+  const base = toSafeServerUrl(server || DEFAULT_SERVER);
+  if (!base) return "";
+  try {
+    const billingUrl = new URL(`${base}/billing`);
+    if (billingUrl.protocol !== "http:" && billingUrl.protocol !== "https:") {
+      return "";
+    }
+    return billingUrl.href;
   } catch {
     return "";
   }
@@ -139,6 +158,20 @@ document.addEventListener("DOMContentLoaded", () => {
     statusOpenLibrary.style.display = "none";
     statusDiv.appendChild(statusOpenLibrary);
   }
+  let statusUpgrade = document.getElementById("status-upgrade");
+  if (!statusUpgrade && statusDiv && typeof statusDiv.appendChild === "function" && typeof document.createElement === "function") {
+    statusUpgrade = document.createElement("a");
+    statusUpgrade.id = "status-upgrade";
+    statusUpgrade.href = "#";
+    statusUpgrade.className = "status-link";
+    statusUpgrade.setAttribute?.("target", "_blank");
+    statusUpgrade.setAttribute?.("rel", "noopener noreferrer");
+    statusUpgrade.target = "_blank";
+    statusUpgrade.rel = "noopener noreferrer";
+    statusUpgrade.textContent = "Upgrade";
+    statusUpgrade.style.display = "none";
+    statusDiv.appendChild(statusUpgrade);
+  }
   const dupeDiv = document.getElementById("dupe");
   const retryActions = document.getElementById("retry-actions");
   const retryBtn = document.getElementById("retry-btn");
@@ -173,11 +206,24 @@ document.addEventListener("DOMContentLoaded", () => {
     openPanelBtn.style.display = "none";
   }
 
+  function clearStatusErrorKind() {
+    if (!statusDiv) return;
+    if (typeof statusDiv.removeAttribute === "function") {
+      statusDiv.removeAttribute("data-error-kind");
+    } else if (statusDiv.dataset) {
+      delete statusDiv.dataset.errorKind;
+    }
+  }
+
   function hideStatusExtras({ keepReauth = false } = {}) {
     lastSavedItemId = "";
     if (statusOpenLibrary) {
       statusOpenLibrary.href = "#";
       if (statusOpenLibrary.style) statusOpenLibrary.style.display = "none";
+    }
+    if (statusUpgrade) {
+      statusUpgrade.href = "#";
+      if (statusUpgrade.style) statusUpgrade.style.display = "none";
     }
     if (retryBtn) retryBtn.style.display = "none";
     if (!keepReauth) {
@@ -193,9 +239,22 @@ document.addEventListener("DOMContentLoaded", () => {
       dismissible = true,
       showLibraryLink = false,
       itemId = "",
+      showUpgradeLink = false,
+      errorKind = "",
       keepReauthOnDismiss = false,
     } = {}
   ) {
+    if (statusDiv) {
+      if (errorKind === "plan_limit" || errorKind === "insufficient_scope") {
+        if (typeof statusDiv.setAttribute === "function") {
+          statusDiv.setAttribute("data-error-kind", errorKind);
+        } else if (statusDiv.dataset) {
+          statusDiv.dataset.errorKind = errorKind;
+        }
+      } else {
+        clearStatusErrorKind();
+      }
+    }
     lastSavedItemId = showLibraryLink && itemId ? String(itemId).trim() : "";
     if (statusOpenLibrary) {
       const candidateHref = showLibraryLink ? buildItemUrl(activeServer, lastSavedItemId) : "";
@@ -218,11 +277,23 @@ document.addEventListener("DOMContentLoaded", () => {
         statusOpenLibrary.style.display = safeHref !== "#" ? "inline-flex" : "none";
       }
     }
+    if (statusUpgrade) {
+      const billingHref = showUpgradeLink ? buildBillingUrl(activeServer) : "";
+      statusUpgrade.href = billingHref || "#";
+      statusUpgrade.setAttribute?.("target", "_blank");
+      statusUpgrade.setAttribute?.("rel", "noopener noreferrer");
+      statusUpgrade.target = "_blank";
+      statusUpgrade.rel = "noopener noreferrer";
+      if (statusUpgrade.style) {
+        statusUpgrade.style.display = billingHref ? "inline-flex" : "none";
+      }
+    }
     setMessage(statusDiv, text, {
       className,
       dismissible,
       onDismiss: () => {
         showingOfflineStatus = false;
+        clearStatusErrorKind();
         const keepReauth =
           keepReauthOnDismiss ||
           Boolean(reauthBtn && reauthBtn.style?.display && reauthBtn.style.display !== "none");
@@ -234,6 +305,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function clearStatus() {
     showingOfflineStatus = false;
+    clearStatusErrorKind();
     hideStatusExtras();
     clearMessage(statusDiv);
   }
@@ -382,6 +454,9 @@ document.addEventListener("DOMContentLoaded", () => {
     },
     onAuthError: () => {
       markSignedOut({ showStatus: true });
+    },
+    onNonRetryableError: (err) => {
+      showSaveError(err);
     },
   });
 
@@ -558,6 +633,57 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function savePendingDraftInactive(url) {
+    if (!url) return;
+    if (!activeAttemptId) {
+      activeAttemptId = generateAttemptId();
+    }
+    chrome.storage?.local?.set?.({
+      kfmPendingSave: {
+        attemptId: activeAttemptId,
+        createdAt: Date.now(),
+        url,
+        title: titleInput ? titleInput.value : "",
+        tags: tagsInput ? tagsInput.value : "",
+        autoSave: false,
+      },
+    });
+  }
+
+  async function showSaveError(err, { restoreDraft = false, url = "" } = {}) {
+    if (isPlanLimitError(err)) {
+      if (restoreDraft && url) {
+        savePendingDraftInactive(url);
+      }
+      hideStatusExtras();
+      setStatus(MSG_PLAN_LIMIT, {
+        className: "status error",
+        dismissible: true,
+        showUpgradeLink: true,
+        errorKind: "plan_limit",
+      });
+      return;
+    }
+    if (isInsufficientScopeError(err)) {
+      if (restoreDraft && url) {
+        savePendingDraftInactive(url);
+      }
+      hideStatusExtras();
+      setStatus(MSG_INSUFFICIENT_SCOPE, {
+        className: "status error",
+        dismissible: true,
+        errorKind: "insufficient_scope",
+        keepReauthOnDismiss: true,
+      });
+      if (reauthBtn) reauthBtn.style.display = "inline-flex";
+      if (retryActions) retryActions.classList.add("active");
+      return;
+    }
+    if (isAuthError(err)) {
+      await markSignedOut({ saveDraft: Boolean(url), url });
+    }
+  }
+
   function restoreLastStatus(last) {
     if (hasSavedInSession) return;
     if (last && Date.now() - last.at < 60000 && statusDiv) {
@@ -567,6 +693,12 @@ document.addEventListener("DOMContentLoaded", () => {
           dismissible: true,
           showLibraryLink: true,
           itemId: last.id || "",
+        });
+      } else if (last.errorKind === "plan_limit" || last.errorKind === "insufficient_scope") {
+        showSaveError({
+          kind: last.errorKind,
+          code: last.code,
+          message: last.error,
         });
       } else {
         const errText = isNetworkError({ message: last.error })
@@ -970,6 +1102,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return inFlightSave;
     }
     hasSavedInSession = true;
+    clearStatusErrorKind();
 
     const rawUrl = urlInput ? urlInput.value.trim() : "";
     if (!rawUrl || isSkippableUrl(rawUrl)) {
@@ -1027,8 +1160,12 @@ document.addEventListener("DOMContentLoaded", () => {
             dismissible: true,
           });
           showConfig();
-        } else if (err.status === 401 || err.message === "Signed out, sign in again") {
-          await markSignedOut({ saveDraft: true, url: rawUrl });
+        } else if (
+          isPlanLimitError(err) ||
+          isInsufficientScopeError(err) ||
+          isAuthError(err)
+        ) {
+          await showSaveError(err, { restoreDraft: clearPendingFirst, url: rawUrl });
         } else if (isNetworkError(err, { isOnline: isOnline() })) {
           const browserOnline = isOnline();
           queueNoticeDismissed = false;
@@ -1089,8 +1226,18 @@ document.addEventListener("DOMContentLoaded", () => {
     if (dest) chrome.tabs?.create({ url: dest });
   }
 
+  function openBillingTab(e) {
+    const dest = buildBillingUrl(activeServer);
+    if (!dest) return;
+    if (chrome.tabs?.create) {
+      e?.preventDefault?.();
+      chrome.tabs.create({ url: dest });
+    }
+  }
+
   openLibraryBtn?.addEventListener("click", openLibraryTab);
   statusOpenLibrary?.addEventListener("click", openSavedItemTab);
+  statusUpgrade?.addEventListener("click", openBillingTab);
 
   if (typeof chrome === "undefined" || !chrome.sidePanel) {
     if (openPanelBtn) openPanelBtn.style.display = "none";
