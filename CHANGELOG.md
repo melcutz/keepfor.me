@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-15
+
 ### Added
 - **Store-ready browser extension for Chrome Web Store and Mozilla Add-ons** (GitHub issue #175):
   - One-click OAuth 2.1 PKCE sign-in with automatic token exchange, transparent token refresh, and persisted sign-in error recovery.

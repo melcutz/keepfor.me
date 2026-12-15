@@ -7,7 +7,7 @@ Automated Selenium + geckodriver smoke suite for the Keepfor.me Firefox MV3 exte
 Two scripts provide end-to-end verification without manual clicking:
 
 1. `scripts/firefox_smoke.py` builds (or loads via `--xpi` / `--zip`) the Firefox extension package, installs it as a temporary add-on in a clean Firefox profile, opens `popup.html` in tab mode with a pinned extension UUID, verifies the OAuth PKCE `S256` start flow, and (when QA credentials are provided) signs in, saves a unique nonce-tagged URL, deletes only that item, and cleans up.
-2. `scripts/amo_button_check.py` loads the public listing on `addons.mozilla.org` once in a clean temporary profile, verifies the "Add to Firefox" button points to an `.xpi` path for the expected version (default `0.3.0`), and performs an informational click check on the Firefox install prompt.
+2. `scripts/amo_button_check.py` loads the public listing on `addons.mozilla.org` once in a clean temporary profile, verifies the "Add to Firefox" button points to an `.xpi` path for the expected version (defaults to the version in `browser-extension/manifest.json` and can be overridden with `--version`), and performs an informational click check on the Firefox install prompt.
 
 ## Environment Variables
 

@@ -461,7 +461,7 @@ This creates deterministic packages `keepfor-chrome-<version>.zip` and `keepfor-
 To lint the Firefox package with Mozilla's official linter:
 
 ```bash
-unzip -q dist/extension/keepfor-firefox-0.3.0.zip -d /tmp/keepfor-firefox
+unzip -q dist/extension/keepfor-firefox-0.3.1.zip -d /tmp/keepfor-firefox
 npx --yes web-ext lint --source-dir /tmp/keepfor-firefox
 ```
 
