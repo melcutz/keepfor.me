@@ -20,6 +20,13 @@ import pytest
 from scripts import amo_button_check, firefox_smoke
 
 
+def _manifest_version() -> str:
+    manifest_path = (
+        Path(__file__).resolve().parent.parent / "browser-extension" / "manifest.json"
+    )
+    return json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
+
+
 def test_modules_import_without_selenium_or_mitmproxy(monkeypatch):
     monkeypatch.setitem(sys.modules, "selenium", None)
     monkeypatch.setitem(sys.modules, "mitmproxy", None)
@@ -398,40 +405,47 @@ def test_run_smoke_missing_credentials_skips_after_oauth_start(monkeypatch, tmp_
 
 
 def test_validate_amo_install_href():
+    ver = _manifest_version()
     ok, path, reason = amo_button_check.validate_amo_install_href(
-        "https://addons.mozilla.org/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi?src=dp-btn-primary",
-        "0.3.0",
+        f"https://addons.mozilla.org/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi?src=dp-btn-primary",
+        ver,
     )
     assert ok is True
-    assert path == "/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi"
+    assert path == f"/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi"
     assert "src=" not in reason
     assert "addons.mozilla.org" not in reason
 
     ok, path, _ = amo_button_check.validate_amo_install_href(
-        "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-0.3.0-fx.xpi",
-        "0.3.0",
+        f"https://addons.mozilla.org/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi"
+    )
+    assert ok is True
+    assert path == f"/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi"
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        f"https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-{ver}-fx.xpi",
+        ver,
     )
     assert ok is True
 
     ok, path, _ = amo_button_check.validate_amo_install_href(
         "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-0.2.9.xpi",
-        "0.3.0",
+        ver,
     )
     assert ok is False
 
     ok, path, _ = amo_button_check.validate_amo_install_href(
-        "https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-10.3.0.xpi",
-        "0.3.0",
+        f"https://addons.mozilla.org/firefox/downloads/file/123/keepfor_me-1{ver}.xpi",
+        ver,
     )
     assert ok is False
 
     ok, path, _ = amo_button_check.validate_amo_install_href(
         "https://addons.mozilla.org/en-US/firefox/addon/keepfor-me/",
-        "0.3.0",
+        ver,
     )
     assert ok is False
 
-    ok, path, _ = amo_button_check.validate_amo_install_href(None, "0.3.0")
+    ok, path, _ = amo_button_check.validate_amo_install_href(None, ver)
     assert ok is False
     assert path == ""
 
@@ -466,13 +480,14 @@ def test_amo_helpers_mode_classification_and_exit_code():
     assert amo_button_check.amo_exit_code(True) == 0
     assert amo_button_check.amo_exit_code(False) == 1
 
+    ver = _manifest_version()
     report = amo_button_check.format_amo_report(
         listing_url=amo_button_check.DEFAULT_AMO_URL,
-        expected_version="0.3.0",
+        expected_version=ver,
         mode="headless",
         button_passed=True,
         button_reason="ok",
-        href_path="/firefox/downloads/file/5378018/keepfor_me-0.3.0.xpi",
+        href_path=f"/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi",
         click_behavior="nothing_happened",
         click_detail="suppressed",
     )
@@ -706,7 +721,7 @@ def test_add_host_permission_to_manifest_and_prepare_addon_copy(tmp_path):
     assert updated2["host_permissions"] == updated["host_permissions"]
 
     # Zip preparation leaves original zip untouched for staging
-    src_zip = tmp_path / "src" / "keepfor-firefox-0.3.0.zip"
+    src_zip = tmp_path / "src" / f"keepfor-firefox-{_manifest_version()}.zip"
     src_zip.parent.mkdir(parents=True)
     with zipfile.ZipFile(src_zip, "w") as zf:
         zf.writestr("manifest.json", json.dumps(base_manifest))
@@ -781,7 +796,7 @@ def test_build_ca_policies_json_and_missing_mitmproxy(monkeypatch, tmp_path):
 
 
 def test_run_smoke_staging_proxy_and_manifest_wiring(monkeypatch, tmp_path):
-    src_zip = tmp_path / "keepfor-firefox-0.3.0.zip"
+    src_zip = tmp_path / f"keepfor-firefox-{_manifest_version()}.zip"
     with zipfile.ZipFile(src_zip, "w") as zf:
         zf.writestr(
             "manifest.json",
@@ -1379,3 +1394,96 @@ def test_run_cleanup_no_stored_token_after_save_failure(monkeypatch):
     )
     assert other_error_after_save_fail["status"] == "PASS"
     assert other_error_after_save_fail["reason"] == "leftover check error: HTTP 500"
+
+
+def test_amo_default_version_follows_manifest_and_ignores_cwd(monkeypatch, tmp_path):
+    manifest_ver = _manifest_version()
+    assert amo_button_check.DEFAULT_EXPECTED_VERSION == manifest_ver
+    assert amo_button_check.load_manifest_version() == manifest_ver
+
+    # Running from another cwd with a decoy manifest must still read the repo manifest.
+    decoy_dir = tmp_path / "browser-extension"
+    decoy_dir.mkdir()
+    (decoy_dir / "manifest.json").write_text(
+        json.dumps({"version": "9.9.9"}), encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    assert amo_button_check.load_manifest_version() == manifest_ver
+
+
+def test_amo_validate_0_3_1_href_passes_when_manifest_is_0_3_1():
+    manifest_ver = _manifest_version()
+    if manifest_ver == "0.3.1":
+        ok, path, _ = amo_button_check.validate_amo_install_href(
+            "/firefox/downloads/file/5378018/keepfor_me-0.3.1.xpi"
+        )
+        assert ok is True
+        assert path == "/firefox/downloads/file/5378018/keepfor_me-0.3.1.xpi"
+
+    ok, path, _ = amo_button_check.validate_amo_install_href(
+        f"/firefox/downloads/file/5378018/keepfor_me-{manifest_ver}.xpi",
+        amo_button_check.load_manifest_version(),
+    )
+    assert ok is True
+    assert path == f"/firefox/downloads/file/5378018/keepfor_me-{manifest_ver}.xpi"
+
+
+def test_amo_main_uses_manifest_version_and_version_override(monkeypatch, tmp_path):
+    seen_versions: list[str] = []
+
+    def _fake_run_amo_check(**kwargs):
+        ver = kwargs["expected_version"]
+        seen_versions.append(ver)
+        return 0, amo_button_check.format_amo_report(
+            listing_url=kwargs["listing_url"],
+            expected_version=ver,
+            mode="headless",
+            button_passed=True,
+            button_reason="ok",
+            href_path=f"/firefox/downloads/file/5378018/keepfor_me-{ver}.xpi",
+            click_behavior="nothing_happened",
+            click_detail="ok",
+        )
+
+    monkeypatch.setattr(amo_button_check, "run_amo_check", _fake_run_amo_check)
+
+    assert amo_button_check.main([]) == 0
+    assert seen_versions[-1] == _manifest_version()
+
+    assert amo_button_check.main(["--version", "0.4.0"]) == 0
+    assert seen_versions[-1] == "0.4.0"
+
+    # Explicit --version overrides even when manifest cannot be read.
+    monkeypatch.setattr(amo_button_check, "MANIFEST_PATH", tmp_path / "missing.json")
+    assert amo_button_check.main(["--version", "0.5.0"]) == 0
+    assert seen_versions[-1] == "0.5.0"
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        None,
+        "{not valid json",
+        "[]",
+        json.dumps({"name": "Keepfor.me"}),
+        json.dumps({"version": "   "}),
+    ],
+)
+def test_amo_main_fails_clearly_when_manifest_unreadable_or_missing_version(
+    monkeypatch, tmp_path, capsys, raw_content
+):
+    bad_manifest = tmp_path / "manifest.json"
+    if raw_content is not None:
+        bad_manifest.write_text(raw_content, encoding="utf-8")
+
+    def _boom(**_kwargs):
+        raise AssertionError("run_amo_check must not run when manifest version fails")
+
+    monkeypatch.setattr(amo_button_check, "MANIFEST_PATH", bad_manifest)
+    monkeypatch.setattr(amo_button_check, "run_amo_check", _boom)
+
+    rc = amo_button_check.main([])
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert "0.3.0" not in captured.err
+    assert str(bad_manifest) in captured.err
