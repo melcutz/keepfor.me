@@ -2,7 +2,7 @@
 
 This file provides store listing details and instructions for the repository owner to submit the extension to the Chrome Web Store and Mozilla Add-ons (AMO).
 
-> **Current Status**: All packages and store assets have been prepared and validated locally. Nothing has been published or submitted to any store.
+> **Current Status**: Extension 0.3.1 is live in both the Chrome Web Store and Mozilla Add-ons (AMO).
 
 ## Extension Metadata
 

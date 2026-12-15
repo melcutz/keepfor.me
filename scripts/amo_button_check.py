@@ -6,7 +6,8 @@
 
 Loads the public AMO listing once in a clean temporary Firefox profile and checks:
   (a) PASS/FAIL: the "Add to Firefox" button is present and points to an .xpi
-      for the expected version (default: 0.3.0), reporting the href path only.
+      for the expected version (default: version from
+      browser-extension/manifest.json), reporting the href path only.
   (b) INFO: clicks the button with a bounded wait and inspects Firefox chrome
       notifications/navigation to observe whether an install prompt appeared,
       was blocked, or did nothing (automation often suppresses AMO prompts).
@@ -28,9 +29,40 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlparse
 
 DEFAULT_AMO_URL = "https://addons.mozilla.org/en-US/firefox/addon/keepfor-me/"
-DEFAULT_EXPECTED_VERSION = "0.3.0"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO_ROOT / "browser-extension" / "manifest.json"
 DEFAULT_TIMEOUT = 45
 CLICK_OBSERVE_SECONDS = 6.0
+
+
+def load_manifest_version(manifest_path: Path | None = None) -> str:
+    """Read the extension version from browser-extension/manifest.json."""
+    path = MANIFEST_PATH if manifest_path is None else manifest_path
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Could not read extension version from {path}: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Expected JSON object in {path}, got {type(data).__name__}")
+
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError(f"Missing or empty 'version' in {path}")
+    return version.strip()
+
+
+def _resolve_default_expected_version() -> str:
+    try:
+        return load_manifest_version()
+    except RuntimeError:
+        return ""
+
+
+DEFAULT_EXPECTED_VERSION = _resolve_default_expected_version()
 
 
 def validate_amo_install_href(
@@ -242,13 +274,16 @@ def _find_install_button(driver: Any, by_cls: Any) -> Any | None:
 def run_amo_check(
     *,
     listing_url: str = DEFAULT_AMO_URL,
-    expected_version: str = DEFAULT_EXPECTED_VERSION,
+    expected_version: str | None = None,
     headless: bool = True,
     firefox_bin: str | None = None,
     geckodriver_path: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> tuple[int, dict[str, Any]]:
     """Run the read-only AMO listing button and click check."""
+    resolved_version = (
+        load_manifest_version() if expected_version is None else expected_version
+    )
     webdriver, options_cls, service_cls, by_cls, wait_cls = _import_selenium()
     mode = detect_execution_mode(headless)
     fb = (
@@ -308,7 +343,7 @@ def run_amo_check(
         else:
             href = btn.get_attribute("href")
             button_passed, href_path, button_reason = validate_amo_install_href(
-                href, expected_version
+                href, resolved_version
             )
 
             # (b) Informational click test
@@ -377,7 +412,7 @@ def run_amo_check(
 
     report = format_amo_report(
         listing_url=listing_url,
-        expected_version=expected_version,
+        expected_version=resolved_version,
         mode=mode,
         button_passed=button_passed,
         button_reason=button_reason,
@@ -406,10 +441,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--version",
-        default=DEFAULT_EXPECTED_VERSION,
+        default=None,
         help=(
-            f"Expected extension version in .xpi href "
-            f"(default: {DEFAULT_EXPECTED_VERSION})"
+            "Expected extension version in .xpi href "
+            "(default: version from browser-extension/manifest.json)"
         ),
     )
     parser.add_argument(
@@ -438,9 +473,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.version is not None:
+        expected_version = args.version
+    else:
+        try:
+            expected_version = load_manifest_version()
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
     exit_code, report = run_amo_check(
         listing_url=args.url,
-        expected_version=args.version,
+        expected_version=expected_version,
         headless=bool(args.headless),
         timeout=max(10, int(args.timeout)),
     )
