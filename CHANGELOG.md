@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Browser extension store listing keyword proposal** (GitHub issue #208): added a reviewed keyword-optimization proposal in `browser-extension/store/listing-proposal.md` (with updated store copy in `description-short.txt` and `description-long.txt`, store metadata ownership notes for Chrome Web Store and Firefox AMO, offline validation tests, and no store publish or manifest version bump).
+
 ## [0.3.1] - 2026-12-15
 
 ### Added
