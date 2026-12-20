@@ -20,6 +20,7 @@ window.KFM_CONFIG = window.KFM_CONFIG || {
 
 document.addEventListener('DOMContentLoaded', () => {
   initGlobalCTAs();
+  initUtmPassthrough();
   initContextShowcase();
   initReaderPreview();
   initPricingToggle();
@@ -63,6 +64,149 @@ function initGlobalCTAs() {
     }
   });
 }
+
+/* ==========================================================================
+   1b. UTM & Referrer Attribution Passthrough
+   Forwards utm_source, utm_medium, and utm_campaign (or external referrer host)
+   to app.keepfor.me and internal keepfor.me links without cookies or storage.
+   ========================================================================== */
+
+const KFM_UTM_KEYS = ['utm_source', 'utm_medium', 'utm_campaign'];
+const KFM_UTM_MAX_LEN = 200;
+const KFM_APP_HOST = 'app.keepfor.me';
+const KFM_INTERNAL_HOSTS = new Set(['keepfor.me', 'www.keepfor.me', KFM_APP_HOST]);
+
+function sanitizeUtmValue(value) {
+  if (value === null || value === undefined) return '';
+  return String(value).trim().slice(0, KFM_UTM_MAX_LEN).trim();
+}
+
+function getPassthroughParams() {
+  const searchParams = new URLSearchParams(window.location.search);
+  const utms = {};
+  let hasLandingUtm = false;
+
+  KFM_UTM_KEYS.forEach((key) => {
+    const clean = sanitizeUtmValue(searchParams.get(key));
+    if (clean) {
+      utms[key] = clean;
+      hasLandingUtm = true;
+    }
+  });
+
+  if (hasLandingUtm) {
+    return utms;
+  }
+
+  const rawReferrer = document.referrer;
+  if (!rawReferrer) {
+    return {};
+  }
+
+  try {
+    const refUrl = new URL(rawReferrer);
+    if (refUrl.protocol !== 'http:' && refUrl.protocol !== 'https:') {
+      return {};
+    }
+    const refHost = sanitizeUtmValue(refUrl.hostname.toLowerCase());
+    const currentHost = (window.location.hostname || '').toLowerCase();
+    if (!refHost || KFM_INTERNAL_HOSTS.has(refHost) || refHost === currentHost) {
+      return {};
+    }
+    return {
+      utm_source: refHost,
+      utm_medium: 'referral'
+    };
+  } catch (err) {
+    return {};
+  }
+}
+
+function isPassthroughTarget(url) {
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return false;
+  }
+  const hostname = url.hostname.toLowerCase();
+  return KFM_INTERNAL_HOSTS.has(hostname) || url.origin === window.location.origin;
+}
+
+function formatHrefWithSearch(trimmedHref, url) {
+  if (/^https?:/i.test(trimmedHref)) {
+    return url.toString();
+  }
+  const hashIdx = trimmedHref.indexOf('#');
+  const hashPart = hashIdx === -1 ? '' : trimmedHref.slice(hashIdx);
+  const beforeHash = hashIdx === -1 ? trimmedHref : trimmedHref.slice(0, hashIdx);
+  const queryIdx = beforeHash.indexOf('?');
+  let basePart = queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
+  if (basePart === '.' || basePart === '..') {
+    basePart += '/';
+  }
+  return `${basePart}${url.search}${hashPart}`;
+}
+
+function appendUtmParams(rawHref, params) {
+  if (!rawHref || !params) return rawHref;
+  const entries = Object.entries(params);
+  if (!entries.length) return rawHref;
+
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#')) {
+    return rawHref;
+  }
+
+  try {
+    const url = new URL(trimmed, window.location.href);
+    if (!isPassthroughTarget(url)) {
+      return rawHref;
+    }
+
+    let changed = false;
+    entries.forEach(([key, value]) => {
+      if (value && !url.searchParams.has(key)) {
+        url.searchParams.set(key, value);
+        changed = true;
+      }
+    });
+
+    return changed ? formatHrefWithSearch(trimmed, url) : rawHref;
+  } catch (err) {
+    return rawHref;
+  }
+}
+
+function updateLinkHref(anchor, params) {
+  const rawHref = anchor.getAttribute('href');
+  const nextHref = appendUtmParams(rawHref, params);
+  if (nextHref !== rawHref) {
+    anchor.setAttribute('href', nextHref);
+  }
+}
+
+function initUtmPassthrough() {
+  const params = getPassthroughParams();
+  if (Object.keys(params).length) {
+    document.querySelectorAll('a[href]').forEach((anchor) => {
+      updateLinkHref(anchor, params);
+    });
+  }
+
+  const refreshTargetLink = (event) => {
+    const target = event.target;
+    const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
+    if (!anchor) return;
+    updateLinkHref(anchor, getPassthroughParams());
+  };
+
+  ['click', 'auxclick', 'contextmenu'].forEach((eventName) => {
+    document.addEventListener(eventName, refreshTargetLink);
+  });
+}
+
+window.kfmRedirectWithUtm = function kfmRedirectWithUtm(baseUrl) {
+  const target = appendUtmParams(baseUrl, getPassthroughParams());
+  window.location.replace(target);
+};
 
 /* ==========================================================================
    2. Interactive Context Showcase

@@ -6,8 +6,15 @@
   <title>Redirecting to Keepfor Cloud…</title>
   <meta name="robots" content="noindex">
   <link rel="canonical" href="https://app.keepfor.me/auth/register">
-  <meta http-equiv="refresh" content="0; url=https://app.keepfor.me/auth/register">
-  <script>location.replace("https://app.keepfor.me/auth/register");</script>
+  <noscript><meta http-equiv="refresh" content="0; url=https://app.keepfor.me/auth/register"></noscript>
+  <script src="/assets/js/site.js"></script>
+  <script>
+    if (typeof window.kfmRedirectWithUtm === 'function') {
+      window.kfmRedirectWithUtm('https://app.keepfor.me/auth/register');
+    } else {
+      location.replace('https://app.keepfor.me/auth/register');
+    }
+  </script>
 </head>
 <body>
   <p>Redirecting to <a href="https://app.keepfor.me/auth/register">app.keepfor.me/auth/register</a>…</p>
