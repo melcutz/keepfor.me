@@ -108,18 +108,45 @@ def _collect_app_hrefs(page) -> list[str]:
     )
 
 
-def _collect_non_app_hrefs(page) -> list[str]:
+def _collect_internal_hrefs(page) -> list[str]:
     return page.eval_on_selector_all(
         "a[href]",
         """els => els
             .map(el => el.getAttribute('href'))
             .filter(href => {
                 if (!href) return false;
+                const trimmed = href.trim();
+                if (!trimmed || trimmed.startsWith('#')) return false;
                 try {
-                    const u = new URL(href, window.location.href);
-                    return u.hostname.toLowerCase() !== 'app.keepfor.me';
+                    const u = new URL(trimmed, window.location.href);
+                    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+                    const host = u.hostname.toLowerCase();
+                    if (host === 'app.keepfor.me') return false;
+                    return u.origin === window.location.origin || host === 'keepfor.me' || host === 'www.keepfor.me';
                 } catch {
                     return false;
+                }
+            })""",
+    )
+
+
+def _collect_untouched_hrefs(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "a[href]",
+        """els => els
+            .map(el => el.getAttribute('href'))
+            .filter(href => {
+                if (!href) return false;
+                const trimmed = href.trim();
+                if (!trimmed || trimmed.startsWith('#')) return true;
+                try {
+                    const u = new URL(trimmed, window.location.href);
+                    if (u.protocol !== 'https:' && u.protocol !== 'http:') return true;
+                    const host = u.hostname.toLowerCase();
+                    if (host === 'app.keepfor.me' || host === 'keepfor.me' || host === 'www.keepfor.me') return false;
+                    return u.origin !== window.location.origin;
+                } catch {
+                    return true;
                 }
             })""",
     )
@@ -162,11 +189,33 @@ def test_all_pages_forward_utms_and_preserve_existing_params(browser, local_serv
                     assert root_qs.get("utm_source") == ["producthunt"]
                     assert root_qs.get("utm_medium") == ["launch"]
 
-            # Non-app links must never get utm_ params added
-            for non_app_href in _collect_non_app_hrefs(page):
-                non_app_qs = parse_qs(urlparse(non_app_href).query)
-                for key in ("utm_source", "utm_medium", "utm_campaign"):
-                    assert key not in non_app_qs, f"{path}: non-app link {non_app_href} modified"
+            # Internal keepfor.me links must also carry UTMs and preserve relative form
+            internal_hrefs = _collect_internal_hrefs(page)
+            assert internal_hrefs, f"{path}: expected at least one internal keepfor.me link"
+            for internal_href in internal_hrefs:
+                if not internal_href.startswith("http") and not internal_href.startswith("//"):
+                    assert internal_href.startswith("/"), f"{path}: expected root-relative link, got {internal_href}"
+                internal_qs = parse_qs(urlparse(internal_href).query)
+                assert internal_qs.get("utm_source") == ["producthunt"], (
+                    f"{path}: bad utm_source on internal link {internal_href}"
+                )
+                assert internal_qs.get("utm_medium") == ["launch"], (
+                    f"{path}: bad utm_medium on internal link {internal_href}"
+                )
+                assert internal_qs.get("utm_campaign") == ["spring26"], (
+                    f"{path}: bad utm_campaign on internal link {internal_href}"
+                )
+
+            # Fragment-only, mailto/tel/javascript, and external non-app links must remain untouched
+            for untouched_href in _collect_untouched_hrefs(page):
+                if untouched_href.startswith("#"):
+                    assert "?" not in untouched_href, f"{path}: fragment link modified: {untouched_href}"
+                else:
+                    untouched_qs = parse_qs(urlparse(untouched_href).query)
+                    for key in ("utm_source", "utm_medium", "utm_campaign"):
+                        assert key not in untouched_qs, (
+                            f"{path}: non-target link {untouched_href} modified"
+                        )
 
             # Runtime privacy check: no cookies or web storage set
             assert page.evaluate("document.cookie") == ""
@@ -348,8 +397,12 @@ def test_internal_or_empty_referrer_leaves_app_links_unchanged(browser, local_se
     finally:
         context.close()
 
-    # 3. Referrer from keepfor.me and www.keepfor.me
-    for internal_ref in ("https://keepfor.me/pricing/", "https://www.keepfor.me/"):
+    # 3. Referrer from keepfor.me, www.keepfor.me, and app.keepfor.me
+    for internal_ref in (
+        "https://keepfor.me/pricing/",
+        "https://www.keepfor.me/",
+        "https://app.keepfor.me/library",
+    ):
         ctx = browser.new_context()
         p = ctx.new_page()
         try:
@@ -364,6 +417,8 @@ def test_internal_or_empty_referrer_leaves_app_links_unchanged(browser, local_se
             assert p.evaluate("document.referrer") == internal_ref
             for href in _collect_app_hrefs(p):
                 assert "utm_" not in href, f"Unexpected utm param for {internal_ref}: {href}"
+            for href in _collect_internal_hrefs(p):
+                assert "utm_" not in href, f"Unexpected utm param on internal link for {internal_ref}: {href}"
         finally:
             ctx.close()
 
@@ -459,7 +514,14 @@ def test_redirect_pages_forward_utms_and_referrer(browser, local_server):
         "utm_medium": ["referral"],
     }
 
-    # 4. /auth/register/ with no UTMs and no referrer
+    # 4. /auth/register/ with app.keepfor.me referrer redirects bare
+    reqs_app_ref = _capture_redirect(
+        f"{base_url}/auth/register/",
+        referrer="https://app.keepfor.me/library",
+    )
+    assert reqs_app_ref == ["https://app.keepfor.me/auth/register"]
+
+    # 5. /auth/register/ with no UTMs and no referrer
     reqs_plain = _capture_redirect(f"{base_url}/auth/register/")
     assert reqs_plain == ["https://app.keepfor.me/auth/register"]
 
@@ -511,6 +573,286 @@ def test_click_through_start_free_trial_sends_utms(browser, local_server):
         context.close()
 
 
+def test_utm_landing_internal_navigation_multi_hop_then_signup(browser, local_server):
+    base_url = f"http://127.0.0.1:{local_server}"
+    context = browser.new_context()
+    page = context.new_page()
+    requested = []
+
+    def handle_route(route):
+        requested.append(route.request.url)
+        route.abort()
+
+    page.route("https://app.keepfor.me/**", handle_route)
+    try:
+        # Hop 1: land on / with UTMs, click Pricing
+        page.goto(
+            f"{base_url}/?utm_source=producthunt&utm_medium=launch",
+            wait_until="domcontentloaded",
+        )
+        page.locator('header a[href^="/pricing/"]').first.click()
+        page.wait_for_load_state("domcontentloaded")
+
+        pricing_parsed = urlparse(page.url)
+        assert pricing_parsed.path == "/pricing/"
+        assert parse_qs(pricing_parsed.query) == {
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        pricing_app_hrefs = _collect_app_hrefs(page)
+        assert pricing_app_hrefs
+        for href in pricing_app_hrefs:
+            qs = parse_qs(urlparse(href).query)
+            assert qs.get("utm_source") == ["producthunt"]
+            assert qs.get("utm_medium") == ["launch"]
+
+        # Hop 2: click /claude-mcp/ from /pricing/, verify URL and app links (including scope=read)
+        page.locator('a[href^="/claude-mcp/"]').first.click()
+        page.wait_for_load_state("domcontentloaded")
+
+        mcp_parsed = urlparse(page.url)
+        assert mcp_parsed.path == "/claude-mcp/"
+        assert parse_qs(mcp_parsed.query) == {
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        mcp_app_hrefs = _collect_app_hrefs(page)
+        assert mcp_app_hrefs
+        for href in mcp_app_hrefs:
+            qs = parse_qs(urlparse(href).query)
+            assert qs.get("utm_source") == ["producthunt"]
+            assert qs.get("utm_medium") == ["launch"]
+
+        readonly_href = page.locator("a.connect-cta-readonly").get_attribute("href")
+        assert parse_qs(urlparse(readonly_href).query) == {
+            "scope": ["read"],
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        # Privacy holds after multi-hop internal navigation
+        assert page.evaluate("document.cookie") == ""
+        assert page.evaluate("window.localStorage.length") == 0
+        assert page.evaluate("window.sessionStorage.length") == 0
+
+        # Signup click on /claude-mcp/ keeps UTMs
+        try:
+            page.locator('a.kfm-primary-cta').first.click()
+        except PlaywrightError:
+            pass
+        assert requested == [
+            "https://app.keepfor.me/auth/register?utm_source=producthunt&utm_medium=launch"
+        ]
+    finally:
+        context.close()
+
+
+def test_external_referrer_internal_navigation_then_signup(browser, local_server):
+    base_url = f"http://127.0.0.1:{local_server}"
+    alt_origin = f"http://localhost:{local_server}"
+    context = browser.new_context()
+    page = context.new_page()
+    requested = []
+
+    def handle_route(route):
+        requested.append(route.request.url)
+        route.abort()
+
+    page.route("https://app.keepfor.me/**", handle_route)
+    try:
+        # Arrive on / from cross-origin external referrer
+        page.goto(
+            f"{alt_origin}/__ext_referrer__?from=hn&target={base_url}/",
+            wait_until="domcontentloaded",
+        )
+        page.locator("#go").click()
+        page.wait_for_load_state("domcontentloaded")
+
+        # Click internal Pricing link
+        page.locator('header a[href^="/pricing/"]').first.click()
+        page.wait_for_load_state("domcontentloaded")
+
+        pricing_parsed = urlparse(page.url)
+        assert pricing_parsed.path == "/pricing/"
+        assert parse_qs(pricing_parsed.query) == {
+            "utm_source": ["localhost"],
+            "utm_medium": ["referral"],
+        }
+        assert page.evaluate("document.referrer").startswith(base_url)
+
+        app_hrefs = _collect_app_hrefs(page)
+        assert app_hrefs
+        for href in app_hrefs:
+            qs = parse_qs(urlparse(href).query)
+            assert qs.get("utm_source") == ["localhost"]
+            assert qs.get("utm_medium") == ["referral"]
+
+        # Privacy holds after internal navigation from external referrer
+        assert page.evaluate("document.cookie") == ""
+        assert page.evaluate("window.localStorage.length") == 0
+        assert page.evaluate("window.sessionStorage.length") == 0
+
+        # Signup CTA on /pricing/ forwards referral attribution
+        try:
+            page.locator("a.kfm-primary-cta").first.click()
+        except PlaywrightError:
+            pass
+        assert requested == [
+            "https://app.keepfor.me/auth/register?utm_source=localhost&utm_medium=referral"
+        ]
+    finally:
+        context.close()
+
+
+def test_internal_links_preserve_query_hash_relative_form_and_skip_non_targets(browser, local_server):
+    base_url = f"http://127.0.0.1:{local_server}"
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.goto(
+            f"{base_url}/?utm_source=producthunt&utm_medium=launch",
+            wait_until="domcontentloaded",
+        )
+
+        # Existing root-relative link with hash (/#mcp) keeps root-relative form and hash
+        mcp_href = page.locator('a[href^="/?utm_source="][href$="#mcp"]').first.get_attribute("href")
+        assert mcp_href == "/?utm_source=producthunt&utm_medium=launch#mcp"
+
+        # Existing fragment-only and external non-app links stay unchanged on /
+        assert page.locator('a[href="#showcase"]').first.get_attribute("href") == "#showcase"
+        chrome_href = page.locator('a[href^="https://chromewebstore.google.com/"]').first.get_attribute("href")
+        assert "utm_" not in chrome_href
+        firefox_href = page.locator('a[href^="https://addons.mozilla.org/"]').first.get_attribute("href")
+        assert "utm_" not in firefox_href
+        github_href = page.locator('a[href^="https://github.com/"]').first.get_attribute("href")
+        assert "utm_" not in github_href
+
+        # Inject diverse internal and non-target links and verify click/contextmenu delegation refresh
+        page.evaluate(
+            """() => {
+                const specs = [
+                    { id: 'inj-query-hash', href: '/pricing/?plan=pro#faq' },
+                    { id: 'inj-existing-utm', href: '/pricing/?utm_source=docs&plan=pro#faq' },
+                    { id: 'inj-rel', href: '../pricing/?tier=personal#plans' },
+                    { id: 'inj-abs-kfm', href: 'https://keepfor.me/self-host/#edge' },
+                    { id: 'inj-abs-www', href: 'https://www.keepfor.me/pricing/?plan=pro' },
+                    { id: 'inj-frag', href: '#faq' },
+                    { id: 'inj-mailto', href: 'mailto:privacy@keepfor.me' },
+                    { id: 'inj-tel', href: 'tel:+15551234567' },
+                    { id: 'inj-js', href: 'javascript:void(0)' },
+                    { id: 'inj-oss', href: 'https://oss.keepfor.me' }
+                ];
+                for (const spec of specs) {
+                    const a = document.createElement('a');
+                    a.id = spec.id;
+                    a.href = spec.href;
+                    a.textContent = spec.id;
+                    a.addEventListener('click', (e) => e.preventDefault());
+                    document.body.appendChild(a);
+                }
+            }"""
+        )
+
+        # Trigger delegated contextmenu / click events to rewrite injected anchors
+        for link_id in (
+            "#inj-query-hash",
+            "#inj-existing-utm",
+            "#inj-rel",
+            "#inj-abs-kfm",
+            "#inj-abs-www",
+            "#inj-frag",
+            "#inj-mailto",
+            "#inj-tel",
+            "#inj-js",
+            "#inj-oss",
+        ):
+            page.locator(link_id).dispatch_event("contextmenu")
+
+        q_hash = page.locator("#inj-query-hash").get_attribute("href")
+        assert q_hash.startswith("/pricing/?")
+        assert urlparse(q_hash).fragment == "faq"
+        assert parse_qs(urlparse(q_hash).query) == {
+            "plan": ["pro"],
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        existing_utm = page.locator("#inj-existing-utm").get_attribute("href")
+        assert existing_utm.startswith("/pricing/?")
+        assert urlparse(existing_utm).fragment == "faq"
+        assert parse_qs(urlparse(existing_utm).query) == {
+            "utm_source": ["docs"],
+            "plan": ["pro"],
+            "utm_medium": ["launch"],
+        }
+
+        rel_href = page.locator("#inj-rel").get_attribute("href")
+        assert rel_href.startswith("../pricing/?")
+        assert urlparse(rel_href).fragment == "plans"
+        assert parse_qs(urlparse(rel_href).query) == {
+            "tier": ["personal"],
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        abs_kfm = page.locator("#inj-abs-kfm").get_attribute("href")
+        assert abs_kfm.startswith("https://keepfor.me/self-host/?")
+        assert urlparse(abs_kfm).fragment == "edge"
+        assert parse_qs(urlparse(abs_kfm).query) == {
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        abs_www = page.locator("#inj-abs-www").get_attribute("href")
+        assert abs_www.startswith("https://www.keepfor.me/pricing/?")
+        assert parse_qs(urlparse(abs_www).query) == {
+            "plan": ["pro"],
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+
+        assert page.locator("#inj-frag").get_attribute("href") == "#faq"
+        assert page.locator("#inj-mailto").get_attribute("href") == "mailto:privacy@keepfor.me"
+        assert page.locator("#inj-tel").get_attribute("href") == "tel:+15551234567"
+        assert page.locator("#inj-js").get_attribute("href") == "javascript:void(0)"
+        assert page.locator("#inj-oss").get_attribute("href") == "https://oss.keepfor.me"
+
+        # Verify click delegation re-applies UTMs on internal links if href was reset post-load
+        page.evaluate(
+            """() => {
+                document.querySelector('#inj-query-hash').setAttribute('href', '/pricing/?plan=pro#faq');
+            }"""
+        )
+        page.locator("#inj-query-hash").click()
+        reapplied = page.locator("#inj-query-hash").get_attribute("href")
+        assert parse_qs(urlparse(reapplied).query) == {
+            "plan": ["pro"],
+            "utm_source": ["producthunt"],
+            "utm_medium": ["launch"],
+        }
+        assert urlparse(reapplied).fragment == "faq"
+    finally:
+        context.close()
+
+
+def test_internal_links_unchanged_without_passthrough_params(browser, local_server):
+    base_url = f"http://127.0.0.1:{local_server}"
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        for path in ("/", "/pricing/"):
+            page.goto(f"{base_url}{path}", wait_until="domcontentloaded")
+            internal_hrefs = _collect_internal_hrefs(page)
+            assert internal_hrefs
+            for href in internal_hrefs:
+                assert "utm_" not in href, f"{path}: unexpected utm param on {href}"
+                assert "?" not in href, f"{path}: unexpected query added to {href}"
+    finally:
+        context.close()
+
+
 def test_static_no_analytics_no_storage_and_no_em_dashes():
     html_files = sorted(glob.glob(os.path.join(BASE_DIR, "**", "*.html"), recursive=True))
     assert html_files
@@ -540,6 +882,7 @@ def test_static_no_analytics_no_storage_and_no_em_dashes():
         "assets/js/site.js",
         "auth/register/index.html",
         "auth/login/index.html",
+        "docs/utm-passthrough.md",
         "scripts/test_utm_passthrough.py",
     ]:
         with open(os.path.join(BASE_DIR, rel), "r", encoding="utf-8") as f:

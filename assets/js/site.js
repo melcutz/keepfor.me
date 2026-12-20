@@ -68,13 +68,13 @@ function initGlobalCTAs() {
 /* ==========================================================================
    1b. UTM & Referrer Attribution Passthrough
    Forwards utm_source, utm_medium, and utm_campaign (or external referrer host)
-   to app.keepfor.me links without cookies or client storage.
+   to app.keepfor.me and internal keepfor.me links without cookies or storage.
    ========================================================================== */
 
 const KFM_UTM_KEYS = ['utm_source', 'utm_medium', 'utm_campaign'];
 const KFM_UTM_MAX_LEN = 200;
 const KFM_APP_HOST = 'app.keepfor.me';
-const KFM_INTERNAL_HOSTS = new Set(['keepfor.me', 'www.keepfor.me']);
+const KFM_INTERNAL_HOSTS = new Set(['keepfor.me', 'www.keepfor.me', KFM_APP_HOST]);
 
 function sanitizeUtmValue(value) {
   if (value === null || value === undefined) return '';
@@ -122,17 +122,42 @@ function getPassthroughParams() {
   }
 }
 
+function isPassthroughTarget(url) {
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return false;
+  }
+  const hostname = url.hostname.toLowerCase();
+  return KFM_INTERNAL_HOSTS.has(hostname) || url.origin === window.location.origin;
+}
+
+function formatHrefWithSearch(trimmedHref, url) {
+  if (/^https?:/i.test(trimmedHref)) {
+    return url.toString();
+  }
+  const hashIdx = trimmedHref.indexOf('#');
+  const hashPart = hashIdx === -1 ? '' : trimmedHref.slice(hashIdx);
+  const beforeHash = hashIdx === -1 ? trimmedHref : trimmedHref.slice(0, hashIdx);
+  const queryIdx = beforeHash.indexOf('?');
+  let basePart = queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
+  if (basePart === '.' || basePart === '..') {
+    basePart += '/';
+  }
+  return `${basePart}${url.search}${hashPart}`;
+}
+
 function appendUtmParams(rawHref, params) {
   if (!rawHref || !params) return rawHref;
   const entries = Object.entries(params);
   if (!entries.length) return rawHref;
 
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed.startsWith('#')) {
+    return rawHref;
+  }
+
   try {
-    const url = new URL(rawHref, window.location.href);
-    if (
-      (url.protocol !== 'https:' && url.protocol !== 'http:') ||
-      url.hostname.toLowerCase() !== KFM_APP_HOST
-    ) {
+    const url = new URL(trimmed, window.location.href);
+    if (!isPassthroughTarget(url)) {
       return rawHref;
     }
 
@@ -144,13 +169,13 @@ function appendUtmParams(rawHref, params) {
       }
     });
 
-    return changed ? url.toString() : rawHref;
+    return changed ? formatHrefWithSearch(trimmed, url) : rawHref;
   } catch (err) {
     return rawHref;
   }
 }
 
-function updateAppLinkHref(anchor, params) {
+function updateLinkHref(anchor, params) {
   const rawHref = anchor.getAttribute('href');
   const nextHref = appendUtmParams(rawHref, params);
   if (nextHref !== rawHref) {
@@ -162,7 +187,7 @@ function initUtmPassthrough() {
   const params = getPassthroughParams();
   if (Object.keys(params).length) {
     document.querySelectorAll('a[href]').forEach((anchor) => {
-      updateAppLinkHref(anchor, params);
+      updateLinkHref(anchor, params);
     });
   }
 
@@ -170,7 +195,7 @@ function initUtmPassthrough() {
     const target = event.target;
     const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null;
     if (!anchor) return;
-    updateAppLinkHref(anchor, getPassthroughParams());
+    updateLinkHref(anchor, getPassthroughParams());
   };
 
   ['click', 'auxclick', 'contextmenu'].forEach((eventName) => {
