@@ -7,6 +7,7 @@ import asyncio
 import datetime
 import statistics
 from collections import Counter
+from typing import Any, cast
 from urllib.parse import urlparse
 
 WEIGHTS = {"save": 1, "tag": 1, "note": 1, "pin": 1, "archive": 2, "open": 3}
@@ -125,11 +126,11 @@ async def get_user_stats(db, user_id: str) -> dict:
         pin_rows,
         archive_rows,
         open_rows,
-        count_row,
-        oldest,
+        _count_row,
+        _oldest,
         tag_list,
         url_rows,
-        words_row,
+        _words_row,
     ) = await asyncio.gather(
         db.query_all(
             "SELECT DATE(created_at) AS day, COUNT(*) AS n FROM items"
@@ -196,6 +197,10 @@ async def get_user_stats(db, user_id: str) -> dict:
             (user_id, user_id),
         ),
     )
+
+    count_row = cast(dict[str, Any] | None, _count_row)
+    oldest = cast(dict[str, Any] | None, _oldest)
+    words_row = cast(dict[str, Any] | None, _words_row)
 
     # Collapse opens within 5 minutes of the previous kept open of the same
     # item (mirrors score_day's already-deduped contract).
