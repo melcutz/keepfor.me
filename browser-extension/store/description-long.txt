@@ -1,4 +1,4 @@
-Keepfor is your personal read-it-later library. The official browser extension lets you save articles, documentation, blog posts, and links with a single click.
+Keepfor is your personal read-it-later library and reading list. Capture articles, documentation, blog posts, and web pages with a single click, whether you need an independent Pocket alternative, a distraction-free reading queue, or a home for imported browser bookmarks.
 
 Key Features:
 

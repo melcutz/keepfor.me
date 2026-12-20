@@ -7,10 +7,11 @@ This directory contains metadata, descriptions, review answers, and screenshot a
 ## Asset Index
 
 * `icon-128.png`: 128x128 store listing icon (derived from `browser-extension/icon128.png`).
-* `description-short.txt`: Store summary / short description (maximum 132 characters).
-* `description-long.txt`: Full store description explaining features, privacy, and open source links.
+* `description-short.txt`: Proposed store summary / short description (maximum 132 characters; 127 chars).
+* `description-long.txt`: Full store description explaining features and privacy (includes proposed opening paragraph; `Privacy First:` block unchanged).
 * `privacy-practices.md`: Single purpose justification, permission disclosures, and data safety answer sheet.
 * `listing.md`: Step-by-step submission guide for the Chrome Web Store and Mozilla Add-ons.
+* `listing-proposal.md`: Reviewed keyword-optimization proposal for Chrome Web Store and Firefox AMO (proposal only, not yet published).
 * `chrome/screenshot-1-signed-in.png`: 1280x800 Chrome screenshot showing the signed-in popup ready to save with URL and tags.
 * `chrome/screenshot-2-saved.png`: 1280x800 Chrome screenshot showing the "Saved" confirmation with the "Open in library" link.
 * `chrome/screenshot-3-already-in-library.png`: 1280x800 Chrome screenshot showing the dismissible "Already in library" notice with the "Open in library" link.

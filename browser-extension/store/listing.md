@@ -2,12 +2,15 @@
 
 This file provides store listing details and instructions for the repository owner to submit the extension to the Chrome Web Store and Mozilla Add-ons (AMO).
 
-> **Current Status**: Extension 0.3.1 is live in both the Chrome Web Store and Mozilla Add-ons (AMO).
+> **Current Status**: Extension 0.3.1 is live in both the Chrome Web Store and Mozilla Add-ons (AMO). See [listing-proposal.md](listing-proposal.md) for the reviewed keyword-optimization proposal (not yet published).
 
-## Extension Metadata
+## Live Extension Metadata (v0.3.1)
 
-* **Name**: Keepfor.me
-* **Summary (Short Description)**: Save web pages and articles to your Keepfor personal library with one click.
+* **Live Name (CWS & AMO)**: Keepfor.me
+* **Live CWS Meta Description (`manifest.json`)**: Save pages and articles to your Keepfor.me personal library
+* **Live AMO Summary**: Save web pages and articles to your Keepfor personal library with one click.
+* **Proposed Store Name (see `listing-proposal.md`)**: Keepfor: Read Later & Save Articles
+* **Proposed Summary / Manifest Description (`description-short.txt`)**: Save articles and web pages to read later in your Keepfor personal library. One-click reading list with tags and offline queue.
 * **Category**: Productivity / Tools
 * **Primary Language**: English
 * **Homepage / Support URL**: https://keepfor.me
@@ -30,8 +33,7 @@ This file provides store listing details and instructions for the repository own
    Click "Add new item" and upload `keepfor-chrome-0.3.1.zip`.
 
 4. **Store Listing Tab**:
-   * Set Title to "Keepfor.me".
-   * Copy Short Description from `browser-extension/store/description-short.txt`.
+   * Note: On the Chrome Web Store, the displayed item title and short description come from `manifest.json` (`"name"` and `"description"`) in the uploaded zip package; verify in the dashboard whether any override is shown, and upload a bumped package when updating them.
    * Copy Detailed Description from `browser-extension/store/description-long.txt`.
    * Set Category to "Productivity".
    * Upload Icon: `browser-extension/store/icon-128.png` (128x128 PNG).
@@ -75,7 +77,7 @@ This file provides store listing details and instructions for the repository own
    * Source Code: Select "No" (all JavaScript and CSS is provided as unminified, human-readable source code directly in the zip).
 
 4. **Listing Details and Data Disclosure**:
-   * Fill in name, summary, and full description from the store text files.
+   * Fill in name, summary (from `browser-extension/store/description-short.txt`), and full description (from `browser-extension/store/description-long.txt`) in the AMO Developer Hub listing editor.
    * Upload icon (`icon-128.png`) and the 1280x800 screenshots from `browser-extension/store/firefox/` (Firefox does not include the Chrome/Edge side panel):
      - `screenshot-1-signed-in.png`
      - `screenshot-2-saved.png`
