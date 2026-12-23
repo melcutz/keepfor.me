@@ -575,7 +575,7 @@ async def _literal_symbol_hits(
     '#c++' and '#c#').
     """
     pattern = _symbol_boundary_re(symbol)
-    like_param = f"%{symbol}%"
+    like_param = f"%{_like_escape(symbol)}%"
     scan_limit = max(limit * 4, 200)
     results: list[dict[str, Any]] = []
 
@@ -584,7 +584,10 @@ async def _literal_symbol_hits(
             SELECT id AS item_id, title, content_text, excerpt
             FROM items
             WHERE user_id = ? AND deleted_at IS NULL
-              AND (LOWER(title) LIKE ? OR LOWER(content_text) LIKE ?)
+              AND (
+                  LOWER(title) LIKE ? ESCAPE '\\'
+                  OR LOWER(content_text) LIKE ? ESCAPE '\\'
+              )
             LIMIT ?;
         """
         try:
@@ -614,7 +617,7 @@ async def _literal_symbol_hits(
         JOIN item_tags it INDEXED BY idx_item_tags_tag ON it.tag_id = t.id
         JOIN items i ON i.id = it.item_id
         WHERE t.user_id = ? AND i.user_id = ? AND i.deleted_at IS NULL
-          AND LOWER(t.name) LIKE ?
+          AND LOWER(t.name) LIKE ? ESCAPE '\\'
         LIMIT ?;
     """
     try:
@@ -790,11 +793,11 @@ async def search_fts(
             SELECT id as item_id, -100.0 as rank, excerpt as snippet
             FROM items
             WHERE user_id = ? AND deleted_at IS NULL
-              AND (canonical_url LIKE ? OR url LIKE ?)
+              AND (canonical_url LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')
             LIMIT ?;
         """
         clean_domain = query.strip()
-        like_term = f"%{clean_domain}%"
+        like_term = f"%{_like_escape(clean_domain)}%"
         try:
             return await db.query_all(url_sql, (user_id, like_term, like_term, limit))
         except Exception as exc:
@@ -823,10 +826,10 @@ async def search_fts(
                 SELECT id as item_id, 0.0 as rank, excerpt as snippet
                 FROM items
                 WHERE user_id = ? AND deleted_at IS NULL
-                  AND (title LIKE ? OR url LIKE ?)
+                  AND (title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')
                 LIMIT ?;
             """
-            like_term = f"%{clean_q}%"
+            like_term = f"%{_like_escape(clean_q)}%"
             fb_rows = await db.query_all(
                 fallback_sql, (user_id, like_term, like_term, limit)
             )
@@ -1705,8 +1708,10 @@ async def _item_filter_clause(
         params.append(until)
     if domain:
         host = domain.strip().lower()
-        extra.append(f" AND ({_URL_HOST_EXPR} = ? OR {_URL_HOST_EXPR} LIKE ?)")
-        params.extend([host, "%." + host])
+        extra.append(
+            f" AND ({_URL_HOST_EXPR} = ? OR {_URL_HOST_EXPR} LIKE ? ESCAPE '\\')"
+        )
+        params.extend([host, "%." + _like_escape(host)])
     if pinned is not None:
         extra.append(" AND i.is_pinned = ?")
         params.append(1 if pinned else 0)

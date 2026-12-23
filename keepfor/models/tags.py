@@ -17,6 +17,7 @@ from typing import Any
 from keepfor.models.db import Database
 from keepfor.models.items import (
     BULK_TAG_LIMIT,
+    _like_escape,
     add_tags_to_item,
     bulk_update_tags,
     get_item_tags,
@@ -182,8 +183,8 @@ async def search_tags(
     if not q:
         return []
     folded = q.replace("-", "").replace("_", "").replace(" ", "")
-    like = f"%{q}%"
-    like_folded = f"%{folded}%"
+    like = f"%{_like_escape(q)}%"
+    like_folded = f"%{_like_escape(folded)}%"
     # Strip separators from the stored name/description so "machinelearning"
     # matches "machine-learning".
     fold_name = "REPLACE(REPLACE(REPLACE(t.name, '-', ''), '_', ''), ' ', '')"
@@ -519,11 +520,14 @@ async def retag_by_query(
             "truncated": False,
         }
 
-    params = (user_id, f"%{q}%", f"%{q}%", f"%{q}%", *tag_params)
+    pattern = f"%{_like_escape(q)}%"
+    params = (user_id, pattern, pattern, pattern, *tag_params)
     count_row = await db.query_first(
         "SELECT COUNT(*) as c FROM items i WHERE i.user_id = ?"
         " AND i.deleted_at IS NULL AND ("
-        " LOWER(i.title) LIKE ? OR LOWER(i.url) LIKE ? OR LOWER(i.canonical_url) LIKE ?"
+        " LOWER(i.title) LIKE ? ESCAPE '\\'"
+        " OR LOWER(i.url) LIKE ? ESCAPE '\\'"
+        " OR LOWER(i.canonical_url) LIKE ? ESCAPE '\\'"
         f"){tag_clause};",
         params,
     )
@@ -532,7 +536,9 @@ async def retag_by_query(
 
     rows = await db.query_all(
         "SELECT i.id FROM items i WHERE i.user_id = ? AND i.deleted_at IS NULL AND ("
-        " LOWER(i.title) LIKE ? OR LOWER(i.url) LIKE ? OR LOWER(i.canonical_url) LIKE ?"
+        " LOWER(i.title) LIKE ? ESCAPE '\\'"
+        " OR LOWER(i.url) LIKE ? ESCAPE '\\'"
+        " OR LOWER(i.canonical_url) LIKE ? ESCAPE '\\'"
         f"){tag_clause} ORDER BY i.created_at DESC LIMIT {BULK_TAG_LIMIT};",
         params,
     )

@@ -892,6 +892,11 @@ async def restore_items(
     }
 
 
+def _like_escape(value: str) -> str:
+    """Escapes LIKE wildcards so query text is matched literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 async def list_trash(
     db: Database,
     user_id: str,
@@ -912,8 +917,9 @@ async def list_trash(
     params: list[Any] = [f"+{TRASH_RETENTION_DAYS} days", user_id]
     clean_query = (query or "").strip()
     if clean_query:
-        sql += " AND (title LIKE ? OR url LIKE ?)"
-        params += [f"%{clean_query}%", f"%{clean_query}%"]
+        sql += " AND (title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\')"
+        escaped = _like_escape(clean_query)
+        params += [f"%{escaped}%", f"%{escaped}%"]
     sql += " ORDER BY deleted_at DESC LIMIT ? OFFSET ?;"
     params += [limit, offset]
     rows = await db.query_all(sql, params)
