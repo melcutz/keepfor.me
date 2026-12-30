@@ -127,7 +127,8 @@ export async function saveViaConfig(url, tags = [], title = "") {
     throw offlineErr;
   }
 
-  const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+  const extApi = globalThis.browser ?? globalThis.chrome;
+  const localStore = extApi?.storage?.local;
   let auth = await getStoredAuth(localStore);
   if (auth?.accessToken) {
     const resolvedAccountId =
@@ -394,12 +395,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const server = normBase(msg.server || DEFAULT_SERVER);
 
         const cacheKey = `${CLIENT_CACHE_KEY_PREFIX}${server}:${redirectUri}`;
-        const cached = await extApi.storage.local.get([cacheKey]);
+        const cached = await storageGet(extApi.storage.local, [cacheKey]);
         let clientId = cached?.[cacheKey];
         if (!clientId) {
           const reg = await registerClient(server, redirectUri);
           clientId = reg.client_id;
-          await extApi.storage.local.set({ [cacheKey]: clientId });
+          await storageSet(extApi.storage.local, { [cacheKey]: clientId });
         }
 
         const verifier = generateCodeVerifier();
@@ -462,16 +463,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           "kfmOAuth",
           "workerUrl",
           "patToken",
+          "kfmPendingSave",
           SIGNED_OUT_KEY,
         ]);
         const prevAccountId = await getPreviousAccountId(prevLocal);
+        const existingDraft = prevLocal?.kfmPendingSave;
+        const draftAcct =
+          typeof existingDraft?.accountId === "string"
+            ? existingDraft.accountId.trim()
+            : "";
+        const canKeepFirstRunDraft = Boolean(
+          !prevAccountId &&
+            existingDraft &&
+            attemptId &&
+            existingDraft.attemptId === attemptId &&
+            (!draftAcct || draftAcct === newAccountId)
+        );
         if (!prevAccountId || prevAccountId !== newAccountId) {
           await offlineQueue.clear();
-          await storageRemove(extApi.storage.local, [
-            "kfmOfflineQueue",
-            "kfmLast",
-            "kfmPendingSave",
-          ]);
+          const keysToRemove = ["kfmOfflineQueue", "kfmLast"];
+          if (!canKeepFirstRunDraft) {
+            keysToRemove.push("kfmPendingSave");
+          }
+          await storageRemove(extApi.storage.local, keysToRemove);
+          if (canKeepFirstRunDraft) {
+            await storageSet(extApi.storage.local, {
+              kfmPendingSave: {
+                ...existingDraft,
+                accountId: newAccountId,
+              },
+            });
+          }
+        } else if (existingDraft && draftAcct && draftAcct !== newAccountId) {
+          await storageRemove(extApi.storage.local, ["kfmPendingSave"]);
         }
         if (prevLocal?.patToken) {
           await storageRemove(extApi.storage.local, ["patToken"]);
@@ -492,7 +516,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         );
 
         // Clear any previous error result
-        await extApi.storage.local.remove(["kfmSignInResult"]).catch(() => {});
+        await storageRemove(extApi.storage.local, ["kfmSignInResult"]);
 
         sendResponse({ ok: true, user, accountId: newAccountId, attemptId });
         triggerBackgroundDrain({ resetWake: true, respectBackoff: false });
@@ -500,15 +524,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const extApi = globalThis.browser ?? globalThis.chrome;
         const errMsg = String(err.message || err);
         if (extApi?.storage?.local) {
-          await extApi.storage.local.set({
+          await storageSet(extApi.storage.local, {
             kfmSignInResult: {
               ok: false,
               error: errMsg,
               at: Date.now(),
             },
-          }).catch(() => {});
+          });
           // Clear pending save draft on failure or cancel
-          await extApi.storage.local.remove(["kfmPendingSave"]).catch(() => {});
+          await storageRemove(extApi.storage.local, ["kfmPendingSave"]);
         }
         sendResponse({ ok: false, error: errMsg, attemptId });
       }
@@ -576,8 +600,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           return;
         }
-        const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
-        const localData = await localStore?.get(["workerUrl", "patToken"]);
+        const localStore = (globalThis.browser ?? globalThis.chrome)?.storage?.local;
+        const localData = await storageGet(localStore, ["workerUrl", "patToken"]);
         if (localData?.workerUrl && localData?.patToken) {
           sendResponse({
             ok: true,

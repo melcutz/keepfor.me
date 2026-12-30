@@ -74,10 +74,19 @@ function mcpSaveResponse(id = "item-1", isNew = true) {
 
 async function loadBackgroundHarness(
   t,
-  { localStore = {}, syncStore = {}, isOnline = true, fetchImpl, webAuthFlowFn, tag = "acct_bg" } = {}
+  {
+    localStore = {},
+    syncStore = {},
+    isOnline = true,
+    fetchImpl,
+    webAuthFlowFn,
+    useBrowserApi = false,
+    tag = "acct_bg",
+  } = {}
 ) {
   const prev = {
     chrome: globalThis.chrome,
+    browser: globalThis.browser,
     fetch: globalThis.fetch,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
@@ -121,33 +130,72 @@ async function loadBackgroundHarness(
       text: async () => JSON.stringify({ is_new: true }),
     }));
 
-  globalThis.chrome = {
-    runtime: {
-      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
-      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
-      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
-    },
-    contextMenus: {
-      create: () => {},
-      onClicked: { addListener: (fn) => listeners.onClicked.push(fn) },
-    },
-    action: {
-      setBadgeText: () => {},
-      setBadgeBackgroundColor: () => {},
-    },
-    identity: {
-      getRedirectURL: () => "https://ext-id.chromiumapp.org/",
-      launchWebAuthFlow: (opts) => flowHandler(opts),
-    },
-    storage: {
-      local: makeFakeStorage(localStore),
-      sync: makeFakeStorage(syncStore),
-    },
+  const localFakeStorage = makeFakeStorage(localStore);
+  const syncFakeStorage = makeFakeStorage(syncStore);
+  const identityApi = {
+    getRedirectURL: () => "https://ext-id.chromiumapp.org/",
+    launchWebAuthFlow: (opts) => flowHandler(opts),
   };
+
+  if (useBrowserApi) {
+    globalThis.browser = {
+      action: {
+        setBadgeText: () => {},
+        setBadgeBackgroundColor: () => {},
+      },
+      identity: identityApi,
+      storage: {
+        local: localFakeStorage,
+        sync: syncFakeStorage,
+      },
+    };
+    globalThis.chrome = {
+      runtime: {
+        onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+        onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+        onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      },
+      contextMenus: {
+        create: () => {},
+        onClicked: { addListener: (fn) => listeners.onClicked.push(fn) },
+      },
+      storage: {
+        local: localFakeStorage,
+        sync: syncFakeStorage,
+      },
+    };
+  } else {
+    delete globalThis.browser;
+    globalThis.chrome = {
+      runtime: {
+        onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+        onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+        onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      },
+      contextMenus: {
+        create: () => {},
+        onClicked: { addListener: (fn) => listeners.onClicked.push(fn) },
+      },
+      action: {
+        setBadgeText: () => {},
+        setBadgeBackgroundColor: () => {},
+      },
+      identity: identityApi,
+      storage: {
+        local: localFakeStorage,
+        sync: syncFakeStorage,
+      },
+    };
+  }
 
   t.after(() => {
     clock.clearAll();
     globalThis.chrome = prev.chrome;
+    if (prev.browser === undefined) {
+      delete globalThis.browser;
+    } else {
+      globalThis.browser = prev.browser;
+    }
     globalThis.fetch = prev.fetch;
     globalThis.setTimeout = prev.setTimeout;
     globalThis.clearTimeout = prev.clearTimeout;
@@ -1801,4 +1849,247 @@ test("11. 0.3.1 OAuth popup and sidepanel backfill on load, keep legacy unbound 
   assert.strictEqual(sharedStore.kfmSignedOut, undefined);
   assert.strictEqual(hReopen.el("queue-status").style.display, "none");
   assert.strictEqual(hReopen.el("signin-view").classList.contains("active"), true);
+});
+
+test("12. first-run sign-in without sub/email keeps and tags matching kfmPendingSave so open and reopened popups auto-save once (Chrome and Firefox)", async (t) => {
+  for (const useBrowserApi of [false, true]) {
+    const apiLabel = useBrowserApi ? "browser" : "chrome";
+
+    // 12a. Popup stays open during first-run OAuth sign-in (/oauth/token omits sub and email)
+    let openSaveCalls = 0;
+    const openStore = {};
+    const bgOpen = await loadBackgroundHarness(t, {
+      tag: `first_run_open_${apiLabel}`,
+      useBrowserApi,
+      isOnline: true,
+      localStore: openStore,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/oauth/register")) {
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ client_id: "cid-first-run" }),
+          };
+        }
+        if (String(url).endsWith("/oauth/token")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: "at-first-open",
+              token_type: "Bearer",
+              expires_in: 3600,
+              refresh_token: "rt-first-open",
+              scope: "write offline_access",
+              resource: "https://app.keepfor.me",
+            }),
+          };
+        }
+        openSaveCalls += 1;
+        return mcpSaveResponse("item-first-open", true);
+      },
+    });
+
+    const hOpen = createPopupDomHarness({
+      isOnline: true,
+      localStore: openStore,
+      tabs: [{ url: "https://example.com/first-run-open", title: "First Run Open" }],
+      fetchImpl: globalThis.fetch,
+      onSendMessage: async (msg, cb) => {
+        const resp = await bgOpen.sendMessage(msg);
+        cb(resp);
+      },
+    });
+    t.after(() => hOpen.clearTimers());
+
+    await hOpen.ready();
+    hOpen.el("tags-input").value = "first, open";
+    await hOpen.el("signin-btn").click();
+    await flushMicrotasks(15);
+
+    assert.strictEqual(openSaveCalls, 1, `${apiLabel}: open popup must auto-save once`);
+    assert.match(
+      openStore.kfmOAuth.accountId,
+      /^oauth-session:https:\/\/app\.keepfor\.me:[0-9a-f-]+$/
+    );
+    assert.strictEqual(openStore.kfmPendingSave, undefined);
+    assert.strictEqual(hOpen.el("status-text").textContent, "Saved");
+    assert.strictEqual(
+      hOpen.el("status-open-library").href,
+      "https://app.keepfor.me/items/item-first-open"
+    );
+
+    // 12b. Popup closes during first-run OAuth sign-in and reopens after kfm-signin completes
+    let reopenSaveCalls = 0;
+    const reopenStore = {};
+    const bgReopen = await loadBackgroundHarness(t, {
+      tag: `first_run_reopen_${apiLabel}`,
+      useBrowserApi,
+      isOnline: true,
+      localStore: reopenStore,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/oauth/register")) {
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ client_id: "cid-first-reopen" }),
+          };
+        }
+        if (String(url).endsWith("/oauth/token")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: "at-first-reopen",
+              token_type: "Bearer",
+              expires_in: 3600,
+              refresh_token: "rt-first-reopen",
+              scope: "write offline_access",
+              resource: "https://app.keepfor.me",
+            }),
+          };
+        }
+        reopenSaveCalls += 1;
+        return mcpSaveResponse("item-first-reopen", true);
+      },
+    });
+
+    // Initial popup writes draft with attemptId and sends kfm-signin, then closes before response
+    let capturedSigninMsg = null;
+    const hBeforeClose = createPopupDomHarness({
+      isOnline: true,
+      localStore: reopenStore,
+      tabs: [{ url: "https://example.com/first-run-reopen", title: "First Run Reopen" }],
+      onSendMessage: (msg) => {
+        capturedSigninMsg = msg;
+        // Popup closes while web auth flow is in progress (callback never runs in closed popup)
+      },
+    });
+    t.after(() => hBeforeClose.clearTimers());
+
+    await hBeforeClose.ready();
+    hBeforeClose.el("tags-input").value = "reopen, tag";
+    await hBeforeClose.el("signin-btn").click();
+    await flushMicrotasks(5);
+
+    assert.ok(capturedSigninMsg?.attemptId);
+    assert.ok(reopenStore.kfmPendingSave);
+    assert.strictEqual(reopenStore.kfmPendingSave.accountId, undefined);
+
+    const signinResp = await bgReopen.sendMessage(capturedSigninMsg);
+    assert.strictEqual(signinResp.ok, true);
+    assert.ok(reopenStore.kfmPendingSave, `${apiLabel}: matching draft must survive kfm-signin`);
+    assert.strictEqual(reopenStore.kfmPendingSave.accountId, signinResp.accountId);
+    assert.strictEqual(reopenSaveCalls, 0);
+
+    // User reopens popup (even on another tab) -> draft is restored and auto-saved once
+    const hReopened = createPopupDomHarness({
+      isOnline: true,
+      localStore: reopenStore,
+      tabs: [{ url: "https://example.com/unrelated-tab", title: "Unrelated" }],
+      fetchImpl: globalThis.fetch,
+    });
+    t.after(() => hReopened.clearTimers());
+
+    await hReopened.ready();
+    await flushMicrotasks(15);
+
+    assert.strictEqual(reopenSaveCalls, 1, `${apiLabel}: reopened popup must auto-save once`);
+    assert.strictEqual(hReopened.el("url-input").value, "https://example.com/first-run-reopen");
+    assert.strictEqual(hReopened.el("tags-input").value, "reopen, tag");
+    assert.strictEqual(hReopened.el("status-text").textContent, "Saved");
+    assert.strictEqual(reopenStore.kfmPendingSave, undefined);
+  }
+});
+
+test("13. first-run sign-in without sub/email still discards mismatched attemptId or foreign-account drafts", async (t) => {
+  const tokenNoUserFetch = async (url) => {
+    if (String(url).endsWith("/oauth/register")) {
+      return { ok: true, status: 201, json: async () => ({ client_id: "cid-1" }) };
+    }
+    if (String(url).endsWith("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: "at-fresh",
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: "rt-fresh",
+          scope: "write offline_access",
+          resource: "https://app.keepfor.me",
+        }),
+      };
+    }
+    throw new Error("Unexpected save call");
+  };
+
+  // 13a. Mismatched attemptId on first-run sign-in is discarded
+  const mismatchStore = {
+    kfmPendingSave: {
+      attemptId: "att_other",
+      createdAt: Date.now(),
+      url: "https://example.com/mismatched",
+      autoSave: true,
+    },
+  };
+  const bgMismatch = await loadBackgroundHarness(t, {
+    tag: "first_run_mismatch_attempt",
+    isOnline: false,
+    localStore: mismatchStore,
+    fetchImpl: tokenNoUserFetch,
+  });
+  const respMismatch = await bgMismatch.sendMessage({
+    type: "kfm-signin",
+    server: "https://app.keepfor.me",
+    attemptId: "att_current",
+  });
+  assert.strictEqual(respMismatch.ok, true);
+  assert.strictEqual(mismatchStore.kfmPendingSave, undefined);
+
+  // 13b. Draft bound to another accountId is discarded even if attemptId matches
+  const foreignStore = {
+    kfmPendingSave: {
+      attemptId: "att_same",
+      createdAt: Date.now(),
+      url: "https://example.com/foreign-bound",
+      accountId: "oauth:https://app.keepfor.me:other@example.com",
+      autoSave: true,
+    },
+  };
+  const bgForeign = await loadBackgroundHarness(t, {
+    tag: "first_run_foreign_draft",
+    isOnline: false,
+    localStore: foreignStore,
+    fetchImpl: tokenNoUserFetch,
+  });
+  const respForeign = await bgForeign.sendMessage({
+    type: "kfm-signin",
+    server: "https://app.keepfor.me",
+    attemptId: "att_same",
+  });
+  assert.strictEqual(respForeign.ok, true);
+  assert.strictEqual(foreignStore.kfmPendingSave, undefined);
+
+  // 13c. Missing attemptId on kfm-signin discards draft
+  const noAttemptStore = {
+    kfmPendingSave: {
+      attemptId: "att_orphan",
+      createdAt: Date.now(),
+      url: "https://example.com/no-attempt",
+      autoSave: true,
+    },
+  };
+  const bgNoAttempt = await loadBackgroundHarness(t, {
+    tag: "first_run_no_attempt",
+    isOnline: false,
+    localStore: noAttemptStore,
+    fetchImpl: tokenNoUserFetch,
+  });
+  const respNoAttempt = await bgNoAttempt.sendMessage({
+    type: "kfm-signin",
+    server: "https://app.keepfor.me",
+  });
+  assert.strictEqual(respNoAttempt.ok, true);
+  assert.strictEqual(noAttemptStore.kfmPendingSave, undefined);
 });
