@@ -25,10 +25,13 @@ import {
   setStoredAuth,
   clearStoredAuth,
   clearAuthOnUnauthorized,
+  verifyExpectedAccount,
 } from "./lib/auth.js";
 import {
+  createAccountMismatchError,
   createOfflineQueue,
   getFriendlyErrorMessage,
+  isAccountMismatchError,
   isAuthError,
   isNetworkError,
   isOnlineStatus,
@@ -120,7 +123,7 @@ chrome.runtime.onStartup?.addListener(() => {
   triggerBackgroundDrain({ respectBackoff: true });
 });
 
-export async function saveViaConfig(url, tags = [], title = "") {
+export async function saveViaConfig(url, tags = [], title = "", options = {}) {
   if (!isOnlineStatus()) {
     const offlineErr = new Error("Offline");
     offlineErr.isNetworkError = true;
@@ -129,6 +132,30 @@ export async function saveViaConfig(url, tags = [], title = "") {
 
   const extApi = globalThis.browser ?? globalThis.chrome;
   const localStore = extApi?.storage?.local;
+  const hasExpectedAccountId =
+    options && Object.prototype.hasOwnProperty.call(options, "expectedAccountId");
+  const expectedAccountId = hasExpectedAccountId ? options.expectedAccountId : undefined;
+  const mcpSaveOptions = {
+    clearOnUnauthorized: false,
+    ...(expectedAccountId && typeof expectedAccountId === "string"
+      ? { expectedAccountId }
+      : {}),
+  };
+
+  const enforceExpectedAccount = async () => {
+    if (!hasExpectedAccountId) return;
+    if (expectedAccountId === null || expectedAccountId === "") {
+      const cur = await getCurrentAccountId(localStore);
+      if (cur !== null) {
+        throw createAccountMismatchError();
+      }
+      return;
+    }
+    await verifyExpectedAccount(localStore, expectedAccountId);
+  };
+
+  await enforceExpectedAccount();
+
   let auth = await getStoredAuth(localStore);
   if (auth?.accessToken) {
     const resolvedAccountId =
@@ -138,7 +165,10 @@ export async function saveViaConfig(url, tags = [], title = "") {
       auth = { ...auth, accountId: resolvedAccountId };
     }
 
+    await enforceExpectedAccount();
+
     const persistRefreshedAuth = async () => {
+      await enforceExpectedAccount();
       const latestAuth = await getStoredAuth(localStore);
       const latestAcct = latestAuth
         ? (deriveOAuthAccountId(latestAuth) ||
@@ -151,6 +181,7 @@ export async function saveViaConfig(url, tags = [], title = "") {
 
     if (auth.refreshToken && auth.expiresAt && Date.now() > auth.expiresAt - 60000) {
       try {
+        await enforceExpectedAccount();
         const refreshed = await refreshToken({
           server: auth.server,
           clientId: auth.clientId,
@@ -160,16 +191,33 @@ export async function saveViaConfig(url, tags = [], title = "") {
         if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
         if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
         await persistRefreshedAuth();
-      } catch {
+      } catch (preRefreshErr) {
+        if (isAccountMismatchError(preRefreshErr)) {
+          throw preRefreshErr;
+        }
         // Attempt with current token if refresh fails
       }
     }
 
     try {
-      return await saveViaMcp(auth.server, auth.accessToken, url, tags);
+      await enforceExpectedAccount();
+      return await saveViaMcp(
+        auth.server,
+        auth.accessToken,
+        url,
+        tags,
+        fetch,
+        localStore ?? null,
+        extApi?.storage?.sync,
+        mcpSaveOptions
+      );
     } catch (err) {
+      if (isAccountMismatchError(err)) {
+        throw err;
+      }
       if (err.status === 401 && auth.refreshToken) {
         try {
+          await enforceExpectedAccount();
           const refreshed = await refreshToken({
             server: auth.server,
             clientId: auth.clientId,
@@ -179,11 +227,25 @@ export async function saveViaConfig(url, tags = [], title = "") {
           if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
           if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
           await persistRefreshedAuth();
-          return await saveViaMcp(auth.server, auth.accessToken, url, tags);
+          await enforceExpectedAccount();
+          return await saveViaMcp(
+            auth.server,
+            auth.accessToken,
+            url,
+            tags,
+            fetch,
+            localStore ?? null,
+            extApi?.storage?.sync,
+            mcpSaveOptions
+          );
         } catch (refreshErr) {
+          if (isAccountMismatchError(refreshErr)) {
+            throw refreshErr;
+          }
           if (isNetworkError(refreshErr, { isOnline: isOnlineStatus() })) {
             throw refreshErr;
           }
+          await enforceExpectedAccount();
           const latestAuth = await getStoredAuth(localStore);
           if (latestAuth?.accessToken === auth.accessToken) {
             await clearAuthOnUnauthorized({ mode: "oauth" });
@@ -194,6 +256,7 @@ export async function saveViaConfig(url, tags = [], title = "") {
         }
       }
       if (isAuthError(err)) {
+        await enforceExpectedAccount();
         const latestAuth = await getStoredAuth(localStore);
         if (latestAuth?.accessToken === auth.accessToken) {
           await clearAuthOnUnauthorized({ mode: "oauth" });
@@ -207,6 +270,8 @@ export async function saveViaConfig(url, tags = [], title = "") {
   if (!workerUrl || !patToken) {
     throw new Error("Configure Worker URL + PAT first");
   }
+
+  await enforceExpectedAccount();
 
   const base = normBase(workerUrl);
   const res = await fetch(`${base}/api/save`, {
@@ -225,6 +290,7 @@ export async function saveViaConfig(url, tags = [], title = "") {
 
   if (!res.ok) {
     if (res.status === 401) {
+      await enforceExpectedAccount();
       const latestLocal = await storageGet(localStore, ["patToken"]);
       if (latestLocal?.patToken === patToken) {
         await clearAuthOnUnauthorized({ mode: "pat" });
@@ -272,7 +338,10 @@ export const offlineQueue = createOfflineQueue({
   now: () => Date.now(),
   setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
   clearTimeoutFn: (id) => clearTimeout(id),
-  save: (item) => saveViaConfig(item.url, item.tags || [], item.title || ""),
+  save: (item) =>
+    saveViaConfig(item.url, item.tags || [], item.title || "", {
+      expectedAccountId: item.accountId,
+    }),
   onItemSaved: () => {
     setBadge(true);
   },
@@ -319,7 +388,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const extApi = globalThis.browser ?? globalThis.chrome;
   const acctId = await getCurrentAccountId(extApi?.storage?.local);
   try {
-    const data = await saveViaConfig(url, [], tab?.title || "");
+    const data = await saveViaConfig(url, [], tab?.title || "", {
+      expectedAccountId: acctId,
+    });
+    const currentAcctId = await getCurrentAccountId(extApi?.storage?.local);
+    if (currentAcctId !== acctId) {
+      return;
+    }
     const savedId = data?.id ? String(data.id) : "";
     await storageSet(extApi?.storage?.local, {
       kfmLast: {
@@ -334,17 +409,32 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     setBadge(true);
     triggerBackgroundDrain({ respectBackoff: true });
   } catch (e) {
+    if (isAccountMismatchError(e)) {
+      return;
+    }
+    const currentAcctId = await getCurrentAccountId(extApi?.storage?.local);
     if (isNetworkError(e, { isOnline: isOnlineStatus() })) {
-      await offlineQueue.enqueue({
-        url,
-        title: tab?.title || "",
-        tags: [],
-      });
+      if (!acctId || currentAcctId !== acctId) {
+        return;
+      }
+      await offlineQueue.enqueue(
+        {
+          url,
+          title: tab?.title || "",
+          tags: [],
+        },
+        { accountId: acctId }
+      );
       await storageRemove(extApi?.storage?.local, ["kfmLast"]);
       setBadge("queued");
       return;
     }
-    if (isAuthError(e)) {
+    const switchedToOther = Boolean(currentAcctId && currentAcctId !== acctId);
+    const signedOutExplicitly = Boolean(acctId && !currentAcctId && !isAuthError(e));
+    if (switchedToOther || signedOutExplicitly) {
+      return;
+    }
+    if (isAuthError(e) && acctId && currentAcctId === acctId) {
       await clearAuthOnUnauthorized();
     }
     const errMsg = getFriendlyErrorMessage(e, { isOnline: isOnlineStatus() });

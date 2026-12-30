@@ -104,6 +104,7 @@ async function loadBackgroundHarness(
     onClicked: [],
     globalOnline: [],
   };
+  const badgeHistory = [];
   let flowHandler =
     webAuthFlowFn ||
     (async ({ url }) => {
@@ -140,8 +141,9 @@ async function loadBackgroundHarness(
   if (useBrowserApi) {
     globalThis.browser = {
       action: {
-        setBadgeText: () => {},
-        setBadgeBackgroundColor: () => {},
+        setBadgeText: ({ text }) => badgeHistory.push({ type: "text", text }),
+        setBadgeBackgroundColor: ({ color }) =>
+          badgeHistory.push({ type: "color", color }),
       },
       identity: identityApi,
       storage: {
@@ -177,8 +179,9 @@ async function loadBackgroundHarness(
         onClicked: { addListener: (fn) => listeners.onClicked.push(fn) },
       },
       action: {
-        setBadgeText: () => {},
-        setBadgeBackgroundColor: () => {},
+        setBadgeText: ({ text }) => badgeHistory.push({ type: "text", text }),
+        setBadgeBackgroundColor: ({ color }) =>
+          badgeHistory.push({ type: "color", color }),
       },
       identity: identityApi,
       storage: {
@@ -214,6 +217,7 @@ async function loadBackgroundHarness(
     clock,
     localStore,
     syncStore,
+    badgeHistory,
     setOnline: (v) => {
       online = Boolean(v);
     },
@@ -222,6 +226,11 @@ async function loadBackgroundHarness(
     },
     setWebAuthFlow: (fn) => {
       flowHandler = fn;
+    },
+    triggerContextMenu: async (info, tab) => {
+      for (const fn of listeners.onClicked) {
+        await fn(info, tab);
+      }
     },
     sendMessage: (msg) =>
       new Promise((resolve) => {
@@ -2092,4 +2101,414 @@ test("13. first-run sign-in without sub/email still discards mismatched attemptI
   });
   assert.strictEqual(respNoAttempt.ok, true);
   assert.strictEqual(noAttemptStore.kfmPendingSave, undefined);
+});
+
+test("14. queued drain aborts before sending HTTP request if account switches or signs out after drain initial check", async (t) => {
+  const acctA = "oauth:https://app.keepfor.me:alice@example.com";
+  const acctB = "oauth:https://app.keepfor.me:bob@example.com";
+
+  // 14a. Account switches to Bob between drain() initial check and saveViaConfig reading credentials
+  const sentHeadersA = [];
+  const localSwitch = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-alice",
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-race-1",
+        url: "https://example.com/alice-queued",
+        title: "Alice Queued",
+        tags: [],
+        queuedAt: 9000,
+        attempts: 0,
+        accountId: acctA,
+      },
+    ],
+  };
+
+  const bgSwitch = await loadBackgroundHarness(t, {
+    tag: "drain_switch_before_send",
+    isOnline: false,
+    localStore: localSwitch,
+    fetchImpl: async (_url, init) => {
+      sentHeadersA.push(init?.headers?.Authorization);
+      return mcpSaveResponse("should-not-send", true);
+    },
+  });
+
+  const origGet = globalThis.chrome.storage.local.get;
+  let injectedSwitch = false;
+  globalThis.chrome.storage.local.get = async (keys) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    if (!injectedSwitch && list.includes("kfmOfflineQueue")) {
+      const res = await origGet(keys);
+      injectedSwitch = true;
+      localSwitch.kfmOAuth = {
+        server: "https://app.keepfor.me",
+        accessToken: "at-bob",
+        user: "bob@example.com",
+        accountId: acctB,
+      };
+      return res;
+    }
+    return origGet(keys);
+  };
+
+  bgSwitch.setOnline(true);
+  const drainRes1 = await bgSwitch.bg.offlineQueue.drain({ resetWake: true });
+  assert.strictEqual(drainRes1.aborted, true);
+  assert.strictEqual(sentHeadersA.length, 0, "must never send save with Bob's credentials");
+  assert.strictEqual(localSwitch.kfmLast, undefined);
+  assert.strictEqual(localSwitch.kfmOAuth.accountId, acctB);
+  assert.strictEqual(localSwitch.kfmOfflineQueue[0].attempts, 0);
+
+  // 14b. Explicit sign-out between drain() initial check and saveViaConfig aborts without fetch or kfmLast
+  const sentHeadersSignout = [];
+  const localSignout = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-alice",
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-race-2",
+        url: "https://example.com/alice-signout-race",
+        title: "Alice Signout",
+        tags: [],
+        queuedAt: 9000,
+        attempts: 0,
+        accountId: acctA,
+      },
+    ],
+  };
+
+  const bgSignout = await loadBackgroundHarness(t, {
+    tag: "drain_signout_before_send",
+    isOnline: false,
+    localStore: localSignout,
+    fetchImpl: async (_url, init) => {
+      sentHeadersSignout.push(init?.headers?.Authorization);
+      return mcpSaveResponse("should-not-send", true);
+    },
+  });
+
+  const origGet2 = globalThis.chrome.storage.local.get;
+  let injectedSignout = false;
+  globalThis.chrome.storage.local.get = async (keys) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    if (!injectedSignout && list.includes("kfmOfflineQueue")) {
+      const res = await origGet2(keys);
+      injectedSignout = true;
+      delete localSignout.kfmOAuth;
+      return res;
+    }
+    return origGet2(keys);
+  };
+
+  bgSignout.setOnline(true);
+  const drainRes2 = await bgSignout.bg.offlineQueue.drain({ resetWake: true });
+  assert.strictEqual(drainRes2.aborted, true);
+  assert.strictEqual(sentHeadersSignout.length, 0);
+  assert.strictEqual(localSignout.kfmLast, undefined);
+  assert.strictEqual(localSignout.kfmSignedOut, undefined);
+});
+
+test("15. account switch during 401 token refresh aborts retry request without mutating new auth or writing kfmLast", async (t) => {
+  const acctA = "oauth:https://app.keepfor.me:alice@example.com";
+  const acctB = "oauth:https://app.keepfor.me:bob@example.com";
+
+  // 15a. Background queue drain -> saveViaConfig -> 401 -> refreshToken -> account switches to Bob -> retry aborted
+  const mcpCalls = [];
+  const localBg = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      clientId: "cid-a",
+      accessToken: "at-alice-expired",
+      refreshToken: "rt-alice",
+      expiresAt: 999999999,
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-401-refresh-race",
+        url: "https://example.com/alice-retry-race",
+        title: "Retry Race",
+        tags: [],
+        queuedAt: 9000,
+        attempts: 0,
+        accountId: acctA,
+      },
+    ],
+  };
+
+  const bg = await loadBackgroundHarness(t, {
+    tag: "drain_401_refresh_switch",
+    isOnline: false,
+    localStore: localBg,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/oauth/token")) {
+        localBg.kfmOAuth = {
+          server: "https://app.keepfor.me",
+          clientId: "cid-b",
+          accessToken: "at-bob-active",
+          refreshToken: "rt-bob",
+          expiresAt: 999999999,
+          user: "bob@example.com",
+          accountId: acctB,
+        };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-alice-refreshed",
+            refresh_token: "rt-alice-2",
+            expires_in: 3600,
+          }),
+        };
+      }
+      mcpCalls.push(init?.headers?.Authorization);
+      return { ok: false, status: 401, text: async () => "Unauthorized" };
+    },
+  });
+
+  bg.setOnline(true);
+  const resBg = await bg.bg.offlineQueue.drain({ resetWake: true });
+  assert.strictEqual(resBg.aborted, true);
+  assert.strictEqual(mcpCalls.length, 1, "initial 401 only; retry request must be aborted");
+  assert.strictEqual(mcpCalls[0], "Bearer at-alice-expired");
+  assert.strictEqual(localBg.kfmOAuth.accountId, acctB);
+  assert.strictEqual(localBg.kfmOAuth.accessToken, "at-bob-active");
+  assert.strictEqual(localBg.kfmLast, undefined);
+  assert.strictEqual(localBg.kfmSignedOut, undefined);
+
+  // 15b. Direct saveViaMcp with expectedAccountId aborts retry when account switches during 401 refresh
+  const mcpDirectCalls = [];
+  const directStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      clientId: "cid-a",
+      accessToken: "at-alice-expired",
+      refreshToken: "rt-alice",
+      expiresAt: Date.now() + 3600000,
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+  };
+  const directStorage = makeFakeStorage(directStore);
+
+  await assert.rejects(
+    () =>
+      saveViaMcp(
+        "https://app.keepfor.me",
+        directStore.kfmOAuth,
+        "https://example.com/direct-retry-race",
+        [],
+        async (url, init) => {
+          if (String(url).endsWith("/oauth/token")) {
+            directStore.kfmOAuth = {
+              server: "https://app.keepfor.me",
+              clientId: "cid-b",
+              accessToken: "at-bob",
+              refreshToken: "rt-bob",
+              user: "bob@example.com",
+              accountId: acctB,
+            };
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                access_token: "at-alice-refreshed",
+                refresh_token: "rt-alice-2",
+                expires_in: 3600,
+              }),
+            };
+          }
+          mcpDirectCalls.push(init?.headers?.Authorization);
+          return { ok: false, status: 401, text: async () => "Unauthorized" };
+        },
+        directStorage,
+        undefined,
+        { expectedAccountId: acctA }
+      ),
+    (err) => err.isAccountMismatch === true && err.code === "ACCOUNT_MISMATCH"
+  );
+  assert.strictEqual(mcpDirectCalls.length, 1);
+  assert.strictEqual(directStore.kfmOAuth.accessToken, "at-bob");
+  assert.strictEqual(directStore.kfmOAuth.accountId, acctB);
+
+  // 15c. Account switches while 401 refresh fails: must not wipe Bob's auth or write kfmLast
+  const localFailRefresh = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      clientId: "cid-a",
+      accessToken: "at-alice-expired",
+      refreshToken: "rt-alice-bad",
+      expiresAt: 999999999,
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-401-refresh-fail-race",
+        url: "https://example.com/alice-refresh-fail",
+        title: "Refresh Fail",
+        tags: [],
+        queuedAt: 9000,
+        attempts: 0,
+        accountId: acctA,
+      },
+    ],
+  };
+  const bgFailRefresh = await loadBackgroundHarness(t, {
+    tag: "drain_401_refresh_fail_switch",
+    isOnline: false,
+    localStore: localFailRefresh,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/oauth/token")) {
+        localFailRefresh.kfmOAuth = {
+          server: "https://app.keepfor.me",
+          clientId: "cid-b",
+          accessToken: "at-bob-safe",
+          refreshToken: "rt-bob-safe",
+          user: "bob@example.com",
+          accountId: acctB,
+        };
+        return { ok: false, status: 401, text: async () => "invalid_grant" };
+      }
+      return { ok: false, status: 401, text: async () => "Unauthorized" };
+    },
+  });
+  bgFailRefresh.setOnline(true);
+  const resFail = await bgFailRefresh.bg.offlineQueue.drain({ resetWake: true });
+  assert.strictEqual(resFail.aborted, true);
+  assert.strictEqual(localFailRefresh.kfmOAuth.accountId, acctB);
+  assert.strictEqual(localFailRefresh.kfmOAuth.accessToken, "at-bob-safe");
+  assert.strictEqual(localFailRefresh.kfmLast, undefined);
+  assert.strictEqual(localFailRefresh.kfmSignedOut, undefined);
+});
+
+test("16. context-menu save hitting network error after sign-out or account switch drops entry instead of queueing for new account", async (t) => {
+  const sessionA = createOAuthSessionAccountId("https://app.keepfor.me");
+  const acctB = "oauth:https://app.keepfor.me:bob@example.com";
+
+  // 16a. Sign-out during in-flight context-menu save that fails with network error
+  const signoutStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  let releaseSignoutFetch;
+  const bgSignout = await loadBackgroundHarness(t, {
+    tag: "ctx_net_err_signout",
+    isOnline: true,
+    localStore: signoutStore,
+    fetchImpl: (url) => {
+      if (String(url).endsWith("/oauth/revoke")) {
+        return Promise.resolve({ ok: true, status: 200 });
+      }
+      return new Promise((_resolve, reject) => {
+        releaseSignoutFetch = () => reject(new TypeError("Failed to fetch"));
+      });
+    },
+  });
+
+  const ctxPromise1 = bgSignout.triggerContextMenu(
+    { menuItemId: "kfm-save-page" },
+    { url: "https://example.com/ctx-after-signout", title: "After Signout" }
+  );
+  await flushMicrotasks(5);
+  assert.ok(releaseSignoutFetch);
+
+  await bgSignout.sendMessage({ type: "kfm-signout" });
+  releaseSignoutFetch();
+  await ctxPromise1;
+  await flushMicrotasks(5);
+
+  assert.strictEqual(signoutStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(signoutStore.kfmLast, undefined);
+
+  // 16b. Account switch (A -> B) during in-flight context-menu save that fails with network error
+  const switchStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  let releaseSwitchFetch;
+  const bobRequests = [];
+  const bgSwitch = await loadBackgroundHarness(t, {
+    tag: "ctx_net_err_switch",
+    isOnline: true,
+    localStore: switchStore,
+    fetchImpl: (_url, init) => {
+      if (init?.headers?.Authorization === "Bearer at-bob") {
+        bobRequests.push(JSON.parse(init.body));
+        return Promise.resolve(mcpSaveResponse("bob-should-not-get", true));
+      }
+      return new Promise((_resolve, reject) => {
+        releaseSwitchFetch = () => reject(new TypeError("Failed to fetch"));
+      });
+    },
+  });
+
+  const ctxPromise2 = bgSwitch.triggerContextMenu(
+    { menuItemId: "kfm-save-link", linkUrl: "https://example.com/alice-private-ctx" },
+    {}
+  );
+  await flushMicrotasks(5);
+  assert.ok(releaseSwitchFetch);
+
+  switchStore.kfmOAuth = {
+    server: "https://app.keepfor.me",
+    accessToken: "at-bob",
+    user: "bob@example.com",
+    accountId: acctB,
+  };
+  releaseSwitchFetch();
+  await ctxPromise2;
+  await flushMicrotasks(5);
+
+  assert.strictEqual(switchStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(switchStore.kfmLast, undefined);
+  await bgSwitch.bg.offlineQueue.drain({ resetWake: true });
+  assert.strictEqual(bobRequests.length, 0);
+
+  // 16c. Context-menu save hitting network error while same sessionA remains active queues with accountId=sessionA
+  const sameStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  const bgSame = await loadBackgroundHarness(t, {
+    tag: "ctx_net_err_same_acct",
+    isOnline: true,
+    localStore: sameStore,
+    fetchImpl: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+
+  await bgSame.triggerContextMenu(
+    { menuItemId: "kfm-save-page" },
+    { url: "https://example.com/ctx-queued-same", title: "Queued Same" }
+  );
+  await flushMicrotasks(5);
+
+  assert.strictEqual(sameStore.kfmOfflineQueue.length, 1);
+  assert.strictEqual(sameStore.kfmOfflineQueue[0].accountId, sessionA);
+  assert.strictEqual(sameStore.kfmOfflineQueue[0].url, "https://example.com/ctx-queued-same");
 });

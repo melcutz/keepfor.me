@@ -4,6 +4,8 @@
 import {
   MSG_INSUFFICIENT_SCOPE,
   MSG_PLAN_LIMIT,
+  createAccountMismatchError,
+  isAccountMismatchError,
   resolveIsNew,
   storageGet,
   storageRemove,
@@ -698,12 +700,32 @@ async function callMcpSaveUrl(base, token, url, tags, fetchFn) {
   return parseMcpResult(text);
 }
 
+export async function verifyExpectedAccount(storageArea, expectedAccountId) {
+  if (expectedAccountId === undefined) return true;
+  const expected =
+    typeof expectedAccountId === "string" ? expectedAccountId.trim() : "";
+  if (!expected) {
+    throw createAccountMismatchError();
+  }
+  const storage = getStorage(storageArea);
+  if (!storage) {
+    throw createAccountMismatchError();
+  }
+  const currentAccountId = await getCurrentAccountId(storage);
+  if (!currentAccountId || currentAccountId !== expected) {
+    throw createAccountMismatchError();
+  }
+  return true;
+}
+
 async function callMcpWithRefresh({
   base,
   tokenOrAuth,
   fetchFn,
   storageArea,
   clearOpts,
+  expectedAccountId,
+  clearOnUnauthorized = true,
   callFn,
 }) {
   let authObj =
@@ -732,6 +754,10 @@ async function callMcpWithRefresh({
   };
 
   const canModifyStoredAuth = async ({ allowWhenMissing = false } = {}) => {
+    if (expectedAccountId !== undefined) {
+      await verifyExpectedAccount(storageArea, expectedAccountId);
+      return true;
+    }
     if (!storageArea) return true;
     const stored = await getStoredAuth(storageArea);
     if (!stored) return allowWhenMissing;
@@ -744,6 +770,7 @@ async function callMcpWithRefresh({
 
   if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
     try {
+      await verifyExpectedAccount(storageArea, expectedAccountId);
       const hadStoredBeforeRefresh = Boolean(storageArea && (await getStoredAuth(storageArea)));
       await ensureResolvedAccountId();
       const refreshed = await refreshToken({
@@ -759,16 +786,24 @@ async function callMcpWithRefresh({
       if (await canModifyStoredAuth({ allowWhenMissing: !hadStoredBeforeRefresh })) {
         await setStoredAuth(authObj, storageArea);
       }
-    } catch {
+    } catch (preRefreshErr) {
+      if (isAccountMismatchError(preRefreshErr)) {
+        throw preRefreshErr;
+      }
       // Fall through and try with existing access token
     }
   }
 
   try {
+    await verifyExpectedAccount(storageArea, expectedAccountId);
     return await callFn(token);
   } catch (err) {
+    if (isAccountMismatchError(err)) {
+      throw err;
+    }
     if (err.status === 401 && authObj?.refreshToken) {
       try {
+        await verifyExpectedAccount(storageArea, expectedAccountId);
         await ensureResolvedAccountId();
         const refreshed = await refreshToken({
           server: base,
@@ -783,8 +818,11 @@ async function callMcpWithRefresh({
         if (await canModifyStoredAuth()) {
           await setStoredAuth(authObj, storageArea);
         }
-      } catch {
-        if (await canModifyStoredAuth()) {
+      } catch (refreshErr) {
+        if (isAccountMismatchError(refreshErr)) {
+          throw refreshErr;
+        }
+        if (clearOnUnauthorized && (await canModifyStoredAuth())) {
           await clearAuthOnUnauthorized(clearOpts);
         }
         const signinErr = new Error("Signed out, sign in again");
@@ -792,15 +830,19 @@ async function callMcpWithRefresh({
         throw signinErr;
       }
       try {
+        await verifyExpectedAccount(storageArea, expectedAccountId);
         return await callFn(token);
       } catch (retryErr) {
-        if (retryErr.status === 401 && (await canModifyStoredAuth())) {
+        if (isAccountMismatchError(retryErr)) {
+          throw retryErr;
+        }
+        if (clearOnUnauthorized && retryErr.status === 401 && (await canModifyStoredAuth())) {
           await clearAuthOnUnauthorized(clearOpts);
         }
         throw retryErr;
       }
     }
-    if (err.status === 401 && (await canModifyStoredAuth())) {
+    if (clearOnUnauthorized && err.status === 401 && (await canModifyStoredAuth())) {
       await clearAuthOnUnauthorized(clearOpts);
     }
     throw err;
@@ -814,7 +856,8 @@ export async function saveViaMcp(
   tags = [],
   fetchFn = fetch,
   storageArea = null,
-  syncStorageArea = undefined
+  syncStorageArea = undefined,
+  options = {}
 ) {
   const clearOpts = {
     local: storageArea ?? undefined,
@@ -828,6 +871,8 @@ export async function saveViaMcp(
     fetchFn,
     storageArea,
     clearOpts,
+    expectedAccountId: options?.expectedAccountId,
+    clearOnUnauthorized: options?.clearOnUnauthorized !== false,
     callFn: (token) => callMcpSaveUrl(base, token, url, tags, fetchFn),
   });
 }
@@ -902,7 +947,8 @@ export async function searchViaMcp(
   query,
   limit = 20,
   fetchFn = fetch,
-  storageArea = null
+  storageArea = null,
+  options = {}
 ) {
   const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
   return callMcpWithRefresh({
@@ -911,6 +957,7 @@ export async function searchViaMcp(
     fetchFn,
     storageArea,
     clearOpts: { local: storageArea ?? undefined, mode: "oauth" },
+    expectedAccountId: options?.expectedAccountId,
     callFn: (token) => callMcpSearch(base, token, query, limit, fetchFn),
   });
 }

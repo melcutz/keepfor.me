@@ -74,7 +74,23 @@ export function isNonRetryableQueueError(err) {
   return isPlanLimitError(err) || isInsufficientScopeError(err);
 }
 
+export function createAccountMismatchError(message = "Account changed before save request") {
+  const err = new Error(message);
+  err.code = "ACCOUNT_MISMATCH";
+  err.isAccountMismatch = true;
+  return err;
+}
+
+export function isAccountMismatchError(err) {
+  return Boolean(
+    err && (err.isAccountMismatch === true || err.code === "ACCOUNT_MISMATCH")
+  );
+}
+
 export function isNetworkError(err, { isOnline } = {}) {
+  if (isAccountMismatchError(err)) {
+    return false;
+  }
   if (err && (isNonRetryableQueueError(err) || typeof err.code === "number")) {
     return false;
   }
@@ -701,6 +717,7 @@ export function createOfflineQueue({
           sameGeneration &&
           currentAccountId === null;
         if (
+          isAccountMismatchError(saveErr) ||
           !sameGeneration ||
           (currentAccountId !== drainAccountId && !allowed401AfterSelfClear)
         ) {
