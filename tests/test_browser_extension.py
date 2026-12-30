@@ -1546,6 +1546,7 @@ function makeOAuthHarness({{ localStore = {{}}, fetchImpl }}) {{
       tags: "tagA, tagB",
       createdAt: Date.now(),
       autoSave: true,
+      accountId: "oauth:https://app.keepfor.me:keepforuser",
     }},
   }};
   const h = makeOAuthHarness({{
