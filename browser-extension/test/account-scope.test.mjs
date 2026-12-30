@@ -29,6 +29,21 @@ import {
   flushMicrotasks,
 } from "./fake-dom.mjs";
 
+const realSetTimeout = globalThis.setTimeout;
+
+async function waitUntil(predicate, { maxTurns = 200, timeoutMs = 2000 } = {}) {
+  for (let i = 0; i < maxTurns; i++) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
+  }
+  return Boolean(predicate());
+}
+
 const sidepanelHtml = fs.readFileSync(
   new URL("../sidepanel.html", import.meta.url),
   "utf8"
@@ -776,6 +791,8 @@ test("4. account switch without explicit sign-out (OAuth A -> OAuth B, PAT A -> 
   });
 
   // Reset savedRequests from startup drain for Alice, re-seed Alice queue while offline then switch to Bob
+  await waitUntil(() => !bg.localStore.kfmOfflineQueue?.length);
+  await bg.bg.offlineQueue.drain({ respectBackoff: true });
   savedRequests.length = 0;
   bg.localStore.kfmOfflineQueue = [
     {
@@ -1676,7 +1693,9 @@ test("10. 0.3.1 OAuth upgrade preserves backfilled accountId across token refres
     refreshToken: "rt-031-bg",
     user: "",
   });
+  await waitUntil(() => bg.localStore.kfmOAuth?.accountId === bgExpectedId);
   assert.strictEqual(bg.localStore.kfmOAuth.accountId, bgExpectedId);
+  await bg.bg.offlineQueue.drain({ respectBackoff: true });
 
   await bg.bg.offlineQueue.enqueue({
     url: "https://example.com/post-upgrade-bg",
@@ -1734,13 +1753,6 @@ test("11. 0.3.1 OAuth popup and sidepanel backfill on load, keep legacy unbound 
       title: "Legacy Draft",
       autoSave: false,
     },
-  };
-
-  const waitUntil = async (predicate, maxTurns = 500) => {
-    for (let i = 0; i < maxTurns; i++) {
-      if (predicate()) return;
-      await new Promise((resolve) => setImmediate(resolve));
-    }
   };
 
   // Sidepanel loads online: backfills accountId, never drains legacy queue, shows 0 waiting
@@ -1873,13 +1885,6 @@ test("11. 0.3.1 OAuth popup and sidepanel backfill on load, keep legacy unbound 
 });
 
 test("12. first-run sign-in without sub/email keeps and tags matching kfmPendingSave so open and reopened popups auto-save once (Chrome and Firefox)", async (t) => {
-  const waitUntil = async (predicate, maxTurns = 500) => {
-    for (let i = 0; i < maxTurns; i++) {
-      if (predicate()) return;
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-  };
-
   for (const useBrowserApi of [false, true]) {
     const apiLabel = useBrowserApi ? "browser" : "chrome";
 
