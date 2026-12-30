@@ -1242,11 +1242,13 @@ test("8. 401 re-auth: same account keeps kfmPendingSave; different account or em
   };
 
   let saveCalls = 0;
+  const authHeadersSeen = [];
   const h401 = createPopupDomHarness({
     localStore: local401,
     tabs: [{ url: "https://example.com/a-draft", title: "Alice Draft" }],
-    fetchImpl: async () => {
+    fetchImpl: async (_url, init) => {
       saveCalls += 1;
+      authHeadersSeen.push(init?.headers?.Authorization || "");
       return { ok: false, status: 401, text: async () => "Unauthorized" };
     },
     onSendMessage: (msg, cb) => {
@@ -1282,9 +1284,19 @@ test("8. 401 re-auth: same account keeps kfmPendingSave; different account or em
   assert.strictEqual(hReopen401.el("url-input").value, "https://example.com/a-draft");
 
   // Re-auth into Bob (different account) discards Alice's draft and queue without saving
+  const callsBeforeReauth = saveCalls;
   await h401.el("reauth-btn").click();
-  await flushMicrotasks();
-  assert.strictEqual(saveCalls, 1, "Alice's draft must NOT be auto-saved into Bob's account");
+  await flushMicrotasks(10);
+  assert.strictEqual(
+    saveCalls,
+    callsBeforeReauth,
+    "Alice's draft must NOT be auto-saved into Bob's account"
+  );
+  assert.strictEqual(
+    authHeadersSeen.includes("Bearer fresh-bob"),
+    false,
+    "Bob's token must never be used for Alice's draft or queue"
+  );
   assert.strictEqual(local401.kfmPendingSave, undefined);
   assert.strictEqual(local401.kfmOfflineQueue, undefined);
 
@@ -1861,6 +1873,13 @@ test("11. 0.3.1 OAuth popup and sidepanel backfill on load, keep legacy unbound 
 });
 
 test("12. first-run sign-in without sub/email keeps and tags matching kfmPendingSave so open and reopened popups auto-save once (Chrome and Firefox)", async (t) => {
+  const waitUntil = async (predicate, maxTurns = 500) => {
+    for (let i = 0; i < maxTurns; i++) {
+      if (predicate()) return;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
   for (const useBrowserApi of [false, true]) {
     const apiLabel = useBrowserApi ? "browser" : "chrome";
 
@@ -1914,7 +1933,8 @@ test("12. first-run sign-in without sub/email keeps and tags matching kfmPending
     await hOpen.ready();
     hOpen.el("tags-input").value = "first, open";
     await hOpen.el("signin-btn").click();
-    await flushMicrotasks(15);
+    await waitUntil(() => openSaveCalls === 1 && hOpen.el("status-text").textContent === "Saved");
+    await flushMicrotasks(10);
 
     assert.strictEqual(openSaveCalls, 1, `${apiLabel}: open popup must auto-save once`);
     assert.match(
@@ -2001,7 +2021,10 @@ test("12. first-run sign-in without sub/email keeps and tags matching kfmPending
     t.after(() => hReopened.clearTimers());
 
     await hReopened.ready();
-    await flushMicrotasks(15);
+    await waitUntil(
+      () => reopenSaveCalls === 1 && hReopened.el("status-text").textContent === "Saved"
+    );
+    await flushMicrotasks(10);
 
     assert.strictEqual(reopenSaveCalls, 1, `${apiLabel}: reopened popup must auto-save once`);
     assert.strictEqual(hReopened.el("url-input").value, "https://example.com/first-run-reopen");
@@ -2511,4 +2534,133 @@ test("16. context-menu save hitting network error after sign-out or account swit
   assert.strictEqual(sameStore.kfmOfflineQueue.length, 1);
   assert.strictEqual(sameStore.kfmOfflineQueue[0].accountId, sessionA);
   assert.strictEqual(sameStore.kfmOfflineQueue[0].url, "https://example.com/ctx-queued-same");
+});
+
+test("17. popup and sidepanel in-flight saves/drains abort on account switch without enqueueing to new account, and preserve -32001 drafts for no-sub/no-email sessions", async (t) => {
+  const sessionA = createOAuthSessionAccountId("https://app.keepfor.me");
+  const acctB = "oauth:https://app.keepfor.me:bob@example.com";
+
+  // 17a. Popup in-flight save hitting network error after account switch to Bob does NOT enqueue into Bob's queue
+  let releasePopupFetch;
+  const popupStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  const hPop = createPopupDomHarness({
+    isOnline: true,
+    localStore: popupStore,
+    tabs: [{ url: "https://example.com/popup-race-url", title: "Popup Race" }],
+    fetchImpl: () =>
+      new Promise((_resolve, reject) => {
+        releasePopupFetch = () => reject(new TypeError("Failed to fetch"));
+      }),
+  });
+  t.after(() => hPop.clearTimers());
+
+  await hPop.ready();
+  const saveClickPromise = hPop.el("save-btn").click();
+  await flushMicrotasks(5);
+  assert.ok(releasePopupFetch);
+
+  popupStore.kfmOAuth = {
+    server: "https://app.keepfor.me",
+    accessToken: "at-bob",
+    user: "bob@example.com",
+    accountId: acctB,
+  };
+  releasePopupFetch();
+  await saveClickPromise;
+  await flushMicrotasks(5);
+
+  assert.strictEqual(popupStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(popupStore.kfmLast, undefined);
+
+  // 17b. Popup -32001 plan_limit on no-sub/no-email session preserves auth + draft with sessionA accountId across reopen
+  const limitStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  const hLimit = createPopupDomHarness({
+    isOnline: true,
+    localStore: limitStore,
+    tabs: [{ url: "https://example.com/session-limit", title: "Session Limit" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32001, message: "plan limit" },
+        }),
+    }),
+  });
+  t.after(() => hLimit.clearTimers());
+
+  await hLimit.ready();
+  hLimit.el("tags-input").value = "keep, draft";
+  await hLimit.el("save-btn").click();
+  await flushMicrotasks(5);
+
+  assert.strictEqual(limitStore.kfmOAuth.accountId, sessionA);
+  assert.strictEqual(limitStore.kfmSignedOut, undefined);
+  assert.ok(limitStore.kfmPendingSave);
+  assert.strictEqual(limitStore.kfmPendingSave.accountId, sessionA);
+  assert.strictEqual(limitStore.kfmPendingSave.autoSave, false);
+
+  const hLimitReopen = createPopupDomHarness({
+    isOnline: true,
+    localStore: limitStore,
+    tabs: [{ url: "https://example.com/other", title: "Other" }],
+  });
+  t.after(() => hLimitReopen.clearTimers());
+  await hLimitReopen.ready();
+  assert.strictEqual(hLimitReopen.el("url-input").value, "https://example.com/session-limit");
+  assert.strictEqual(hLimitReopen.el("tags-input").value, "keep, draft");
+
+  // 17c. Sidepanel batch save hitting network error after account switch to Bob drops remaining URLs instead of queueing for Bob
+  let releaseSpFetch;
+  const spStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-session-a",
+      user: "",
+      accountId: sessionA,
+    },
+  };
+  const sp = await loadSidepanelHarness(t, {
+    tag: "sp_batch_switch_race",
+    isOnline: true,
+    localStore: spStore,
+    tabs: [{ url: "https://example.com/sp-race-tab", title: "SP Race", favIconUrl: "" }],
+    fetchImpl: () =>
+      new Promise((_resolve, reject) => {
+        releaseSpFetch = () => reject(new TypeError("Failed to fetch"));
+      }),
+  });
+
+  const spSavePromise = sp.el("tabs-save").click();
+  await flushMicrotasks(5);
+  assert.ok(releaseSpFetch);
+
+  spStore.kfmOAuth = {
+    server: "https://app.keepfor.me",
+    accessToken: "at-bob",
+    user: "bob@example.com",
+    accountId: acctB,
+  };
+  releaseSpFetch();
+  await spSavePromise;
+  await flushMicrotasks(5);
+
+  assert.strictEqual(spStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(spStore.kfmOAuth.accountId, acctB);
 });

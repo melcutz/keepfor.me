@@ -11,13 +11,16 @@ import {
   getCurrentAccountId,
   saveViaMcp,
   searchViaMcp,
+  verifyExpectedAccount,
 } from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
   QUEUE_STORAGE_KEY,
+  createAccountMismatchError,
   createOfflineQueue,
   formatQueueWaitingText,
+  isAccountMismatchError,
   isAuthError,
   isInsufficientScopeError,
   isNetworkError,
@@ -394,15 +397,37 @@ async function saveQueuedItem(item) {
     offlineErr.isNetworkError = true;
     throw offlineErr;
   }
+  const expectedAccountId =
+    typeof item?.accountId === "string" && item.accountId.trim()
+      ? item.accountId.trim()
+      : null;
   const auth = await getAuth();
   if (auth.mode === "none") {
+    if (expectedAccountId) {
+      throw createAccountMismatchError();
+    }
     const err = new Error("Sign in or configure settings in the extension popup first.");
     err.status = 401;
     throw err;
   }
+  if (expectedAccountId && auth.accountId !== expectedAccountId) {
+    throw createAccountMismatchError();
+  }
+  const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
   if (auth.mode === "oauth") {
-    const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
-    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || [], fetch, storageArea);
+    return saveViaMcp(
+      auth.server,
+      auth.oauth || auth.token,
+      item.url,
+      item.tags || [],
+      fetch,
+      storageArea,
+      undefined,
+      expectedAccountId ? { expectedAccountId } : undefined
+    );
+  }
+  if (expectedAccountId) {
+    await verifyExpectedAccount(storageArea, expectedAccountId);
   }
   return saveOne(auth.server, auth.token, item.url, item.tags || []);
 }
@@ -585,12 +610,13 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     return;
   }
 
+  const batchAccountId = auth.accountId;
   const tagsInput = $(tagsId);
   const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
   const items = checked.map((r) => ({ url: r.url, title: r.title || "", tags }));
 
   if (!isOnlineStatus()) {
-    await offlineQueue.enqueueMany(items);
+    await offlineQueue.enqueueMany(items, batchAccountId ? { accountId: batchAccountId } : {});
     clearSidepanelError(errEl);
     if (progEl) {
       progEl.style.color = "";
@@ -604,7 +630,25 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
   setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
   const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg, fetch, storageArea) : undefined;
+  const saveFn =
+    auth.mode === "oauth"
+      ? (srv, tok, u, tg) =>
+          saveViaMcp(
+            srv,
+            auth.oauth || tok,
+            u,
+            tg,
+            fetch,
+            storageArea,
+            undefined,
+            batchAccountId ? { expectedAccountId: batchAccountId } : undefined
+          )
+      : async (srv, tok, u, tg) => {
+          if (batchAccountId) {
+            await verifyExpectedAccount(storageArea, batchAccountId);
+          }
+          return saveOne(srv, tok, u, tg);
+        };
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
     onProgress: (d, t) => {
@@ -612,14 +656,32 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     },
   });
 
+  const anyMismatch = res.some((r) => isAccountMismatchError(r.err));
+  const latestAccountId = await getCurrentAccountId();
+  const hasAuthFailure = res.some((r) => !r.ok && !r.network && isAuthError(r.err || r));
+  const switchedToOther = Boolean(
+    batchAccountId && latestAccountId && latestAccountId !== batchAccountId
+  );
+  const signedOutMidBatch = Boolean(
+    batchAccountId && !latestAccountId && !hasAuthFailure
+  );
+  if (anyMismatch || switchedToOther || signedOutMidBatch) {
+    updateSaveLabels();
+    if (saveBtn) saveBtn.disabled = false;
+    return;
+  }
+
   const savedUrls = res.filter((r) => r.ok).map((r) => r.url);
   const networkFails = res.filter((r) => !r.ok && r.network);
   const httpFails = res.filter((r) => !r.ok && !r.network);
 
   if (networkFails.length > 0) {
-    await offlineQueue.enqueueMany(
-      networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags }))
-    );
+    if (batchAccountId && latestAccountId === batchAccountId) {
+      await offlineQueue.enqueueMany(
+        networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags })),
+        { accountId: batchAccountId }
+      );
+    }
     if (progEl) {
       progEl.style.color = "";
       setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
@@ -631,7 +693,7 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
   if (httpFails.length) {
-    if (httpFails.some((f) => isAuthError(f.err || f))) {
+    if (hasAuthFailure && !switchedToOther) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }
     const limitFail = httpFails.find((f) => isPlanLimitError(f.err));
@@ -749,12 +811,25 @@ async function runSearch() {
   try {
     let arr = [];
     if (auth.mode === "oauth") {
-      const storageArea = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
-      const res = await searchViaMcp(auth.server, auth.oauth, q, 20, fetch, storageArea);
+      const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local;
+      const res = await searchViaMcp(
+        auth.server,
+        auth.oauth,
+        q,
+        20,
+        fetch,
+        storageArea,
+        auth.accountId ? { expectedAccountId: auth.accountId } : undefined
+      );
       arr = Array.isArray(res) ? res : res?.items || [];
     } else {
       const items = await searchLib(auth.server, auth.token, q, 20);
       arr = Array.isArray(items) ? items : items?.items || [];
+    }
+
+    const latestAccountId = await getCurrentAccountId();
+    if (auth.accountId && latestAccountId !== auth.accountId) {
+      return;
     }
 
     if (listEl) {
@@ -769,6 +844,16 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
+    if (isAccountMismatchError(e)) {
+      return;
+    }
+    const latestAccountId = await getCurrentAccountId();
+    const switchedToOther = Boolean(
+      auth.accountId && latestAccountId && latestAccountId !== auth.accountId
+    );
+    if (switchedToOther) {
+      return;
+    }
     if (isAuthError(e)) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }

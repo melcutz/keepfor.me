@@ -20,9 +20,11 @@ import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_INSUFFICIENT_SCOPE,
   MSG_PLAN_LIMIT,
+  createAccountMismatchError,
   createOfflineQueue,
   formatQueueWaitingText,
   getFriendlyErrorMessage,
+  isAccountMismatchError,
   isAuthError,
   isInsufficientScopeError,
   isNetworkError,
@@ -306,15 +308,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  async function sendSaveRequest({ url, title = "", tags = [] }) {
+  async function sendSaveRequest({ url, title = "", tags = [], expectedAccountId }) {
     if (!isOnline()) {
       const offlineErr = new Error("Offline");
       offlineErr.isNetworkError = true;
       throw offlineErr;
     }
 
-    const oauthRes = await storageGet(chrome.storage?.local, ["kfmOAuth"]);
-    const oauth = oauthRes?.kfmOAuth;
+    const storageArea = chrome.storage?.local ?? null;
+    const localAuth = await storageGet(storageArea, ["kfmOAuth", "workerUrl", "patToken"]);
+    const oauth = localAuth?.kfmOAuth;
     if (oauth?.accessToken) {
       return saveViaMcp(
         oauth.server,
@@ -322,16 +325,26 @@ document.addEventListener("DOMContentLoaded", () => {
         url,
         tags,
         fetch,
-        chrome.storage?.local ?? null,
-        chrome.storage?.sync ?? null
+        storageArea,
+        chrome.storage?.sync ?? null,
+        expectedAccountId !== undefined ? { expectedAccountId } : undefined
       );
     }
 
-    const patRes = await storageGet(chrome.storage?.local, ["workerUrl", "patToken"]);
-    if (!patRes?.workerUrl || !patRes?.patToken) {
+    if (!localAuth?.workerUrl || !localAuth?.patToken) {
+      if (expectedAccountId !== undefined) {
+        throw createAccountMismatchError();
+      }
       const cfgErr = new Error("Configure settings first!");
       cfgErr.unconfigured = true;
       throw cfgErr;
+    }
+
+    if (expectedAccountId !== undefined) {
+      const patAcctId = await computePatAccountId(localAuth.workerUrl, localAuth.patToken);
+      if (!patAcctId || patAcctId !== expectedAccountId) {
+        throw createAccountMismatchError();
+      }
     }
 
     const payload = {
@@ -339,13 +352,13 @@ document.addEventListener("DOMContentLoaded", () => {
       title: title || undefined,
       tags: tags,
     };
-    const base = patRes.workerUrl.trim().replace(/\/+$/, "");
+    const base = localAuth.workerUrl.trim().replace(/\/+$/, "");
     const response = await fetch(`${base}/api/save`, {
       method: "POST",
       credentials: "omit",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${patRes.patToken}`,
+        Authorization: `Bearer ${localAuth.patToken}`,
       },
       body: JSON.stringify(payload),
     });
@@ -363,16 +376,21 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
 
-  function makeSaveCacheKey({ url, title = "", tags = [] }) {
+  function makeSaveCacheKey({ url, title = "", tags = [], accountId = currentAccountId }) {
     const urlKey = normalizeQueueUrl(url) || String(url || "").trim();
     const normTags = normalizeTags(tags);
     const normTitle = String(title || "").trim();
-    return JSON.stringify([urlKey, normTags, normTitle]);
+    return JSON.stringify([accountId || "", urlKey, normTags, normTitle]);
   }
 
-  function performSaveRequest({ url, title = "", tags = [] }) {
+  function performSaveRequest({ url, title = "", tags = [], expectedAccountId }) {
     const urlKey = normalizeQueueUrl(url) || String(url || "").trim();
-    const saveKey = makeSaveCacheKey({ url, title, tags });
+    const saveKey = makeSaveCacheKey({
+      url,
+      title,
+      tags,
+      accountId: expectedAccountId !== undefined ? expectedAccountId : currentAccountId,
+    });
     if (completedSavesByKey.has(saveKey)) {
       return Promise.resolve(completedSavesByKey.get(saveKey));
     }
@@ -388,7 +406,7 @@ document.addEventListener("DOMContentLoaded", () => {
           return completedSavesByKey.get(saveKey);
         }
       }
-      const data = await sendSaveRequest({ url, title, tags });
+      const data = await sendSaveRequest({ url, title, tags, expectedAccountId });
       completedSavesByKey.set(saveKey, data);
       return data;
     };
@@ -416,6 +434,7 @@ document.addEventListener("DOMContentLoaded", () => {
         url: item.url,
         title: item.title || "",
         tags: item.tags || [],
+        expectedAccountId: item.accountId,
       }),
     onQueueChange: (items) => {
       renderQueueBanner(items);
@@ -1303,16 +1322,37 @@ document.addEventListener("DOMContentLoaded", () => {
     if (saveBtn) saveBtn.disabled = true;
 
     const promise = (async () => {
+      const saveAccountId =
+        currentAccountId || (await getCurrentAccountId(chrome.storage?.local));
       try {
         if (clearPendingFirst) {
           await storageRemove(chrome.storage?.local, ["kfmPendingSave"]);
         }
-        const data = await performSaveRequest({ url: rawUrl, title, tags });
+        const data = await performSaveRequest({
+          url: rawUrl,
+          title,
+          tags,
+          ...(saveAccountId ? { expectedAccountId: saveAccountId } : {}),
+        });
+        const latestAccountId = await getCurrentAccountId(chrome.storage?.local);
+        if (saveAccountId && latestAccountId !== saveAccountId) {
+          return data;
+        }
         showSaveSuccess(resolveIsNew(data), data?.id || "");
         chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-        await offlineQueue.remove(rawUrl);
+        await offlineQueue.remove(rawUrl, saveAccountId ? { accountId: saveAccountId } : {});
         return data;
       } catch (err) {
+        if (isAccountMismatchError(err)) {
+          return;
+        }
+        const latestAccountId = await getCurrentAccountId(chrome.storage?.local);
+        const switchedToOther = Boolean(
+          saveAccountId && latestAccountId && latestAccountId !== saveAccountId
+        );
+        if (switchedToOther) {
+          return;
+        }
         if (err.unconfigured) {
           setStatus("Configure settings first!", {
             className: "status error",
@@ -1334,8 +1374,13 @@ document.addEventListener("DOMContentLoaded", () => {
             className: "status",
             dismissible: true,
           });
-          await offlineQueue.enqueue({ url: rawUrl, title, tags });
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          if (saveAccountId && latestAccountId === saveAccountId) {
+            await offlineQueue.enqueue(
+              { url: rawUrl, title, tags },
+              { accountId: saveAccountId }
+            );
+            chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          }
         } else {
           setStatus(err.message || "Save failed", {
             className: "status error",
