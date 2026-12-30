@@ -9,6 +9,7 @@ import {
   clearSignedOutState,
   computePatAccountId,
   deriveOAuthAccountId,
+  ensureOAuthAccountId,
   getCurrentAccountId,
   getPreviousAccountId,
   normBase,
@@ -787,19 +788,31 @@ document.addEventListener("DOMContentLoaded", () => {
       const draft = localRes?.kfmPendingSave;
       const oauth = localRes?.kfmOAuth;
       if (oauth?.accessToken) {
-        const acctId = deriveOAuthAccountId(oauth);
-        if (draft && (!draftMatchesAccount(draft, acctId) || !applyFreshDraft(draft))) {
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-        }
         if (localRes?.[SIGNED_OUT_KEY]) {
           clearSignedOutState({ local: chrome.storage?.local });
         }
-        applyAuthState("oauth", oauth.user, oauth.server, acctId);
-        if (draft?.autoSave && draftMatchesAccount(draft, acctId)) {
-          executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
+        const finalizeOAuthLoad = (acctId) => {
+          if (currentAuthMode !== "oauth" || !acctId) return;
+          currentAccountId = acctId;
+          if (draft && (!draftMatchesAccount(draft, acctId) || !applyFreshDraft(draft))) {
+            chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          }
+          if (draft?.autoSave && draftMatchesAccount(draft, acctId)) {
+            executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
+          } else {
+            restoreLastStatus(localRes?.kfmLast, acctId);
+            refreshQueueAndDrain();
+          }
+        };
+        const syncAcctId = deriveOAuthAccountId(oauth);
+        if (syncAcctId) {
+          applyAuthState("oauth", oauth.user, oauth.server, syncAcctId);
+          finalizeOAuthLoad(syncAcctId);
         } else {
-          restoreLastStatus(localRes?.kfmLast, acctId);
-          refreshQueueAndDrain();
+          applyAuthState("oauth", oauth.user, oauth.server, null);
+          ensureOAuthAccountId(oauth, chrome.storage?.local)
+            .then(finalizeOAuthLoad)
+            .catch(() => {});
         }
         return;
       }

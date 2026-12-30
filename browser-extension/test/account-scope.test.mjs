@@ -9,7 +9,9 @@ import {
   computeAccountIdFromLocal,
   computePatAccountId,
   createOAuthSessionAccountId,
+  deriveLegacyOAuthSessionAccountId,
   deriveOAuthAccountId,
+  ensureOAuthAccountId,
   getCurrentAccountId,
   saveViaMcp,
   searchViaMcp,
@@ -1319,4 +1321,484 @@ test("8. 401 re-auth: same account keeps kfmPendingSave; different account or em
   await hStray.ready();
   assert.strictEqual(strayStore.kfmPendingSave, undefined);
   assert.strictEqual(hStray.el("url-input").value, "https://example.com/clean-tab");
+});
+
+test("9. 0.3.1 OAuth upgrade backfills stable deterministic accountId and is safe against concurrent callers and sign-out", async () => {
+  const oauth031 = {
+    server: "https://app.keepfor.me/",
+    clientId: "cid-031",
+    accessToken: "at-031-secret",
+    refreshToken: "rt-031-secret",
+    expiresAt: Date.now() + 3600000,
+    user: "",
+  };
+
+  assert.strictEqual(deriveOAuthAccountId(oauth031), null);
+  const expectedId = await deriveLegacyOAuthSessionAccountId(oauth031);
+  assert.match(expectedId, /^oauth-session:https:\/\/app\.keepfor\.me:[0-9a-f]{24}$/);
+  assert.strictEqual(expectedId.includes("at-031-secret"), false);
+  assert.strictEqual(expectedId.includes("rt-031-secret"), false);
+  assert.strictEqual(await computeAccountIdFromLocal({ kfmOAuth: oauth031 }), expectedId);
+
+  // Access-token-only 0.3.1 OAuth record also derives deterministically
+  const accessOnlyId = await deriveLegacyOAuthSessionAccountId({
+    server: "https://app.keepfor.me",
+    accessToken: "at-only-secret",
+    user: "",
+  });
+  assert.match(accessOnlyId, /^oauth-session:https:\/\/app\.keepfor\.me:[0-9a-f]{24}$/);
+  assert.strictEqual(accessOnlyId.includes("at-only-secret"), false);
+
+  // Concurrent calls simulating background, popup, and side panel racing on shared storage
+  const backing = { kfmOAuth: structuredClone(oauth031) };
+  const makeDelayedStorage = (delayTicks = 1) => ({
+    get: async (keys) => {
+      for (let i = 0; i < delayTicks; i++) await Promise.resolve();
+      const out = {};
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (k in backing) out[k] = structuredClone(backing[k]);
+      }
+      return out;
+    },
+    set: async (items) => {
+      for (const [k, v] of Object.entries(items)) {
+        backing[k] = structuredClone(v);
+      }
+    },
+    remove: async (keys) => {
+      for (const k of Array.isArray(keys) ? keys : [keys]) delete backing[k];
+    },
+  });
+
+  const bgStorage = makeDelayedStorage(1);
+  const popupStorage = makeDelayedStorage(2);
+  const spStorage = makeDelayedStorage(3);
+
+  const [id1, id2, id3, id4] = await Promise.all([
+    getCurrentAccountId(bgStorage),
+    ensureOAuthAccountId(oauth031, popupStorage),
+    getCurrentAccountId(spStorage),
+    getCurrentAccountId(bgStorage),
+  ]);
+
+  assert.strictEqual(id1, expectedId);
+  assert.strictEqual(id2, expectedId);
+  assert.strictEqual(id3, expectedId);
+  assert.strictEqual(id4, expectedId);
+  assert.strictEqual(backing.kfmOAuth.accountId, expectedId);
+
+  // Concurrent sign-out during backfill must NOT resurrect kfmOAuth
+  const raceStore = { kfmOAuth: structuredClone(oauth031) };
+  let releaseReRead;
+  let resolveRaceStarted;
+  const raceStarted = new Promise((r) => {
+    resolveRaceStarted = r;
+  });
+  let getCount = 0;
+  const raceStorage = {
+    get: async (keys) => {
+      getCount += 1;
+      if (getCount === 1) {
+        resolveRaceStarted();
+        await new Promise((resolve) => {
+          releaseReRead = resolve;
+        });
+      }
+      const out = {};
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (k in raceStore) out[k] = structuredClone(raceStore[k]);
+      }
+      return out;
+    },
+    set: async (items) => {
+      for (const [k, v] of Object.entries(items)) {
+        raceStore[k] = structuredClone(v);
+      }
+    },
+    remove: async (keys) => {
+      for (const k of Array.isArray(keys) ? keys : [keys]) delete raceStore[k];
+    },
+  };
+
+  const backfillPromise = ensureOAuthAccountId(oauth031, raceStorage);
+  await raceStarted;
+  delete raceStore.kfmOAuth;
+  releaseReRead();
+  const afterSignoutId = await backfillPromise;
+  assert.strictEqual(afterSignoutId, null);
+  assert.strictEqual(raceStore.kfmOAuth, undefined);
+
+  // Concurrent kfm-signin during backfill must NOT clobber the new account
+  const switchStore = { kfmOAuth: structuredClone(oauth031) };
+  let releaseSwitchRead;
+  let resolveSwitchStarted;
+  const switchStarted = new Promise((r) => {
+    resolveSwitchStarted = r;
+  });
+  let switchGetCount = 0;
+  const switchStorage = {
+    get: async (keys) => {
+      switchGetCount += 1;
+      if (switchGetCount === 1) {
+        resolveSwitchStarted();
+        await new Promise((resolve) => {
+          releaseSwitchRead = resolve;
+        });
+      }
+      const out = {};
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (k in switchStore) out[k] = structuredClone(switchStore[k]);
+      }
+      return out;
+    },
+    set: async (items) => {
+      for (const [k, v] of Object.entries(items)) {
+        switchStore[k] = structuredClone(v);
+      }
+    },
+    remove: async (keys) => {
+      for (const k of Array.isArray(keys) ? keys : [keys]) delete switchStore[k];
+    },
+  };
+
+  const switchBackfill = ensureOAuthAccountId(oauth031, switchStorage);
+  await switchStarted;
+  switchStore.kfmOAuth = {
+    server: "https://app.keepfor.me",
+    clientId: "cid-new",
+    accessToken: "at-bob",
+    refreshToken: "rt-bob",
+    user: "bob@example.com",
+    accountId: "oauth:https://app.keepfor.me:bob@example.com",
+  };
+  releaseSwitchRead();
+  const afterSwitchId = await switchBackfill;
+  assert.strictEqual(afterSwitchId, null);
+  assert.strictEqual(switchStore.kfmOAuth.accessToken, "at-bob");
+  assert.strictEqual(
+    switchStore.kfmOAuth.accountId,
+    "oauth:https://app.keepfor.me:bob@example.com"
+  );
+});
+
+test("10. 0.3.1 OAuth upgrade preserves backfilled accountId across token refresh and background queue drain", async (t) => {
+  const oauth031 = {
+    server: "https://app.keepfor.me",
+    clientId: "cid-031",
+    accessToken: "at-031-init",
+    refreshToken: "rt-031-init",
+    expiresAt: Date.now() - 1000,
+    user: "",
+  };
+  const expectedId = await deriveLegacyOAuthSessionAccountId(oauth031);
+
+  // 10a. saveViaMcp + searchViaMcp + setStoredAuth preserve backfilled accountId across token rotations
+  const store = { kfmOAuth: structuredClone(oauth031) };
+  const storage = makeFakeStorage(store);
+
+  await saveViaMcp(
+    "https://app.keepfor.me",
+    store.kfmOAuth,
+    "https://example.com/pre-refresh",
+    [],
+    async (url) => {
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-rot-1",
+            refresh_token: "rt-rot-1",
+            expires_in: 3600,
+          }),
+        };
+      }
+      return mcpSaveResponse("item-rot-1", true);
+    },
+    storage
+  );
+  assert.strictEqual(store.kfmOAuth.accessToken, "at-rot-1");
+  assert.strictEqual(store.kfmOAuth.refreshToken, "rt-rot-1");
+  assert.strictEqual(store.kfmOAuth.accountId, expectedId);
+
+  let searchAttempts = 0;
+  await searchViaMcp(
+    "https://app.keepfor.me",
+    store.kfmOAuth,
+    "test",
+    10,
+    async (url) => {
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-rot-2",
+            refresh_token: "rt-rot-2",
+            expires_in: 3600,
+          }),
+        };
+      }
+      searchAttempts += 1;
+      if (searchAttempts === 1) {
+        return { ok: false, status: 401, text: async () => "Unauthorized" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { items: [] } }),
+      };
+    },
+    storage
+  );
+  assert.strictEqual(store.kfmOAuth.accessToken, "at-rot-2");
+  assert.strictEqual(store.kfmOAuth.refreshToken, "rt-rot-2");
+  assert.strictEqual(store.kfmOAuth.accountId, expectedId);
+
+  await setStoredAuth(
+    {
+      server: "https://app.keepfor.me",
+      clientId: "cid-031",
+      accessToken: "at-rot-3",
+      refreshToken: "rt-rot-3",
+      expiresIn: 3600,
+      user: "",
+    },
+    storage
+  );
+  assert.strictEqual(store.kfmOAuth.accountId, expectedId);
+
+  // 10b. Background saveViaConfig and offlineQueue drain across refresh after 0.3.1 upgrade
+  const drainedUrls = [];
+  const bg = await loadBackgroundHarness(t, {
+    tag: "bg_031_refresh",
+    isOnline: false,
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        clientId: "cid-031",
+        accessToken: "at-031-bg",
+        refreshToken: "rt-031-bg",
+        expiresAt: 1000,
+        user: "",
+      },
+    },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-031-bg-rot",
+            refresh_token: "rt-031-bg-rot",
+            expires_in: 3600,
+          }),
+        };
+      }
+      const body = JSON.parse(init.body);
+      drainedUrls.push(body.params.arguments.url);
+      return mcpSaveResponse("item-bg-rot", true);
+    },
+  });
+
+  const bgExpectedId = await deriveLegacyOAuthSessionAccountId({
+    server: "https://app.keepfor.me",
+    accessToken: "at-031-bg",
+    refreshToken: "rt-031-bg",
+    user: "",
+  });
+  assert.strictEqual(bg.localStore.kfmOAuth.accountId, bgExpectedId);
+
+  await bg.bg.offlineQueue.enqueue({
+    url: "https://example.com/post-upgrade-bg",
+    title: "Post Upgrade",
+    tags: ["upg"],
+  });
+  assert.strictEqual(bg.localStore.kfmOfflineQueue.length, 1);
+  assert.strictEqual(bg.localStore.kfmOfflineQueue[0].accountId, bgExpectedId);
+
+  bg.setOnline(true);
+  const drainResp = await bg.sendMessage({ type: "kfm-drain-queue" });
+  await flushMicrotasks(10);
+
+  assert.strictEqual(drainResp.ok, true);
+  assert.deepStrictEqual(drainedUrls, ["https://example.com/post-upgrade-bg"]);
+  assert.strictEqual(bg.localStore.kfmOAuth.accessToken, "at-031-bg-rot");
+  assert.strictEqual(bg.localStore.kfmOAuth.refreshToken, "rt-031-bg-rot");
+  assert.strictEqual(bg.localStore.kfmOAuth.accountId, bgExpectedId);
+  assert.strictEqual(bg.localStore.kfmLast.accountId, bgExpectedId);
+  assert.strictEqual(bg.localStore.kfmOfflineQueue.length, 0);
+});
+
+test("11. 0.3.1 OAuth popup and sidepanel backfill on load, keep legacy unbound state fail-safe, support new items, and clear on sign-out", async (t) => {
+  const oauth031 = {
+    server: "https://app.keepfor.me",
+    clientId: "cid-031",
+    accessToken: "at-031-ui",
+    refreshToken: "rt-031-ui",
+    expiresAt: Date.now() + 3600000,
+    user: "",
+  };
+  const expectedId = await deriveLegacyOAuthSessionAccountId(oauth031);
+
+  const sharedStore = {
+    kfmOAuth: structuredClone(oauth031),
+    kfmOfflineQueue: [
+      {
+        id: "leg-q-1",
+        url: "https://example.com/legacy-queued",
+        tags: [],
+        queuedAt: Date.now() - 5000,
+        attempts: 0,
+      },
+    ],
+    kfmLast: {
+      ok: true,
+      id: "leg-last-1",
+      is_new: true,
+      at: Date.now() - 1000,
+    },
+    kfmPendingSave: {
+      attemptId: "att_leg_1",
+      createdAt: Date.now() - 1000,
+      url: "https://example.com/legacy-draft",
+      title: "Legacy Draft",
+      autoSave: false,
+    },
+  };
+
+  const waitUntil = async (predicate, maxTurns = 500) => {
+    for (let i = 0; i < maxTurns; i++) {
+      if (predicate()) return;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
+  // Sidepanel loads online: backfills accountId, never drains legacy queue, shows 0 waiting
+  const spSaves = [];
+  const sp = await loadSidepanelHarness(t, {
+    tag: "sp_031_upgrade",
+    isOnline: true,
+    localStore: sharedStore,
+    fetchImpl: async (_url, init) => {
+      spSaves.push(JSON.parse(init.body));
+      return mcpSaveResponse("should-not-drain-legacy", true);
+    },
+  });
+  await waitUntil(() => sharedStore.kfmOAuth.accountId === expectedId);
+  await flushMicrotasks(12);
+
+  assert.strictEqual(sharedStore.kfmOAuth.accountId, expectedId);
+  assert.strictEqual(spSaves.length, 0);
+  assert.strictEqual(sp.el("queue-status").style.display, "none");
+  assert.strictEqual(sharedStore.kfmOfflineQueue.length, 1);
+
+  // Popup alone also backfills kfmOAuth.accountId on load when not yet persisted
+  const popupOnlyStore = {
+    kfmOAuth: structuredClone(oauth031),
+    kfmLast: {
+      ok: true,
+      id: "leg-last-pop",
+      is_new: true,
+      at: Date.now() - 1000,
+    },
+    kfmPendingSave: {
+      attemptId: "att_leg_pop",
+      createdAt: Date.now() - 1000,
+      url: "https://example.com/legacy-draft-pop",
+      autoSave: false,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "leg-q-pop",
+        url: "https://example.com/legacy-queued-pop",
+        tags: [],
+        queuedAt: Date.now() - 5000,
+        attempts: 0,
+      },
+    ],
+  };
+  const hPopOnly = createPopupDomHarness({
+    isOnline: false,
+    localStore: popupOnlyStore,
+    tabs: [{ url: "https://example.com/pop-only-tab", title: "Pop Only" }],
+  });
+  t.after(() => hPopOnly.clearTimers());
+
+  await hPopOnly.ready();
+  await waitUntil(() => popupOnlyStore.kfmOAuth.accountId === expectedId);
+  await flushMicrotasks(12);
+  assert.strictEqual(popupOnlyStore.kfmOAuth.accountId, expectedId);
+  assert.strictEqual(popupOnlyStore.kfmLast, undefined);
+  assert.strictEqual(popupOnlyStore.kfmPendingSave, undefined);
+  assert.strictEqual(hPopOnly.el("status-text").textContent, "");
+  assert.strictEqual(hPopOnly.el("url-input").value, "https://example.com/pop-only-tab");
+  assert.strictEqual(hPopOnly.el("queue-status").style.display, "none");
+
+  // Popup loads offline after sidepanel backfill: ignores & clears legacy kfmLast/kfmPendingSave, hides legacy queue
+  const h = createPopupDomHarness({
+    isOnline: false,
+    localStore: sharedStore,
+    tabs: [{ url: "https://example.com/current-page", title: "Current Page" }],
+  });
+  t.after(() => h.clearTimers());
+
+  await h.ready();
+  await flushMicrotasks(12);
+
+  assert.strictEqual(h.el("main-view").classList.contains("hidden"), false);
+  assert.strictEqual(h.el("status-text").textContent, "");
+  assert.strictEqual(h.el("url-input").value, "https://example.com/current-page");
+  assert.strictEqual(h.el("queue-status").style.display, "none");
+  assert.strictEqual(sharedStore.kfmLast, undefined);
+  assert.strictEqual(sharedStore.kfmPendingSave, undefined);
+
+  // New offline save after upgrade gets backfilled accountId and is counted (not legacy item)
+  await h.el("save-btn").click();
+  await flushMicrotasks(12);
+
+  assert.strictEqual(sharedStore.kfmOfflineQueue.length, 2);
+  assert.strictEqual(sharedStore.kfmOfflineQueue[0].id, "leg-q-1");
+  assert.strictEqual(sharedStore.kfmOfflineQueue[1].url, "https://example.com/current-page");
+  assert.strictEqual(sharedStore.kfmOfflineQueue[1].accountId, expectedId);
+
+  await sp.dispatchStorageChanged({ kfmOfflineQueue: { newValue: sharedStore.kfmOfflineQueue } });
+  assert.strictEqual(sp.el("queue-status").style.display, "block");
+  assert.strictEqual(
+    sp.el("queue-status").querySelector(".msg-text").textContent,
+    "1 save waiting for connection"
+  );
+
+  // Post-upgrade kfmPendingSave with backfilled accountId IS restored on reopen
+  sharedStore.kfmPendingSave = {
+    attemptId: "att_post_upg",
+    createdAt: Date.now(),
+    url: "https://example.com/post-upgrade-draft",
+    title: "Post Upgrade Draft",
+    autoSave: false,
+    accountId: expectedId,
+  };
+  const hReopen = createPopupDomHarness({
+    isOnline: false,
+    localStore: sharedStore,
+    tabs: [{ url: "https://example.com/other-tab", title: "Other Tab" }],
+  });
+  t.after(() => hReopen.clearTimers());
+
+  await hReopen.ready();
+  await flushMicrotasks(12);
+  assert.strictEqual(hReopen.el("url-input").value, "https://example.com/post-upgrade-draft");
+  assert.strictEqual(hReopen.el("queue-status").style.display, "block");
+
+  // Explicit sign-out after upgrade clears backfilled session and all cached state
+  await hReopen.el("signout-btn").click();
+  await flushMicrotasks(12);
+
+  assert.strictEqual(sharedStore.kfmOAuth, undefined);
+  assert.strictEqual(sharedStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(sharedStore.kfmLast, undefined);
+  assert.strictEqual(sharedStore.kfmPendingSave, undefined);
+  assert.strictEqual(sharedStore.kfmSignedOut, undefined);
+  assert.strictEqual(hReopen.el("queue-status").style.display, "none");
+  assert.strictEqual(hReopen.el("signin-view").classList.contains("active"), true);
 });

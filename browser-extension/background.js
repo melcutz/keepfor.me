@@ -7,7 +7,9 @@ import {
   SIGNED_OUT_KEY,
   normBase,
   createOAuthSessionAccountId,
+  deriveLegacyOAuthSessionAccountId,
   deriveOAuthAccountId,
+  ensureOAuthAccountId,
   getCurrentAccountId,
   getPreviousAccountId,
   generateCodeVerifier,
@@ -125,8 +127,27 @@ export async function saveViaConfig(url, tags = [], title = "") {
     throw offlineErr;
   }
 
-  let auth = await getStoredAuth();
+  const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
+  let auth = await getStoredAuth(localStore);
   if (auth?.accessToken) {
+    const resolvedAccountId =
+      (await ensureOAuthAccountId(auth, localStore)) ||
+      (await deriveLegacyOAuthSessionAccountId(auth));
+    if (resolvedAccountId && !auth.accountId) {
+      auth = { ...auth, accountId: resolvedAccountId };
+    }
+
+    const persistRefreshedAuth = async () => {
+      const latestAuth = await getStoredAuth(localStore);
+      const latestAcct = latestAuth
+        ? (deriveOAuthAccountId(latestAuth) ||
+            (await deriveLegacyOAuthSessionAccountId(latestAuth)))
+        : null;
+      if (latestAuth && (!latestAcct || !auth.accountId || latestAcct === auth.accountId)) {
+        await setStoredAuth(auth, localStore);
+      }
+    };
+
     if (auth.refreshToken && auth.expiresAt && Date.now() > auth.expiresAt - 60000) {
       try {
         const refreshed = await refreshToken({
@@ -137,7 +158,7 @@ export async function saveViaConfig(url, tags = [], title = "") {
         auth.accessToken = refreshed.access_token;
         if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
         if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
-        await setStoredAuth(auth);
+        await persistRefreshedAuth();
       } catch {
         // Attempt with current token if refresh fails
       }
@@ -156,13 +177,13 @@ export async function saveViaConfig(url, tags = [], title = "") {
           auth.accessToken = refreshed.access_token;
           if (refreshed.refresh_token) auth.refreshToken = refreshed.refresh_token;
           if (refreshed.expires_in) auth.expiresAt = Date.now() + refreshed.expires_in * 1000;
-          await setStoredAuth(auth);
+          await persistRefreshedAuth();
           return await saveViaMcp(auth.server, auth.accessToken, url, tags);
         } catch (refreshErr) {
           if (isNetworkError(refreshErr, { isOnline: isOnlineStatus() })) {
             throw refreshErr;
           }
-          const latestAuth = await getStoredAuth();
+          const latestAuth = await getStoredAuth(localStore);
           if (latestAuth?.accessToken === auth.accessToken) {
             await clearAuthOnUnauthorized({ mode: "oauth" });
           }
@@ -172,7 +193,7 @@ export async function saveViaConfig(url, tags = [], title = "") {
         }
       }
       if (isAuthError(err)) {
-        const latestAuth = await getStoredAuth();
+        const latestAuth = await getStoredAuth(localStore);
         if (latestAuth?.accessToken === auth.accessToken) {
           await clearAuthOnUnauthorized({ mode: "oauth" });
         }
@@ -181,7 +202,6 @@ export async function saveViaConfig(url, tags = [], title = "") {
     }
   }
 
-  const localStore = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
   const { workerUrl, patToken } = (await storageGet(localStore, ["workerUrl", "patToken"])) || {};
   if (!workerUrl || !patToken) {
     throw new Error("Configure Worker URL + PAT first");

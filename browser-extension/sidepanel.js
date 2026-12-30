@@ -7,7 +7,7 @@ import {
   buildBillingUrl,
   clearAuthOnUnauthorized,
   computePatAccountId,
-  deriveOAuthAccountId,
+  ensureOAuthAccountId,
   getCurrentAccountId,
   saveViaMcp,
   searchViaMcp,
@@ -131,12 +131,18 @@ async function storageRemove(area, keys) {
 async function getAuth() {
   const local = await storageGet("local", ["kfmOAuth", "workerUrl", "patToken"]);
   if (local?.kfmOAuth?.accessToken) {
+    const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local;
+    const accountId = await ensureOAuthAccountId(local.kfmOAuth, storageArea);
+    const oauth =
+      accountId && !local.kfmOAuth.accountId
+        ? { ...local.kfmOAuth, accountId }
+        : local.kfmOAuth;
     return {
       mode: "oauth",
       server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
       token: local.kfmOAuth.accessToken,
-      oauth: local.kfmOAuth,
-      accountId: deriveOAuthAccountId(local.kfmOAuth),
+      oauth,
+      accountId,
     };
   }
   if (local?.workerUrl && local?.patToken) {
@@ -395,7 +401,8 @@ async function saveQueuedItem(item) {
     throw err;
   }
   if (auth.mode === "oauth") {
-    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || []);
+    const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
+    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || [], fetch, storageArea);
   }
   return saveOne(auth.server, auth.token, item.url, item.tags || []);
 }
@@ -596,7 +603,8 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
   clearSidepanelError(errEl);
   setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
+  const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
+  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg, fetch, storageArea) : undefined;
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
     onProgress: (d, t) => {
