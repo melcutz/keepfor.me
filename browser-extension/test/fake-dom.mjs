@@ -475,6 +475,7 @@ export function createPopupDomHarness({
   let closeCalls = 0;
   let online = isOnline;
   const winListeners = {};
+  const storageChangedListeners = [];
   const winObj = {
     close: () => {
       closeCalls += 1;
@@ -574,6 +575,9 @@ export function createPopupDomHarness({
             return Promise.resolve();
           },
         },
+        onChanged: {
+          addListener: (fn) => storageChangedListeners.push(fn),
+        },
       },
       runtime: {
         sendMessage: (msg, cb) => {
@@ -606,6 +610,11 @@ export function createPopupDomHarness({
       online = Boolean(v);
     },
     dispatchWindowEvent: (ev) => winObj.dispatchEvent(ev),
+    dispatchStorageChanged: async (changes, areaName = "local") => {
+      for (const fn of [...storageChangedListeners]) {
+        await fn(changes, areaName);
+      }
+    },
     el: (id) => doc.getElementById(id),
     ready: () => doc.dispatchReady(),
   };

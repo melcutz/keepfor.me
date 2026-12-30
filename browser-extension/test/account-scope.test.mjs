@@ -1,0 +1,1322 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Claudiu Branzan
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {
+  clearAuthOnUnauthorized,
+  computeAccountIdFromLocal,
+  computePatAccountId,
+  createOAuthSessionAccountId,
+  deriveOAuthAccountId,
+  getCurrentAccountId,
+  saveViaMcp,
+  searchViaMcp,
+  setStoredAuth,
+} from "../lib/auth.js";
+import {
+  QUEUE_STORAGE_KEY,
+  createOfflineQueue,
+  sanitizeQueueItem,
+} from "../lib/offline-queue.js";
+import {
+  createFakeClock,
+  createFakeDocument,
+  createPopupDomHarness,
+  flushMicrotasks,
+} from "./fake-dom.mjs";
+
+const sidepanelHtml = fs.readFileSync(
+  new URL("../sidepanel.html", import.meta.url),
+  "utf8"
+);
+
+function makeFakeStorage(backing = {}) {
+  return {
+    backing,
+    get: async (keys) => {
+      const out = {};
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        if (k in backing) out[k] = structuredClone(backing[k]);
+      }
+      return out;
+    },
+    set: async (items) => {
+      for (const [k, v] of Object.entries(items)) {
+        backing[k] = structuredClone(v);
+      }
+    },
+    remove: async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) delete backing[k];
+    },
+  };
+}
+
+function mcpSaveResponse(id = "item-1", isNew = true) {
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [{ type: "text", text: JSON.stringify({ id, is_new: isNew }) }],
+        },
+      }),
+  };
+}
+
+async function loadBackgroundHarness(
+  t,
+  { localStore = {}, syncStore = {}, isOnline = true, fetchImpl, webAuthFlowFn, tag = "acct_bg" } = {}
+) {
+  const prev = {
+    chrome: globalThis.chrome,
+    fetch: globalThis.fetch,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    Date: globalThis.Date,
+    addEventListener: globalThis.addEventListener,
+    navigatorDesc: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+
+  const clock = createFakeClock(10000);
+  let online = isOnline;
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onMessage: [],
+    onClicked: [],
+    globalOnline: [],
+  };
+  let flowHandler =
+    webAuthFlowFn ||
+    (async ({ url }) => {
+      const state = new URL(url).searchParams.get("state");
+      return `https://ext-id.chromiumapp.org/?code=code-1&state=${state}`;
+    });
+
+  globalThis.setTimeout = clock.setTimeout;
+  globalThis.clearTimeout = clock.clearTimeout;
+  globalThis.Date = clock.Date;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    get: () => ({ onLine: online }),
+  });
+  globalThis.addEventListener = (ev, fn) => {
+    if (ev === "online") listeners.globalOnline.push(fn);
+  };
+  globalThis.fetch =
+    fetchImpl ||
+    (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ is_new: true }),
+      text: async () => JSON.stringify({ is_new: true }),
+    }));
+
+  globalThis.chrome = {
+    runtime: {
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+    },
+    contextMenus: {
+      create: () => {},
+      onClicked: { addListener: (fn) => listeners.onClicked.push(fn) },
+    },
+    action: {
+      setBadgeText: () => {},
+      setBadgeBackgroundColor: () => {},
+    },
+    identity: {
+      getRedirectURL: () => "https://ext-id.chromiumapp.org/",
+      launchWebAuthFlow: (opts) => flowHandler(opts),
+    },
+    storage: {
+      local: makeFakeStorage(localStore),
+      sync: makeFakeStorage(syncStore),
+    },
+  };
+
+  t.after(() => {
+    clock.clearAll();
+    globalThis.chrome = prev.chrome;
+    globalThis.fetch = prev.fetch;
+    globalThis.setTimeout = prev.setTimeout;
+    globalThis.clearTimeout = prev.clearTimeout;
+    globalThis.Date = prev.Date;
+    globalThis.addEventListener = prev.addEventListener;
+    if (prev.navigatorDesc) {
+      Object.defineProperty(globalThis, "navigator", prev.navigatorDesc);
+    }
+  });
+
+  const bg = await import(`../background.js?case=${tag}_${Math.random()}`);
+  await flushMicrotasks(10);
+
+  return {
+    bg,
+    clock,
+    localStore,
+    syncStore,
+    setOnline: (v) => {
+      online = Boolean(v);
+    },
+    setFetch: (fn) => {
+      globalThis.fetch = fn;
+    },
+    setWebAuthFlow: (fn) => {
+      flowHandler = fn;
+    },
+    sendMessage: (msg) =>
+      new Promise((resolve) => {
+        for (const fn of listeners.onMessage) {
+          fn(msg, {}, (resp) => resolve(resp));
+        }
+      }),
+  };
+}
+
+async function loadSidepanelHarness(
+  t,
+  {
+    localStore = {},
+    isOnline = true,
+    tabs = [{ url: "https://example.com/one", title: "One Tab", favIconUrl: "" }],
+    fetchImpl,
+    tag = "acct_sp",
+  } = {}
+) {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    fetch: globalThis.fetch,
+    chrome: globalThis.chrome,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    Date: globalThis.Date,
+    navigatorDesc: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+  };
+
+  const clock = createFakeClock(20000);
+  const doc = createFakeDocument();
+  doc.loadHtml(sidepanelHtml);
+
+  let online = isOnline;
+  const winListeners = {};
+  const storageChangedListeners = [];
+  const runtimeMessageListeners = [];
+
+  globalThis.setTimeout = clock.setTimeout;
+  globalThis.clearTimeout = clock.clearTimeout;
+  globalThis.Date = clock.Date;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    get: () => ({ onLine: online }),
+  });
+  globalThis.window = {
+    addEventListener: (ev, fn) => {
+      (winListeners[ev] ||= []).push(fn);
+    },
+  };
+  globalThis.document = doc;
+  globalThis.fetch =
+    fetchImpl ||
+    (async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ is_new: true }),
+      text: async () => JSON.stringify({ is_new: true }),
+    }));
+
+  t.after(() => {
+    clock.clearAll();
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.fetch = prev.fetch;
+    globalThis.chrome = prev.chrome;
+    globalThis.setTimeout = prev.setTimeout;
+    globalThis.clearTimeout = prev.clearTimeout;
+    globalThis.Date = prev.Date;
+    if (prev.navigatorDesc) {
+      Object.defineProperty(globalThis, "navigator", prev.navigatorDesc);
+    }
+  });
+
+  globalThis.chrome = {
+    tabs: { query: async () => tabs },
+    permissions: {
+      contains: async () => true,
+      request: async () => true,
+    },
+    history: { search: async () => [] },
+    runtime: {
+      onMessage: { addListener: (fn) => runtimeMessageListeners.push(fn) },
+    },
+    storage: {
+      local: makeFakeStorage(localStore),
+      sync: { remove: async () => {} },
+      onChanged: { addListener: (fn) => storageChangedListeners.push(fn) },
+    },
+  };
+
+  await import(`../sidepanel.js?case=${tag}_${Math.random()}`);
+  await flushMicrotasks(10);
+
+  return {
+    doc,
+    clock,
+    localStore,
+    el: (id) => doc.getElementById(id),
+    setOnline: (v) => {
+      online = Boolean(v);
+    },
+    setFetch: (fn) => {
+      globalThis.fetch = fn;
+    },
+    dispatchStorageChanged: async (changes, areaName = "local") => {
+      for (const fn of [...storageChangedListeners]) {
+        await fn(changes, areaName);
+      }
+      await flushMicrotasks(10);
+    },
+    dispatchRuntimeMessage: async (msg) => {
+      for (const fn of [...runtimeMessageListeners]) {
+        await fn(msg, {}, () => {});
+      }
+      await flushMicrotasks(10);
+    },
+  };
+}
+
+test("accountId helpers derive stable non-secret OAuth, session, PAT, and null identities", async () => {
+  assert.strictEqual(
+    deriveOAuthAccountId({
+      server: "https://app.keepfor.me/",
+      user: "  Alice@Example.COM ",
+    }),
+    "oauth:https://app.keepfor.me:alice@example.com"
+  );
+
+  const s1 = createOAuthSessionAccountId("https://app.keepfor.me/");
+  const s2 = createOAuthSessionAccountId("https://app.keepfor.me/");
+  assert.match(s1, /^oauth-session:https:\/\/app\.keepfor\.me:[0-9a-f-]+$/);
+  assert.notStrictEqual(s1, s2);
+  assert.strictEqual(
+    deriveOAuthAccountId({ server: "https://app.keepfor.me", user: "", accountId: s1 }),
+    s1
+  );
+
+  const rawPat = "kfm_live_secret_token_value_12345";
+  const patId1 = await computePatAccountId("https://custom.keepfor.example/", rawPat);
+  const patId2 = await computePatAccountId("https://custom.keepfor.example", rawPat);
+  const patOther = await computePatAccountId("https://custom.keepfor.example", "kfm_live_other_67890");
+  assert.strictEqual(patId1, patId2);
+  assert.notStrictEqual(patId1, patOther);
+  assert.match(patId1, /^pat:https:\/\/custom\.keepfor\.example:[0-9a-f]{24}$/);
+  assert.strictEqual(patId1.includes(rawPat), false);
+
+  assert.strictEqual(await computeAccountIdFromLocal({}), null);
+  assert.strictEqual(
+    await computeAccountIdFromLocal({
+      kfmOAuth: { server: "https://app.keepfor.me", accessToken: "at", user: "alice" },
+    }),
+    "oauth:https://app.keepfor.me:alice"
+  );
+  assert.strictEqual(
+    await getCurrentAccountId(
+      makeFakeStorage({
+        workerUrl: "https://custom.keepfor.example",
+        patToken: rawPat,
+      })
+    ),
+    patId1
+  );
+});
+
+test("1. explicit OAuth sign-out clears kfmOfflineQueue, kfmLast, kfmPendingSave, kfmSignInResult, and kfmSignedOut", async (t) => {
+  const revokedTokens = [];
+  const bg = await loadBackgroundHarness(t, {
+    tag: "explicit_oauth_signout",
+    isOnline: false,
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        clientId: "cid-1",
+        accessToken: "at-a",
+        refreshToken: "rt-a",
+        user: "alice@example.com",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+      kfmOfflineQueue: [
+        {
+          id: "q-a",
+          url: "https://example.com/a",
+          tags: [],
+          queuedAt: 1000,
+          attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:alice@example.com",
+        },
+      ],
+      kfmLast: {
+        ok: true,
+        url: "https://example.com/a",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+        at: 9999,
+      },
+      kfmPendingSave: {
+        attemptId: "att_a",
+        createdAt: 9999,
+        url: "https://example.com/draft-a",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+      kfmSignInResult: { ok: false, error: "Old error", at: 9000 },
+      kfmSignedOut: { mode: "oauth", at: 9000, accountId: "oauth:https://app.keepfor.me:alice@example.com" },
+    },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/oauth/revoke")) {
+        revokedTokens.push(init.body);
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const resp = await bg.sendMessage({ type: "kfm-signout" });
+  assert.strictEqual(resp.ok, true);
+  assert.strictEqual(revokedTokens.length, 1);
+  assert.strictEqual(bg.localStore.kfmOAuth, undefined);
+  assert.strictEqual(bg.localStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(bg.localStore.kfmLast, undefined);
+  assert.strictEqual(bg.localStore.kfmPendingSave, undefined);
+  assert.strictEqual(bg.localStore.kfmSignInResult, undefined);
+  assert.strictEqual(bg.localStore.kfmSignedOut, undefined);
+  assert.strictEqual(bg.bg.offlineQueue.hasActiveTimer(), false);
+
+  // Calling kfm-signout when auth is already missing still clears leftover keys
+  bg.localStore.kfmOfflineQueue = [{ id: "q-left", url: "https://example.com/left", accountId: "oauth:x:y" }];
+  bg.localStore.kfmLast = { ok: true, at: 9999 };
+  bg.localStore.kfmPendingSave = { url: "https://example.com/left-draft" };
+  bg.localStore.kfmSignInResult = { ok: false, error: "err", at: 9999 };
+  bg.localStore.kfmSignedOut = { mode: "oauth", at: 9999 };
+
+  const resp2 = await bg.sendMessage({ type: "kfm-signout" });
+  assert.strictEqual(resp2.ok, true);
+  assert.strictEqual(bg.localStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(bg.localStore.kfmLast, undefined);
+  assert.strictEqual(bg.localStore.kfmPendingSave, undefined);
+  assert.strictEqual(bg.localStore.kfmSignInResult, undefined);
+  assert.strictEqual(bg.localStore.kfmSignedOut, undefined);
+
+  // Popup explicit signout also clears in-memory UI state and storage
+  const popupStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-a",
+      user: "alice@example.com",
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-pop",
+        url: "https://example.com/pop",
+        tags: [],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+    ],
+    kfmLast: {
+      ok: true,
+      id: "id-a",
+      is_new: true,
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      at: Date.now(),
+    },
+    kfmPendingSave: {
+      attemptId: "att_pop",
+      createdAt: Date.now(),
+      url: "https://example.com/draft-pop",
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      autoSave: false,
+    },
+    kfmSignInResult: { ok: false, error: "Old", at: Date.now() },
+  };
+  const h = createPopupDomHarness({
+    isOnline: false,
+    localStore: popupStore,
+  });
+  t.after(() => h.clearTimers());
+
+  await h.ready();
+  await flushMicrotasks();
+  assert.strictEqual(h.el("status-text").textContent, "Saved");
+  assert.strictEqual(h.el("queue-status").style.display, "block");
+
+  await h.el("signout-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(popupStore.kfmOAuth, undefined);
+  assert.strictEqual(popupStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(popupStore.kfmLast, undefined);
+  assert.strictEqual(popupStore.kfmPendingSave, undefined);
+  assert.strictEqual(popupStore.kfmSignInResult, undefined);
+  assert.strictEqual(popupStore.kfmSignedOut, undefined);
+  assert.strictEqual(h.el("status-text").textContent, "");
+  assert.strictEqual(h.el("queue-status").style.display, "none");
+  assert.strictEqual(h.el("signin-view").classList.contains("active"), true);
+});
+
+test("2. explicit PAT sign-out/disconnect clears patToken, kfmOfflineQueue, kfmLast, kfmPendingSave, and UI state", async (t) => {
+  const patId = await computePatAccountId("https://app.keepfor.me", "kfm_live_pat_a");
+  const localStore = {
+    workerUrl: "https://app.keepfor.me",
+    patToken: "kfm_live_pat_a",
+    kfmOfflineQueue: [
+      {
+        id: "q-pat-1",
+        url: "https://example.com/pat-queued",
+        tags: [],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: patId,
+      },
+    ],
+    kfmLast: {
+      ok: true,
+      id: "pat-item-1",
+      is_new: true,
+      accountId: patId,
+      at: Date.now(),
+    },
+    kfmPendingSave: {
+      attemptId: "att_pat",
+      createdAt: Date.now(),
+      url: "https://example.com/pat-draft",
+      accountId: patId,
+      autoSave: false,
+    },
+    kfmSignInResult: { ok: false, error: "Old", at: Date.now() },
+  };
+  const syncStore = { patToken: "kfm_live_pat_a" };
+  let signoutMsg = null;
+
+  const h = createPopupDomHarness({
+    isOnline: false,
+    localStore,
+    syncStore,
+    onSendMessage: (msg, cb) => {
+      signoutMsg = msg;
+      cb?.({ ok: true });
+    },
+  });
+  t.after(() => h.clearTimers());
+
+  await h.ready();
+  await flushMicrotasks();
+  assert.strictEqual(h.el("status-text").textContent, "Saved");
+  assert.strictEqual(h.el("queue-status").style.display, "block");
+
+  await h.el("toggle-config").click();
+  await h.el("config-oauth-link").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(signoutMsg?.type, "kfm-signout");
+  assert.strictEqual(signoutMsg?.clearPat, true);
+  assert.strictEqual(localStore.patToken, undefined);
+  assert.strictEqual(syncStore.patToken, undefined);
+  assert.strictEqual(localStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(localStore.kfmLast, undefined);
+  assert.strictEqual(localStore.kfmPendingSave, undefined);
+  assert.strictEqual(localStore.kfmSignInResult, undefined);
+  assert.strictEqual(localStore.kfmSignedOut, undefined);
+  assert.strictEqual(h.el("pat-token").value, "");
+  assert.strictEqual(h.el("status-text").textContent, "");
+  assert.strictEqual(h.el("queue-status").style.display, "none");
+  assert.strictEqual(h.el("signin-view").classList.contains("active"), true);
+});
+
+test("3. Account A signs out -> Account B signs in: popup and side panel isolate queued count, status, draft, and B never drains A's URLs", async (t) => {
+  const savedToB = [];
+  const acctA = "oauth:https://app.keepfor.me:alice@example.com";
+  const sharedStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-a",
+      refreshToken: "rt-a",
+      user: "alice@example.com",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-a-1",
+        url: "https://example.com/alice-secret-url",
+        title: "Alice Secret",
+        tags: ["private"],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: acctA,
+      },
+    ],
+    kfmLast: {
+      ok: true,
+      id: "alice-item-1",
+      is_new: true,
+      accountId: acctA,
+      at: Date.now(),
+    },
+    kfmPendingSave: {
+      attemptId: "att_alice",
+      createdAt: Date.now(),
+      url: "https://example.com/alice-draft",
+      title: "Alice Draft",
+      tags: "alice",
+      autoSave: false,
+      accountId: acctA,
+    },
+  };
+
+  // Sidepanel open for Account A sees A's queued count and search results
+  const sp = await loadSidepanelHarness(t, {
+    tag: "sp_a_to_b",
+    isOnline: false,
+    localStore: sharedStore,
+    fetchImpl: async () => mcpSaveResponse("b-item", true),
+  });
+  assert.strictEqual(sp.el("queue-status").style.display, "block");
+  assert.strictEqual(
+    sp.el("queue-status").querySelector(".msg-text").textContent,
+    "1 save waiting for connection"
+  );
+  sp.el("s-list").innerHTML = `<div class="item">Alice search result</div>`;
+
+  // Popup signs out Account A
+  const popA = createPopupDomHarness({
+    isOnline: false,
+    localStore: sharedStore,
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signout") {
+        delete sharedStore.kfmOAuth;
+        delete sharedStore.kfmOfflineQueue;
+        delete sharedStore.kfmLast;
+        delete sharedStore.kfmPendingSave;
+        cb({ ok: true });
+      }
+    },
+  });
+  t.after(() => popA.clearTimers());
+  await popA.ready();
+  await flushMicrotasks();
+  assert.strictEqual(popA.el("status-text").textContent, "Saved");
+  assert.strictEqual(popA.el("url-input").value, "https://example.com/alice-draft");
+
+  await popA.el("signout-btn").click();
+  await flushMicrotasks();
+
+  // Notify sidepanel of sign-out via storage.onChanged
+  await sp.dispatchStorageChanged({ kfmOAuth: { oldValue: {} }, kfmOfflineQueue: { oldValue: [] } });
+  assert.strictEqual(sp.el("queue-status").style.display, "none");
+  assert.strictEqual(sp.el("s-list").innerHTML, "");
+
+  // Account B signs in while online
+  sharedStore.kfmOAuth = {
+    server: "https://app.keepfor.me",
+    accessToken: "at-b",
+    user: "bob@example.com",
+    accountId: "oauth:https://app.keepfor.me:bob@example.com",
+  };
+  sp.setOnline(true);
+  await sp.dispatchStorageChanged({ kfmOAuth: { newValue: sharedStore.kfmOAuth } });
+
+  const popB = createPopupDomHarness({
+    isOnline: true,
+    localStore: sharedStore,
+    tabs: [{ url: "https://example.com/bob-tab", title: "Bob Tab" }],
+    fetchImpl: async (_url, init) => {
+      savedToB.push(JSON.parse(init.body));
+      return mcpSaveResponse("b-item", true);
+    },
+  });
+  t.after(() => popB.clearTimers());
+  await popB.ready();
+  await flushMicrotasks();
+
+  assert.strictEqual(savedToB.length, 0);
+  assert.strictEqual(popB.el("user-display").textContent, "Signed in as bob@example.com");
+  assert.strictEqual(popB.el("url-input").value, "https://example.com/bob-tab");
+  assert.strictEqual(popB.el("status-text").textContent, "");
+  assert.strictEqual(popB.el("queue-status").style.display, "none");
+  assert.strictEqual(sp.el("queue-status").style.display, "none");
+});
+
+test("4. account switch without explicit sign-out (OAuth A -> OAuth B, PAT A -> PAT B, OAuth -> PAT) clears/isolates queue, kfmLast, kfmPendingSave", async (t) => {
+  // 4a. OAuth A -> OAuth B via background kfm-signin
+  const savedRequests = [];
+  const bg = await loadBackgroundHarness(t, {
+    tag: "switch_oauth_a_b",
+    isOnline: true,
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        clientId: "cid-1",
+        accessToken: "at-a",
+        user: "alice@example.com",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+      kfmOfflineQueue: [
+        {
+          id: "q-a-switch",
+          url: "https://example.com/alice-only",
+          tags: [],
+          queuedAt: 9000,
+          attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:alice@example.com",
+        },
+      ],
+      kfmLast: {
+        ok: true,
+        url: "https://example.com/alice-last",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+        at: 9500,
+      },
+      kfmPendingSave: {
+        attemptId: "att_a",
+        createdAt: 9500,
+        url: "https://example.com/alice-draft",
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+    },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/oauth/register")) {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ client_id: "cid-1" }),
+        };
+      }
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-b",
+            refresh_token: "rt-b",
+            expires_in: 3600,
+            sub: "bob@example.com",
+          }),
+        };
+      }
+      savedRequests.push({ url, body: JSON.parse(init.body) });
+      return mcpSaveResponse("b-1", true);
+    },
+  });
+
+  // Reset savedRequests from startup drain for Alice, re-seed Alice queue while offline then switch to Bob
+  savedRequests.length = 0;
+  bg.localStore.kfmOfflineQueue = [
+    {
+      id: "q-a-2",
+      url: "https://example.com/alice-only-2",
+      tags: [],
+      queuedAt: 9500,
+      attempts: 0,
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+    },
+  ];
+  bg.localStore.kfmLast = {
+    ok: true,
+    url: "https://example.com/alice-last",
+    accountId: "oauth:https://app.keepfor.me:alice@example.com",
+    at: 9500,
+  };
+  bg.localStore.kfmPendingSave = {
+    attemptId: "att_a",
+    createdAt: 9500,
+    url: "https://example.com/alice-draft",
+    accountId: "oauth:https://app.keepfor.me:alice@example.com",
+  };
+
+  const signInResp = await bg.sendMessage({
+    type: "kfm-signin",
+    server: "https://app.keepfor.me",
+    attemptId: "att_b",
+  });
+  await flushMicrotasks();
+
+  assert.strictEqual(signInResp.ok, true);
+  assert.strictEqual(signInResp.accountId, "oauth:https://app.keepfor.me:bob@example.com");
+  assert.strictEqual(bg.localStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(bg.localStore.kfmLast, undefined);
+  assert.strictEqual(bg.localStore.kfmPendingSave, undefined);
+  assert.strictEqual(savedRequests.length, 0, "Bob must never receive Alice's queued URLs");
+
+  // 4b. PAT A -> PAT B in popup
+  const patAId = await computePatAccountId("https://app.keepfor.me", "kfm_live_pat_one");
+  const patSwitchStore = {
+    workerUrl: "https://app.keepfor.me",
+    patToken: "kfm_live_pat_one",
+    kfmOfflineQueue: [
+      {
+        id: "q-pat-a",
+        url: "https://example.com/pat-a-url",
+        tags: [],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: patAId,
+      },
+    ],
+    kfmLast: { ok: true, id: "pat-a-item", is_new: true, accountId: patAId, at: Date.now() },
+    kfmPendingSave: {
+      attemptId: "att_pa",
+      createdAt: Date.now(),
+      url: "https://example.com/pat-a-draft",
+      accountId: patAId,
+      autoSave: false,
+    },
+  };
+  const patCalls = [];
+  const hPat = createPopupDomHarness({
+    isOnline: false,
+    localStore: patSwitchStore,
+    fetchImpl: async (url, init) => {
+      patCalls.push({ url, headers: init?.headers, body: init?.body });
+      if (String(url).includes("/api/items")) {
+        return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      }
+      if (String(url).includes("/api/save")) {
+        return { ok: false, status: 400, text: async () => "Missing url" };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  t.after(() => hPat.clearTimers());
+
+  await hPat.ready();
+  await flushMicrotasks();
+  hPat.setOnline(true);
+  await hPat.el("toggle-config").click();
+  hPat.el("worker-url").value = "https://app.keepfor.me";
+  hPat.el("pat-token").value = "kfm_live_pat_two";
+  await hPat.el("save-config-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(patSwitchStore.patToken, "kfm_live_pat_two");
+  assert.strictEqual(patSwitchStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(patSwitchStore.kfmLast, undefined);
+  assert.strictEqual(patSwitchStore.kfmPendingSave, undefined);
+  assert.strictEqual(
+    patCalls.some((c) => String(c.body || "").includes("pat-a-url")),
+    false
+  );
+
+  // 4c. OAuth -> PAT in popup clears kfmOAuth, queue, kfmLast, kfmPendingSave
+  const oauthToPatStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-oauth",
+      user: "alice@example.com",
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-oa",
+        url: "https://example.com/oauth-queued",
+        tags: [],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      },
+    ],
+    kfmLast: {
+      ok: true,
+      id: "oa-1",
+      is_new: true,
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      at: Date.now(),
+    },
+    kfmPendingSave: {
+      attemptId: "att_oa",
+      createdAt: Date.now(),
+      url: "https://example.com/oauth-draft",
+      accountId: "oauth:https://app.keepfor.me:alice@example.com",
+      autoSave: false,
+    },
+  };
+  const hSwitchMode = createPopupDomHarness({
+    isOnline: false,
+    localStore: oauthToPatStore,
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/items")) {
+        return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      }
+      if (String(url).includes("/api/save")) {
+        return { ok: false, status: 400, text: async () => "Missing url" };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  t.after(() => hSwitchMode.clearTimers());
+
+  await hSwitchMode.ready();
+  await flushMicrotasks();
+  hSwitchMode.setOnline(true);
+  await hSwitchMode.el("toggle-config").click();
+  hSwitchMode.el("worker-url").value = "https://app.keepfor.me";
+  hSwitchMode.el("pat-token").value = "kfm_live_switched_pat";
+  await hSwitchMode.el("save-config-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(oauthToPatStore.kfmOAuth, undefined);
+  assert.strictEqual(oauthToPatStore.patToken, "kfm_live_switched_pat");
+  assert.strictEqual(oauthToPatStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(oauthToPatStore.kfmLast, undefined);
+  assert.strictEqual(oauthToPatStore.kfmPendingSave, undefined);
+});
+
+test("5. drain refuses foreign and legacy entries without accountId, and list/UI counts stay 0", async (t) => {
+  const clock = createFakeClock(5000);
+  t.after(() => clock.clearAll());
+
+  assert.strictEqual(sanitizeQueueItem({ url: "https://example.com/leg" }).accountId, "");
+  assert.strictEqual(
+    sanitizeQueueItem({ url: "https://example.com/ok", accountId: "  acct-1  " }).accountId,
+    "acct-1"
+  );
+
+  const acctA = "oauth:https://app.keepfor.me:alice";
+  const acctB = "oauth:https://app.keepfor.me:bob";
+  const backing = {
+    [QUEUE_STORAGE_KEY]: [
+      { id: "legacy-1", url: "https://example.com/legacy", tags: [], queuedAt: 1, attempts: 0 },
+      { id: "foreign-1", url: "https://example.com/bob", tags: [], queuedAt: 2, attempts: 0, accountId: acctB },
+      { id: "mine-1", url: "https://example.com/alice", tags: [], queuedAt: 3, attempts: 0, accountId: acctA },
+    ],
+  };
+  let activeAcct = acctA;
+  const savedUrls = [];
+
+  const q = createOfflineQueue({
+    storage: makeFakeStorage(backing),
+    getAccountId: () => activeAcct,
+    isOnline: () => true,
+    now: () => clock.now(),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    save: async (item) => {
+      savedUrls.push(item.url);
+      return { id: "saved-1", is_new: true };
+    },
+  });
+
+  assert.deepStrictEqual(await q.list({ accountId: null }), []);
+  assert.deepStrictEqual(await q.list({ accountId: "" }), []);
+  assert.strictEqual((await q.listForAccount(acctA)).length, 1);
+  assert.strictEqual((await q.listForAccount(acctB)).length, 1);
+
+  const resA = await q.drain();
+  assert.strictEqual(resA.saved, 1);
+  assert.deepStrictEqual(savedUrls, ["https://example.com/alice"]);
+  assert.strictEqual(backing[QUEUE_STORAGE_KEY].length, 2);
+
+  // When signed out, drain stops immediately and list returns []
+  activeAcct = null;
+  assert.deepStrictEqual(await q.list(), []);
+  const resSignedOut = await q.drain();
+  assert.strictEqual(resSignedOut.attempted, 0);
+  assert.strictEqual(savedUrls.length, 1);
+  assert.strictEqual(q.hasActiveTimer(), false);
+
+  // Legacy-only queue for signed-in user does not save or schedule timer
+  activeAcct = acctA;
+  backing[QUEUE_STORAGE_KEY] = [
+    { id: "legacy-only", url: "https://example.com/legacy-only", tags: [], queuedAt: 1, attempts: 0 },
+  ];
+  const resLegacy = await q.drain();
+  assert.strictEqual(resLegacy.attempted, 0);
+  assert.strictEqual(savedUrls.length, 1);
+  assert.strictEqual(q.hasActiveTimer(), false);
+
+  // Popup and sidepanel hide queue count when only legacy/foreign entries exist
+  const uiStore = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "at-a",
+      user: "alice",
+      accountId: acctA,
+    },
+    kfmOfflineQueue: [
+      { id: "leg-ui", url: "https://example.com/leg", tags: [], queuedAt: 1, attempts: 0 },
+      { id: "for-ui", url: "https://example.com/for", tags: [], queuedAt: 2, attempts: 0, accountId: acctB },
+    ],
+  };
+  const hPop = createPopupDomHarness({ isOnline: false, localStore: uiStore });
+  t.after(() => hPop.clearTimers());
+  await hPop.ready();
+  await flushMicrotasks();
+  assert.strictEqual(hPop.el("queue-status").style.display, "none");
+
+  const sp = await loadSidepanelHarness(t, { tag: "sp_legacy_only", isOnline: false, localStore: uiStore });
+  assert.strictEqual(sp.el("queue-status").style.display, "none");
+});
+
+test("6. in-flight drain racing explicit sign-out or account switch aborts without writing kfmLast, draining more, or arming timer", async (t) => {
+  const clock = createFakeClock(7000);
+  t.after(() => clock.clearAll());
+
+  // 6a. Resolve mid-flight after explicit sign-out (clear)
+  const backing1 = {};
+  let activeAcct1 = "oauth:https://app.keepfor.me:alice";
+  let releaseSave1;
+  let saveCalls1 = 0;
+
+  const q1 = createOfflineQueue({
+    storage: makeFakeStorage(backing1),
+    getAccountId: () => activeAcct1,
+    isOnline: () => true,
+    now: () => clock.now(),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    save: () =>
+      new Promise((resolve) => {
+        saveCalls1 += 1;
+        releaseSave1 = () => resolve({ id: "should-not-write", is_new: true });
+      }),
+  });
+
+  await q1.enqueueMany(
+    [
+      { url: "https://example.com/1", tags: [] },
+      { url: "https://example.com/2", tags: [] },
+    ],
+    { schedule: false }
+  );
+
+  const drainPromise1 = q1.drain();
+  await flushMicrotasks();
+  assert.strictEqual(saveCalls1, 1);
+
+  activeAcct1 = null;
+  await q1.clear();
+  releaseSave1();
+  const res1 = await drainPromise1;
+
+  assert.strictEqual(res1.aborted, true);
+  assert.strictEqual(saveCalls1, 1);
+  assert.strictEqual(backing1.kfmLast, undefined);
+  assert.strictEqual(backing1[QUEUE_STORAGE_KEY], undefined);
+  assert.strictEqual(q1.hasActiveTimer(), false);
+  assert.strictEqual(clock.activeTimers().length, 0);
+
+  // 6b. Reject (network/401) mid-flight after account switch to Bob
+  const backing2 = {};
+  let activeAcct2 = "oauth:https://app.keepfor.me:alice";
+  let rejectSave2;
+  let saveCalls2 = 0;
+  let authErrors2 = 0;
+
+  const q2 = createOfflineQueue({
+    storage: makeFakeStorage(backing2),
+    getAccountId: () => activeAcct2,
+    isOnline: () => true,
+    now: () => clock.now(),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+    save: () =>
+      new Promise((_resolve, reject) => {
+        saveCalls2 += 1;
+        rejectSave2 = () => {
+          const err = new Error("Signed out, sign in again");
+          err.status = 401;
+          reject(err);
+        };
+      }),
+    onAuthError: () => {
+      authErrors2 += 1;
+    },
+  });
+
+  await q2.enqueue({ url: "https://example.com/a-in-flight", tags: [] }, { schedule: false });
+  const drainPromise2 = q2.drain();
+  await flushMicrotasks();
+
+  // Account switches to Bob and Bob queues his own URL
+  activeAcct2 = "oauth:https://app.keepfor.me:bob";
+  await q2.clear();
+  await q2.enqueue({ url: "https://example.com/bob-new-item", tags: [] }, { schedule: false });
+
+  rejectSave2();
+  const res2 = await drainPromise2;
+
+  assert.strictEqual(res2.aborted, true);
+  assert.strictEqual(authErrors2, 0);
+  assert.strictEqual(backing2.kfmLast, undefined);
+  assert.strictEqual(backing2[QUEUE_STORAGE_KEY].length, 1);
+  assert.strictEqual(backing2[QUEUE_STORAGE_KEY][0].url, "https://example.com/bob-new-item");
+  assert.strictEqual(backing2[QUEUE_STORAGE_KEY][0].accountId, "oauth:https://app.keepfor.me:bob");
+  assert.strictEqual(q2.hasActiveTimer(), false);
+});
+
+test("7. token refresh preserves accountId for both user-based and empty-user session OAuth records", async () => {
+  const sessionId = createOAuthSessionAccountId("https://app.keepfor.me");
+  const store = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      clientId: "cid-1",
+      accessToken: "old-at",
+      refreshToken: "rt-1",
+      expiresAt: Date.now() - 1000,
+      user: "",
+      accountId: sessionId,
+    },
+  };
+  const mockStorage = makeFakeStorage(store);
+  const fetchRefresh = async (url) => {
+    if (String(url).endsWith("/oauth/token")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          access_token: "new-at",
+          refresh_token: "rt-2",
+          expires_in: 3600,
+        }),
+      };
+    }
+    return mcpSaveResponse("item-ref", true);
+  };
+
+  await saveViaMcp(
+    "https://app.keepfor.me",
+    store.kfmOAuth,
+    "https://example.com/refresh",
+    [],
+    fetchRefresh,
+    mockStorage
+  );
+
+  assert.strictEqual(store.kfmOAuth.accessToken, "new-at");
+  assert.strictEqual(store.kfmOAuth.accountId, sessionId);
+
+  // searchViaMcp refresh also preserves accountId even if caller omits accountId when user matches
+  store.kfmOAuth.expiresAt = Date.now() - 1000;
+  await searchViaMcp(
+    "https://app.keepfor.me",
+    {
+      server: "https://app.keepfor.me",
+      clientId: "cid-1",
+      accessToken: "new-at",
+      refreshToken: "rt-2",
+      expiresAt: Date.now() - 1000,
+      user: "",
+    },
+    "query",
+    10,
+    async (url) => {
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "new-at-2",
+            refresh_token: "rt-3",
+            expires_in: 3600,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { items: [] } }),
+      };
+    },
+    mockStorage
+  );
+  assert.strictEqual(store.kfmOAuth.accessToken, "new-at-2");
+  assert.strictEqual(store.kfmOAuth.accountId, sessionId);
+
+  // User-based setStoredAuth keeps deterministic accountId across refresh
+  const userStore = {};
+  const userStorage = makeFakeStorage(userStore);
+  await setStoredAuth(
+    {
+      server: "https://app.keepfor.me",
+      clientId: "cid-2",
+      accessToken: "at-u1",
+      refreshToken: "rt-u1",
+      expiresIn: 3600,
+      user: "Alice@Example.com",
+    },
+    userStorage
+  );
+  assert.strictEqual(
+    userStore.kfmOAuth.accountId,
+    "oauth:https://app.keepfor.me:alice@example.com"
+  );
+});
+
+test("8. 401 re-auth: same account keeps kfmPendingSave; different account or empty-user re-auth discards prior draft and queue", async (t) => {
+  // 8a. 401 records accountId on kfmSignedOut and kfmPendingSave; popup shows draft while signed out by 401
+  const acctAlice = "oauth:https://app.keepfor.me:alice@example.com";
+  const local401 = {
+    kfmOAuth: {
+      server: "https://app.keepfor.me",
+      accessToken: "expired-a",
+      user: "alice@example.com",
+      accountId: acctAlice,
+    },
+    kfmOfflineQueue: [
+      {
+        id: "q-401-a",
+        url: "https://example.com/a-queued",
+        tags: [],
+        queuedAt: Date.now(),
+        attempts: 0,
+        accountId: acctAlice,
+      },
+    ],
+  };
+
+  let saveCalls = 0;
+  const h401 = createPopupDomHarness({
+    localStore: local401,
+    tabs: [{ url: "https://example.com/a-draft", title: "Alice Draft" }],
+    fetchImpl: async () => {
+      saveCalls += 1;
+      return { ok: false, status: 401, text: async () => "Unauthorized" };
+    },
+    onSendMessage: (msg, cb) => {
+      if (msg.type === "kfm-signin") {
+        // Re-auth as Bob (different account)
+        local401.kfmOAuth = {
+          server: "https://app.keepfor.me",
+          accessToken: "fresh-bob",
+          user: "bob@example.com",
+          accountId: "oauth:https://app.keepfor.me:bob@example.com",
+        };
+        cb({ ok: true, user: "bob@example.com", attemptId: msg.attemptId });
+      }
+    },
+  });
+  t.after(() => h401.clearTimers());
+
+  await h401.ready();
+  await h401.el("save-btn").click();
+  await flushMicrotasks();
+
+  assert.strictEqual(local401.kfmSignedOut.accountId, acctAlice);
+  assert.strictEqual(local401.kfmPendingSave.accountId, acctAlice);
+  assert.strictEqual(local401.kfmLast, undefined);
+
+  // Reopen popup in 401 state: draft is shown for Alice's 401 session
+  const hReopen401 = createPopupDomHarness({
+    localStore: local401,
+    tabs: [{ url: "https://example.com/other-tab", title: "Other" }],
+  });
+  t.after(() => hReopen401.clearTimers());
+  await hReopen401.ready();
+  assert.strictEqual(hReopen401.el("url-input").value, "https://example.com/a-draft");
+
+  // Re-auth into Bob (different account) discards Alice's draft and queue without saving
+  await h401.el("reauth-btn").click();
+  await flushMicrotasks();
+  assert.strictEqual(saveCalls, 1, "Alice's draft must NOT be auto-saved into Bob's account");
+  assert.strictEqual(local401.kfmPendingSave, undefined);
+  assert.strictEqual(local401.kfmOfflineQueue, undefined);
+
+  // 8b. Empty-user 401 re-auth generates new session id and fails safe (discards prior draft & queue)
+  const session1 = createOAuthSessionAccountId("https://app.keepfor.me");
+  const bgEmpty = await loadBackgroundHarness(t, {
+    tag: "empty_user_reauth",
+    isOnline: false,
+    localStore: {
+      kfmOAuth: {
+        server: "https://app.keepfor.me",
+        clientId: "cid-1",
+        accessToken: "at-empty-1",
+        user: "",
+        accountId: session1,
+      },
+      kfmOfflineQueue: [
+        {
+          id: "q-empty-1",
+          url: "https://example.com/empty-user-queued",
+          tags: [],
+          queuedAt: 9000,
+          attempts: 0,
+          accountId: session1,
+        },
+      ],
+      kfmPendingSave: {
+        attemptId: "att_empty",
+        createdAt: Date.now(),
+        url: "https://example.com/empty-user-draft",
+        accountId: session1,
+        autoSave: true,
+      },
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/oauth/register")) {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ client_id: "cid-1" }),
+        };
+      }
+      if (String(url).endsWith("/oauth/token")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: "at-empty-2",
+            refresh_token: "rt-empty-2",
+            expires_in: 3600,
+          }),
+        };
+      }
+      return mcpSaveResponse("should-not-happen", true);
+    },
+  });
+
+  await clearAuthOnUnauthorized({
+    local: globalThis.chrome.storage.local,
+    mode: "oauth",
+  });
+  assert.strictEqual(bgEmpty.localStore.kfmSignedOut.accountId, session1);
+
+  const reauthResp = await bgEmpty.sendMessage({
+    type: "kfm-signin",
+    server: "https://app.keepfor.me",
+    attemptId: "att_empty_2",
+  });
+  await flushMicrotasks();
+
+  assert.strictEqual(reauthResp.ok, true);
+  assert.notStrictEqual(reauthResp.accountId, session1);
+  assert.strictEqual(bgEmpty.localStore.kfmOfflineQueue, undefined);
+  assert.strictEqual(bgEmpty.localStore.kfmPendingSave, undefined);
+
+  // 8c. Explicitly signed out popup removes stray kfmPendingSave and never applies it
+  const strayStore = {
+    kfmPendingSave: {
+      attemptId: "att_stray",
+      createdAt: Date.now(),
+      url: "https://example.com/stray-draft",
+      accountId: acctAlice,
+      autoSave: false,
+    },
+  };
+  const hStray = createPopupDomHarness({
+    localStore: strayStore,
+    tabs: [{ url: "https://example.com/clean-tab", title: "Clean" }],
+  });
+  t.after(() => hStray.clearTimers());
+  await hStray.ready();
+  assert.strictEqual(strayStore.kfmPendingSave, undefined);
+  assert.strictEqual(hStray.el("url-input").value, "https://example.com/clean-tab");
+});
