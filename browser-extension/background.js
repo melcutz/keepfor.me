@@ -4,7 +4,12 @@
 import {
   DEFAULT_SERVER,
   CLIENT_CACHE_KEY_PREFIX,
+  SIGNED_OUT_KEY,
   normBase,
+  createOAuthSessionAccountId,
+  deriveOAuthAccountId,
+  getCurrentAccountId,
+  getPreviousAccountId,
   generateCodeVerifier,
   generateCodeChallenge,
   generateState,
@@ -157,14 +162,20 @@ export async function saveViaConfig(url, tags = [], title = "") {
           if (isNetworkError(refreshErr, { isOnline: isOnlineStatus() })) {
             throw refreshErr;
           }
-          await clearAuthOnUnauthorized({ mode: "oauth" });
+          const latestAuth = await getStoredAuth();
+          if (latestAuth?.accessToken === auth.accessToken) {
+            await clearAuthOnUnauthorized({ mode: "oauth" });
+          }
           const signinErr = new Error("Signed out, sign in again");
           signinErr.status = 401;
           throw signinErr;
         }
       }
       if (isAuthError(err)) {
-        await clearAuthOnUnauthorized({ mode: "oauth" });
+        const latestAuth = await getStoredAuth();
+        if (latestAuth?.accessToken === auth.accessToken) {
+          await clearAuthOnUnauthorized({ mode: "oauth" });
+        }
       }
       throw err;
     }
@@ -193,7 +204,10 @@ export async function saveViaConfig(url, tags = [], title = "") {
 
   if (!res.ok) {
     if (res.status === 401) {
-      await clearAuthOnUnauthorized({ mode: "pat" });
+      const latestLocal = await storageGet(localStore, ["patToken"]);
+      if (latestLocal?.patToken === patToken) {
+        await clearAuthOnUnauthorized({ mode: "pat" });
+      }
     }
     const err = new Error(parseApiError(res.status, await res.text()));
     err.status = res.status;
@@ -232,6 +246,7 @@ function setBadge(state) {
 
 export const offlineQueue = createOfflineQueue({
   storage: () => (globalThis.browser ?? globalThis.chrome)?.storage?.local,
+  getAccountId: () => getCurrentAccountId(),
   isOnline: () => isOnlineStatus(),
   now: () => Date.now(),
   setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
@@ -245,12 +260,14 @@ export const offlineQueue = createOfflineQueue({
   },
   onAuthError: async () => {
     const extApi = globalThis.browser ?? globalThis.chrome;
+    const acctId = await getCurrentAccountId(extApi?.storage?.local);
     await clearAuthOnUnauthorized();
     await storageSet(extApi?.storage?.local, {
       kfmLast: {
         ok: false,
         error: "Signed out, sign in again",
         status: 401,
+        ...(acctId ? { accountId: acctId } : {}),
         at: Date.now(),
       },
     });
@@ -279,6 +296,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.menuItemId === "kfm-save-link" ? info.linkUrl : tab?.url;
   if (!url || !isHttpUrl(url)) return;
   const extApi = globalThis.browser ?? globalThis.chrome;
+  const acctId = await getCurrentAccountId(extApi?.storage?.local);
   try {
     const data = await saveViaConfig(url, [], tab?.title || "");
     const savedId = data?.id ? String(data.id) : "";
@@ -288,6 +306,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         url,
         ...(savedId ? { id: savedId } : {}),
         is_new: resolveIsNew(data),
+        ...(acctId ? { accountId: acctId } : {}),
         at: Date.now(),
       },
     });
@@ -316,6 +335,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         ...(e?.kind ? { errorKind: e.kind } : {}),
         ...(typeof e?.code === "number" ? { code: e.code } : {}),
         ...(typeof e?.status === "number" ? { status: e.status } : {}),
+        ...(acctId ? { accountId: acctId } : {}),
         at: Date.now(),
       },
     });
@@ -414,19 +434,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
 
         const user = tokenData.sub || tokenData.email || "";
-        await setStoredAuth({
-          server,
-          clientId,
-          accessToken: tokenData.access_token,
-          refreshToken: tokenData.refresh_token,
-          expiresIn: tokenData.expires_in,
-          user,
-        });
+        const newAccountId = user.trim()
+          ? deriveOAuthAccountId({ server, user })
+          : createOAuthSessionAccountId(server);
+
+        const prevLocal = await storageGet(extApi.storage.local, [
+          "kfmOAuth",
+          "workerUrl",
+          "patToken",
+          SIGNED_OUT_KEY,
+        ]);
+        const prevAccountId = await getPreviousAccountId(prevLocal);
+        if (!prevAccountId || prevAccountId !== newAccountId) {
+          await offlineQueue.clear();
+          await storageRemove(extApi.storage.local, [
+            "kfmOfflineQueue",
+            "kfmLast",
+            "kfmPendingSave",
+          ]);
+        }
+        if (prevLocal?.patToken) {
+          await storageRemove(extApi.storage.local, ["patToken"]);
+          await storageRemove(extApi.storage?.sync, ["patToken"]);
+        }
+
+        await setStoredAuth(
+          {
+            server,
+            clientId,
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token,
+            expiresIn: tokenData.expires_in,
+            user,
+            accountId: newAccountId,
+          },
+          extApi.storage.local
+        );
 
         // Clear any previous error result
         await extApi.storage.local.remove(["kfmSignInResult"]).catch(() => {});
 
-        sendResponse({ ok: true, user, attemptId });
+        sendResponse({ ok: true, user, accountId: newAccountId, attemptId });
         triggerBackgroundDrain({ resetWake: true, respectBackoff: false });
       } catch (err) {
         const extApi = globalThis.browser ?? globalThis.chrome;
@@ -449,10 +497,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === "kfm-signout") {
-    offlineQueue.clearTimer();
+    offlineQueue.invalidate();
     (async () => {
       try {
-        const auth = await getStoredAuth();
+        const extApi = globalThis.browser ?? globalThis.chrome;
+        const localStore = extApi?.storage?.local;
+        const syncStore = extApi?.storage?.sync;
+        const auth = await getStoredAuth(localStore);
         if (auth) {
           if (auth.refreshToken) {
             await revokeToken({
@@ -469,8 +520,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               tokenTypeHint: "access_token",
             }).catch(() => {});
           }
-          await clearStoredAuth();
         }
+        await clearStoredAuth(localStore);
+        if (msg?.clearPat || msg?.mode === "pat") {
+          await storageRemove(localStore, ["patToken"]);
+          await storageRemove(syncStore, ["patToken"]);
+        }
+        await offlineQueue.clear();
+        await storageRemove(localStore, [
+          "kfmOfflineQueue",
+          "kfmLast",
+          "kfmPendingSave",
+          "kfmSignInResult",
+          SIGNED_OUT_KEY,
+        ]);
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({ ok: false, error: String(err.message || err) });

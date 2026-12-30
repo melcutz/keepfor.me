@@ -2,11 +2,22 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { buildBillingUrl, clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import {
+  SIGNED_OUT_KEY,
+  buildBillingUrl,
+  clearAuthOnUnauthorized,
+  computePatAccountId,
+  deriveOAuthAccountId,
+  getCurrentAccountId,
+  saveViaMcp,
+  searchViaMcp,
+} from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
+  QUEUE_STORAGE_KEY,
   createOfflineQueue,
+  formatQueueWaitingText,
   isAuthError,
   isInsufficientScopeError,
   isNetworkError,
@@ -125,6 +136,7 @@ async function getAuth() {
       server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
       token: local.kfmOAuth.accessToken,
       oauth: local.kfmOAuth,
+      accountId: deriveOAuthAccountId(local.kfmOAuth),
     };
   }
   if (local?.workerUrl && local?.patToken) {
@@ -132,9 +144,10 @@ async function getAuth() {
       mode: "pat",
       server: local.workerUrl.trim().replace(/\/+$/, ""),
       token: local.patToken,
+      accountId: await computePatAccountId(local.workerUrl, local.patToken),
     };
   }
-  return { mode: "none" };
+  return { mode: "none", accountId: null };
 }
 
 async function hasTabsPermission() {
@@ -469,13 +482,57 @@ function renderSidepanelError(errEl, text, { errorKind = "", server = "" } = {})
   }
 }
 
+let lastAccountId = null;
+let queueNoticeDismissed = false;
+
+function renderQueueStatus(items) {
+  const el = $("queue-status");
+  if (!el) return;
+  const count = lastAccountId && Array.isArray(items) ? items.length : 0;
+  if (count === 0) {
+    queueNoticeDismissed = false;
+    clearMessage(el);
+    return;
+  }
+  if (queueNoticeDismissed) return;
+  setMessage(el, formatQueueWaitingText(count), {
+    className: "prog queue-status",
+    dismissible: true,
+    onDismiss: () => {
+      queueNoticeDismissed = true;
+    },
+  });
+}
+
+function clearAccountUiState() {
+  clearMessage($("tabs-prog"));
+  clearSidepanelError($("tabs-err"));
+  clearMessage($("hist-prog"));
+  clearSidepanelError($("hist-err"));
+  const sList = $("s-list");
+  if (sList) sList.innerHTML = "";
+  const sQ = $("s-q");
+  if (sQ) sQ.value = "";
+  for (const listId of ["tabs-list", "hist-list"]) {
+    const listEl = $(listId);
+    if (listEl && typeof listEl.querySelectorAll === "function") {
+      listEl.querySelectorAll(".saved-tick").forEach((el) => el.remove?.());
+    }
+  }
+  renderQueueStatus([]);
+}
+
 const offlineQueue = createOfflineQueue({
   storage: () => globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local,
+  getAccountId: () => getCurrentAccountId(),
   isOnline: () => isOnlineStatus(),
   now: () => Date.now(),
   setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
   clearTimeoutFn: (id) => clearTimeout(id),
   save: saveQueuedItem,
+  onQueueChange: (items) => {
+    renderQueueStatus(items);
+  },
   onItemSaved: (item) => {
     markSaved("tabs-list", [item.url]);
     markSaved("hist-list", [item.url]);
@@ -732,9 +789,54 @@ if (typeof panelEventHost?.addEventListener === "function") {
   panelEventHost.addEventListener("unload", () => offlineQueue.clearTimer());
   panelEventHost.addEventListener("pagehide", () => offlineQueue.clearTimer());
 }
-if (isOnlineStatus()) {
-  offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+
+if (typeof chrome !== "undefined") {
+  chrome.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName && areaName !== "local") return;
+    if (
+      !(QUEUE_STORAGE_KEY in changes) &&
+      !("kfmOAuth" in changes) &&
+      !("workerUrl" in changes) &&
+      !("patToken" in changes) &&
+      !(SIGNED_OUT_KEY in changes)
+    ) {
+      return;
+    }
+    getCurrentAccountId()
+      .then(async (nextAccountId) => {
+        if (nextAccountId !== lastAccountId) {
+          lastAccountId = nextAccountId;
+          offlineQueue.invalidate();
+          clearAccountUiState();
+          if (nextAccountId && isOnlineStatus()) {
+            offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+          }
+        }
+        const items = await offlineQueue.list();
+        renderQueueStatus(items);
+      })
+      .catch(() => {});
+  });
+
+  chrome.runtime?.onMessage?.addListener?.((msg) => {
+    if (msg?.type === "kfm-signout") {
+      lastAccountId = null;
+      offlineQueue.invalidate();
+      clearAccountUiState();
+    }
+  });
 }
+
+getCurrentAccountId()
+  .then(async (acctId) => {
+    lastAccountId = acctId;
+    const items = await offlineQueue.list();
+    renderQueueStatus(items);
+    if (isOnlineStatus()) {
+      offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+    }
+  })
+  .catch(() => {});
 
 $("s-go")?.addEventListener("click", runSearch);
 $("s-q")?.addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });

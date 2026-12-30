@@ -111,6 +111,7 @@ test("URL dedupe merges tags and queue is capped at 50 entries", async (t) => {
   const storage = makeFakeStorage();
   const q = createOfflineQueue({
     storage,
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => false,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -146,6 +147,7 @@ test("second helper instance sees persisted queue items", async (t) => {
   const backing = {};
   const q1 = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => false,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -160,6 +162,7 @@ test("second helper instance sees persisted queue items", async (t) => {
 
   const q2 = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => true,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -189,6 +192,7 @@ test("concurrent drain calls share single in-flight lock and only save once", as
   let releaseSave;
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => true,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -228,6 +232,7 @@ test("backoff schedules growing delays and caps at 5 attempts with no runaway ti
 
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => online,
     now: () => clock.now(),
     setTimeoutFn: (fn, ms) => {
@@ -290,6 +295,7 @@ test("5 failed HTTP errors drop item and record kfmLast failure", async (t) => {
 
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => true,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -334,6 +340,7 @@ test("401 stops draining immediately, preserves queue items, and clears timer", 
 
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => true,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -376,6 +383,7 @@ test("drain does not run or arm timer while offline", async (t) => {
   let saveCalls = 0;
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => false,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,

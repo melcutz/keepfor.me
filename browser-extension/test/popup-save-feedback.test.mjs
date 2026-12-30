@@ -303,6 +303,7 @@ test("(f) opening popup and clicking Save once makes one request even with concu
           tags: [],
           queuedAt: 1000,
           attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:u",
         },
       ],
     },
@@ -370,7 +371,7 @@ test("kfmLast restore uses Saved and Already in library and remembers item id wi
   const hNew = createPopupDomHarness({
     localStore: {
       kfmOAuth: { server: "https://app.keepfor.me", accessToken: "tok", user: "u" },
-      kfmLast: { ok: true, id: "last-new-1", is_new: true, at: Date.now() - 1000 },
+      kfmLast: { ok: true, id: "last-new-1", is_new: true, accountId: "oauth:https://app.keepfor.me:u", at: Date.now() - 1000 },
     },
   });
   t.after(() => hNew.clearTimers());
@@ -384,7 +385,7 @@ test("kfmLast restore uses Saved and Already in library and remembers item id wi
   const hDupe = createPopupDomHarness({
     localStore: {
       kfmOAuth: { server: "https://app.keepfor.me", accessToken: "tok", user: "u" },
-      kfmLast: { ok: true, id: "last-dupe-2", is_new: false, at: Date.now() - 1000 },
+      kfmLast: { ok: true, id: "last-dupe-2", is_new: false, accountId: "oauth:https://app.keepfor.me:u", at: Date.now() - 1000 },
     },
   });
   t.after(() => hDupe.clearTimers());

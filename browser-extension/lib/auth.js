@@ -15,10 +15,97 @@ export { resolveIsNew };
 export const DEFAULT_SERVER = "https://app.keepfor.me";
 export const STORAGE_KEY = "kfmOAuth";
 export const SIGNED_OUT_KEY = "kfmSignedOut";
+export const SIGNIN_RESULT_KEY = "kfmSignInResult";
+export const PENDING_SAVE_KEY = "kfmPendingSave";
 export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
 
 export function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
+}
+
+function bytesToHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function sha256Hex(value) {
+  const data = new TextEncoder().encode(String(value ?? ""));
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(digest);
+}
+
+export function createOAuthSessionAccountId(server = DEFAULT_SERVER) {
+  const base = normBase(server || DEFAULT_SERVER);
+  let id = "";
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    id = globalThis.crypto.randomUUID();
+  } else {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    id = bytesToHex(bytes);
+  }
+  return `oauth-session:${base}:${id}`;
+}
+
+export function deriveOAuthAccountId(oauth) {
+  if (!oauth || typeof oauth !== "object") return null;
+  const base = normBase(oauth.server || DEFAULT_SERVER);
+  const user = typeof oauth.user === "string" ? oauth.user.trim().toLowerCase() : "";
+  if (base && user) {
+    return `oauth:${base}:${user}`;
+  }
+  const storedId = typeof oauth.accountId === "string" ? oauth.accountId.trim() : "";
+  return storedId || null;
+}
+
+const patAccountIdCache = new Map();
+
+export async function computePatAccountId(workerUrl, patToken) {
+  const base = normBase(workerUrl);
+  const token = typeof patToken === "string" ? patToken.trim() : "";
+  if (!base || !token) return null;
+  const cacheKey = `${base}\0${token}`;
+  const cached = patAccountIdCache.get(cacheKey);
+  if (cached) return cached;
+  const hex = await sha256Hex(token);
+  const accountId = `pat:${base}:${hex.slice(0, 24)}`;
+  if (patAccountIdCache.size >= 32) {
+    patAccountIdCache.clear();
+  }
+  patAccountIdCache.set(cacheKey, accountId);
+  return accountId;
+}
+
+export async function computeAccountIdFromLocal(localData) {
+  if (!localData || typeof localData !== "object") return null;
+  if (localData[STORAGE_KEY]?.accessToken) {
+    return deriveOAuthAccountId(localData[STORAGE_KEY]);
+  }
+  if (localData.workerUrl && localData.patToken) {
+    return computePatAccountId(localData.workerUrl, localData.patToken);
+  }
+  return null;
+}
+
+export async function getCurrentAccountId(storageArea) {
+  const storage = getStorage(storageArea);
+  if (!storage) return null;
+  const data = await storageGet(storage, [STORAGE_KEY, "workerUrl", "patToken"]);
+  return computeAccountIdFromLocal(data);
+}
+
+export async function getPreviousAccountId(localData) {
+  const active = await computeAccountIdFromLocal(localData);
+  if (active) return active;
+  const signedOutId =
+    typeof localData?.[SIGNED_OUT_KEY]?.accountId === "string"
+      ? localData[SIGNED_OUT_KEY].accountId.trim()
+      : "";
+  return signedOutId || null;
 }
 
 export function toSafeServerUrl(server) {
@@ -518,6 +605,16 @@ export async function saveViaMcp(
     }
   }
 
+  const canModifyStoredAuth = async () => {
+    if (!storageArea) return true;
+    const stored = await getStoredAuth(storageArea);
+    if (!stored) return true;
+    const storedAcct = deriveOAuthAccountId(stored);
+    const callAcct = deriveOAuthAccountId(authObj);
+    if (storedAcct && callAcct && storedAcct !== callAcct) return false;
+    return true;
+  };
+
   try {
     return await callMcpSaveUrl(base, token, url, tags, fetchFn);
   } catch (err) {
@@ -533,9 +630,13 @@ export async function saveViaMcp(
         if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
         if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
         token = authObj.accessToken;
-        await setStoredAuth(authObj, storageArea);
+        if (await canModifyStoredAuth()) {
+          await setStoredAuth(authObj, storageArea);
+        }
       } catch {
-        await clearAuthOnUnauthorized(clearOpts);
+        if (await canModifyStoredAuth()) {
+          await clearAuthOnUnauthorized(clearOpts);
+        }
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -543,13 +644,13 @@ export async function saveViaMcp(
       try {
         return await callMcpSaveUrl(base, token, url, tags, fetchFn);
       } catch (retryErr) {
-        if (retryErr.status === 401) {
+        if (retryErr.status === 401 && (await canModifyStoredAuth())) {
           await clearAuthOnUnauthorized(clearOpts);
         }
         throw retryErr;
       }
     }
-    if (err.status === 401) {
+    if (err.status === 401 && (await canModifyStoredAuth())) {
       await clearAuthOnUnauthorized(clearOpts);
     }
     throw err;
@@ -651,6 +752,16 @@ export async function searchViaMcp(
     }
   }
 
+  const canModifyStoredAuth = async () => {
+    if (!storageArea) return true;
+    const stored = await getStoredAuth(storageArea);
+    if (!stored) return true;
+    const storedAcct = deriveOAuthAccountId(stored);
+    const callAcct = deriveOAuthAccountId(authObj);
+    if (storedAcct && callAcct && storedAcct !== callAcct) return false;
+    return true;
+  };
+
   try {
     return await callMcpSearch(base, token, query, limit, fetchFn);
   } catch (err) {
@@ -666,9 +777,13 @@ export async function searchViaMcp(
         if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
         if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
         token = authObj.accessToken;
-        await setStoredAuth(authObj, storageArea);
+        if (await canModifyStoredAuth()) {
+          await setStoredAuth(authObj, storageArea);
+        }
       } catch {
-        await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
+        if (await canModifyStoredAuth()) {
+          await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
+        }
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
@@ -676,13 +791,13 @@ export async function searchViaMcp(
       try {
         return await callMcpSearch(base, token, query, limit, fetchFn);
       } catch (retryErr) {
-        if (retryErr.status === 401) {
+        if (retryErr.status === 401 && (await canModifyStoredAuth())) {
           await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
         }
         throw retryErr;
       }
     }
-    if (err.status === 401) {
+    if (err.status === 401 && (await canModifyStoredAuth())) {
       await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
     }
     throw err;
@@ -716,13 +831,33 @@ export async function setStoredAuth(data, storageArea) {
   const storage = getStorage(storageArea);
   if (!storage) return;
 
+  const server = normBase(data.server || DEFAULT_SERVER);
+  const user = data.user || "";
+  let accountId = deriveOAuthAccountId({
+    server,
+    user,
+    accountId: data.accountId,
+  });
+
+  if (!accountId) {
+    const existing = await getStoredAuth(storage);
+    if (
+      existing &&
+      normBase(existing.server || DEFAULT_SERVER) === server &&
+      String(existing.user || "").trim().toLowerCase() === String(user).trim().toLowerCase()
+    ) {
+      accountId = deriveOAuthAccountId(existing);
+    }
+  }
+
   const authRecord = {
-    server: normBase(data.server || DEFAULT_SERVER),
+    server,
     clientId: data.clientId || "",
     accessToken: data.accessToken || "",
     refreshToken: data.refreshToken || "",
     expiresAt: data.expiresAt || (data.expiresIn ? Date.now() + data.expiresIn * 1000 : 0),
-    user: data.user || "",
+    user,
+    ...(accountId ? { accountId } : {}),
   };
 
   await storageSet(storage, { [STORAGE_KEY]: authRecord });
@@ -753,14 +888,37 @@ export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
   const syncStore = sync !== undefined ? sync : (extApi?.storage?.sync ?? null);
 
   let resolvedMode = mode === "oauth" || mode === "pat" ? mode : null;
-  if (!resolvedMode && localStore) {
-    const existing = await storageGet(localStore, [STORAGE_KEY, "patToken", SIGNED_OUT_KEY]);
-    if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
-      resolvedMode = "oauth";
-    } else if (existing?.patToken) {
-      resolvedMode = "pat";
-    } else if (existing?.[SIGNED_OUT_KEY]?.mode === "oauth" || existing?.[SIGNED_OUT_KEY]?.mode === "pat") {
-      resolvedMode = existing[SIGNED_OUT_KEY].mode;
+  let accountId = null;
+  if (localStore) {
+    const existing = await storageGet(localStore, [
+      STORAGE_KEY,
+      "workerUrl",
+      "patToken",
+      SIGNED_OUT_KEY,
+    ]);
+    if (!resolvedMode) {
+      if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
+        resolvedMode = "oauth";
+      } else if (existing?.patToken) {
+        resolvedMode = "pat";
+      } else if (
+        existing?.[SIGNED_OUT_KEY]?.mode === "oauth" ||
+        existing?.[SIGNED_OUT_KEY]?.mode === "pat"
+      ) {
+        resolvedMode = existing[SIGNED_OUT_KEY].mode;
+      }
+    }
+    if (resolvedMode === "oauth" && existing?.[STORAGE_KEY]) {
+      accountId = deriveOAuthAccountId(existing[STORAGE_KEY]);
+    } else if (resolvedMode === "pat" && existing?.workerUrl && existing?.patToken) {
+      accountId = await computePatAccountId(existing.workerUrl, existing.patToken);
+    }
+    if (!accountId) {
+      accountId =
+        (await computeAccountIdFromLocal(existing)) ||
+        (typeof existing?.[SIGNED_OUT_KEY]?.accountId === "string"
+          ? existing[SIGNED_OUT_KEY].accountId.trim() || null
+          : null);
     }
   }
 
@@ -770,7 +928,11 @@ export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
     if (resolvedMode) {
       ops.push(
         storageSet(localStore, {
-          [SIGNED_OUT_KEY]: { mode: resolvedMode, at: Date.now() },
+          [SIGNED_OUT_KEY]: {
+            mode: resolvedMode,
+            at: Date.now(),
+            accountId: accountId || null,
+          },
         })
       );
     }
