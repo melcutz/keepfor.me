@@ -74,7 +74,23 @@ export function isNonRetryableQueueError(err) {
   return isPlanLimitError(err) || isInsufficientScopeError(err);
 }
 
+export function createAccountMismatchError(message = "Account changed before save request") {
+  const err = new Error(message);
+  err.code = "ACCOUNT_MISMATCH";
+  err.isAccountMismatch = true;
+  return err;
+}
+
+export function isAccountMismatchError(err) {
+  return Boolean(
+    err && (err.isAccountMismatch === true || err.code === "ACCOUNT_MISMATCH")
+  );
+}
+
 export function isNetworkError(err, { isOnline } = {}) {
+  if (isAccountMismatchError(err)) {
+    return false;
+  }
   if (err && (isNonRetryableQueueError(err) || typeof err.code === "number")) {
     return false;
   }
@@ -276,35 +292,48 @@ export function storageRemove(storageOrGetter, keys) {
   }
 }
 
+export function sanitizeQueueItem(entry, fallbackId = "q_1") {
+  if (!entry || typeof entry.url !== "string") return null;
+  const url = entry.url.trim();
+  const norm = normalizeQueueUrl(url);
+  if (!norm) return null;
+  const accountId =
+    typeof entry.accountId === "string" ? entry.accountId.trim() : "";
+  return {
+    id: String(entry.id || fallbackId),
+    url,
+    title: String(entry.title || "").trim(),
+    tags: normalizeTags(entry.tags),
+    queuedAt: typeof entry.queuedAt === "number" ? entry.queuedAt : 0,
+    attempts: Math.max(0, Number(entry.attempts) || 0),
+    accountId,
+    ...(typeof entry.nextRetryAt === "number" ? { nextRetryAt: entry.nextRetryAt } : {}),
+  };
+}
+
 function sanitizeQueueArray(raw, maxSize = MAX_QUEUE_SIZE) {
   if (!Array.isArray(raw)) return [];
   const out = [];
   const seen = new Set();
   for (const entry of raw) {
-    if (!entry || typeof entry.url !== "string") continue;
-    const url = entry.url.trim();
-    const norm = normalizeQueueUrl(url);
-    if (!norm) continue;
-    const existingIdx = out.findIndex((x) => normalizeQueueUrl(x.url) === norm);
+    const item = sanitizeQueueItem(entry, `q_${out.length + 1}`);
+    if (!item) continue;
+    const norm = normalizeQueueUrl(item.url);
+    const dedupeKey = `${item.accountId}\0${norm}`;
+    const existingIdx = out.findIndex(
+      (x) => x.accountId === item.accountId && normalizeQueueUrl(x.url) === norm
+    );
     if (existingIdx !== -1) {
       out[existingIdx] = {
         ...out[existingIdx],
-        title: out[existingIdx].title || String(entry.title || "").trim(),
-        tags: mergeTags(out[existingIdx].tags, entry.tags),
+        title: out[existingIdx].title || item.title,
+        tags: mergeTags(out[existingIdx].tags, item.tags),
       };
       continue;
     }
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    out.push({
-      id: String(entry.id || `q_${out.length + 1}`),
-      url,
-      title: String(entry.title || "").trim(),
-      tags: normalizeTags(entry.tags),
-      queuedAt: typeof entry.queuedAt === "number" ? entry.queuedAt : 0,
-      attempts: Math.max(0, Number(entry.attempts) || 0),
-      ...(typeof entry.nextRetryAt === "number" ? { nextRetryAt: entry.nextRetryAt } : {}),
-    });
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(item);
   }
   if (out.length > maxSize) {
     return out.slice(out.length - maxSize);
@@ -315,6 +344,7 @@ function sanitizeQueueArray(raw, maxSize = MAX_QUEUE_SIZE) {
 export function createOfflineQueue({
   storage,
   save,
+  getAccountId = () => null,
   isOnline = () => isOnlineStatus(),
   now = () => Date.now(),
   setTimeoutFn = (...args) => globalThis.setTimeout(...args),
@@ -331,10 +361,20 @@ export function createOfflineQueue({
   onNonRetryableError,
 } = {}) {
   let activeDrain = null;
+  let activeDrainGeneration = -1;
+  let drainGeneration = 0;
   let storageLock = Promise.resolve();
   let retryTimerId = null;
   let passesThisWake = 0;
   let seq = 0;
+
+  async function resolveAccountId() {
+    if (typeof getAccountId !== "function") return null;
+    const raw = await getAccountId();
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed || null;
+  }
 
   function withStorageLock(fn) {
     const next = storageLock.then(fn, fn);
@@ -352,6 +392,11 @@ export function createOfflineQueue({
       clearTimeoutFn(retryTimerId);
       retryTimerId = null;
     }
+  }
+
+  function invalidate() {
+    drainGeneration += 1;
+    clearTimer();
   }
 
   function armRetryTimer(delayMs) {
@@ -377,14 +422,40 @@ export function createOfflineQueue({
     return clean;
   }
 
-  async function list() {
-    return readQueue();
+  async function listForAccount(accountId) {
+    const target = typeof accountId === "string" ? accountId.trim() : "";
+    if (!target) return [];
+    const all = await readQueue();
+    return all.filter((item) => item.accountId === target);
   }
 
-  async function enqueueMany(entries, { schedule = true } = {}) {
+  async function list(options = {}) {
+    if (
+      options &&
+      typeof options === "object" &&
+      Object.prototype.hasOwnProperty.call(options, "accountId")
+    ) {
+      return listForAccount(options.accountId);
+    }
+    const accountId = await resolveAccountId();
+    return listForAccount(accountId);
+  }
+
+  async function enqueueMany(
+    entries,
+    { schedule = true, accountId: explicitAccountId } = {}
+  ) {
+    const activeAccountId =
+      typeof explicitAccountId === "string" && explicitAccountId.trim()
+        ? explicitAccountId.trim()
+        : await resolveAccountId();
+    if (!activeAccountId) {
+      return { queue: [], added: [] };
+    }
+
     const listInput = Array.isArray(entries) ? entries : [];
     let added = [];
-    const queue = await withStorageLock(async () => {
+    const fullQueue = await withStorageLock(async () => {
       let current = await readQueue();
       for (const entry of listInput) {
         if (!entry || typeof entry.url !== "string") continue;
@@ -394,7 +465,11 @@ export function createOfflineQueue({
         const cleanTitle = String(entry.title || "").trim();
         const cleanTags = normalizeTags(entry.tags);
 
-        const existingIdx = current.findIndex((x) => normalizeQueueUrl(x.url) === norm);
+        const existingIdx = current.findIndex(
+          (x) =>
+            x.accountId === activeAccountId &&
+            normalizeQueueUrl(x.url) === norm
+        );
         if (existingIdx !== -1) {
           const prev = current[existingIdx];
           const updated = {
@@ -403,6 +478,7 @@ export function createOfflineQueue({
             title: cleanTitle || prev.title || "",
             tags: mergeTags(prev.tags, cleanTags),
             attempts: 0,
+            accountId: activeAccountId,
           };
           delete updated.nextRetryAt;
           current[existingIdx] = updated;
@@ -415,6 +491,7 @@ export function createOfflineQueue({
             tags: cleanTags,
             queuedAt: now(),
             attempts: 0,
+            accountId: activeAccountId,
           };
           current.push(item);
           added.push(item);
@@ -426,6 +503,7 @@ export function createOfflineQueue({
       return writeQueue(current);
     });
 
+    const queue = fullQueue.filter((item) => item.accountId === activeAccountId);
     await onQueueChange?.(queue);
     passesThisWake = 0;
     if (schedule && queue.length > 0 && isOnline()) {
@@ -441,15 +519,35 @@ export function createOfflineQueue({
     return added[0] || null;
   }
 
-  async function remove(idOrUrl) {
+  async function remove(idOrUrl, { accountId: explicitAccountId } = {}) {
+    const activeAccountId =
+      typeof explicitAccountId === "string" && explicitAccountId.trim()
+        ? explicitAccountId.trim()
+        : await resolveAccountId();
     const targetNorm = normalizeQueueUrl(idOrUrl);
-    const queue = await withStorageLock(async () => {
+    const fullQueue = await withStorageLock(async () => {
       const current = await readQueue();
-      const filtered = current.filter(
-        (item) => item.id !== idOrUrl && normalizeQueueUrl(item.url) !== targetNorm
-      );
+      const filtered = current.filter((item) => {
+        const sameAccount = activeAccountId
+          ? item.accountId === activeAccountId
+          : false;
+        if (item.id === idOrUrl && (!activeAccountId || sameAccount)) {
+          return false;
+        }
+        if (
+          targetNorm &&
+          sameAccount &&
+          normalizeQueueUrl(item.url) === targetNorm
+        ) {
+          return false;
+        }
+        return true;
+      });
       return writeQueue(filtered);
     });
+    const queue = activeAccountId
+      ? fullQueue.filter((item) => item.accountId === activeAccountId)
+      : [];
     if (queue.length === 0) {
       clearTimer();
     }
@@ -458,10 +556,14 @@ export function createOfflineQueue({
   }
 
   async function clear() {
+    drainGeneration += 1;
     clearTimer();
-    const queue = await withStorageLock(async () => writeQueue([]));
-    await onQueueChange?.(queue);
-    return queue;
+    await withStorageLock(async () => {
+      await storageRemove(storage, [QUEUE_STORAGE_KEY]);
+      return [];
+    });
+    await onQueueChange?.([]);
+    return [];
   }
 
   async function removeByIdUnderLock(id) {
@@ -487,16 +589,36 @@ export function createOfflineQueue({
     resetWake = false,
   } = {}) {
     if (activeDrain) {
-      return activeDrain;
+      if (activeDrainGeneration === drainGeneration) {
+        return activeDrain;
+      }
+      await activeDrain.catch(() => {});
     }
 
+    const generation = drainGeneration;
+    activeDrainGeneration = generation;
+
     activeDrain = (async () => {
+      const drainAccountId = await resolveAccountId();
+      if (!drainAccountId || generation !== drainGeneration) {
+        clearTimer();
+        return {
+          attempted: 0,
+          saved: 0,
+          failed: 0,
+          stoppedByAuth: false,
+          offline: !isOnline(),
+          remaining: 0,
+          results: [],
+        };
+      }
+
       if (resetWake) {
         passesThisWake = 0;
       }
       if (fromTimer) {
         if (passesThisWake >= maxPassesPerWake) {
-          const remainingNow = await list();
+          const remainingNow = await listForAccount(drainAccountId);
           return {
             attempted: 0,
             saved: 0,
@@ -513,7 +635,7 @@ export function createOfflineQueue({
 
       if (!isOnline()) {
         clearTimer();
-        const remainingNow = await list();
+        const remainingNow = await listForAccount(drainAccountId);
         return {
           attempted: 0,
           saved: 0,
@@ -525,7 +647,7 @@ export function createOfflineQueue({
         };
       }
 
-      const snapshot = await list();
+      const snapshot = await listForAccount(drainAccountId);
       if (snapshot.length === 0) {
         clearTimer();
         return {
@@ -550,11 +672,26 @@ export function createOfflineQueue({
       let failed = 0;
       let stoppedByAuth = false;
       let stoppedByLimit = false;
+      let aborted = false;
       let earliestNextRetryAt = null;
+
+      const isDrainStillValid = async () => {
+        if (generation !== drainGeneration) return false;
+        const currentAccountId = await resolveAccountId();
+        return currentAccountId === drainAccountId;
+      };
 
       const limit = Math.min(snapshot.length, maxSize);
       for (let i = 0; i < limit; i++) {
         const item = snapshot[i];
+        if (i > 0 && !(await isDrainStillValid())) {
+          aborted = true;
+          clearTimer();
+          break;
+        }
+        if (!item.accountId || item.accountId !== drainAccountId) {
+          continue;
+        }
         if (!isOnline()) {
           break;
         }
@@ -565,8 +702,31 @@ export function createOfflineQueue({
           continue;
         }
 
+        let data;
+        let saveErr = null;
         try {
-          const data = await saveFn(item);
+          data = await saveFn(item);
+        } catch (err) {
+          saveErr = err;
+        }
+
+        const currentAccountId = await resolveAccountId();
+        const sameGeneration = generation === drainGeneration;
+        const allowed401AfterSelfClear =
+          Boolean(saveErr && isAuthError(saveErr)) &&
+          sameGeneration &&
+          currentAccountId === null;
+        if (
+          isAccountMismatchError(saveErr) ||
+          !sameGeneration ||
+          (currentAccountId !== drainAccountId && !allowed401AfterSelfClear)
+        ) {
+          aborted = true;
+          clearTimer();
+          break;
+        }
+
+        if (!saveErr) {
           const isNew = resolveIsNew(data);
           const savedId = data?.id ? String(data.id) : "";
           attempted += 1;
@@ -578,6 +738,7 @@ export function createOfflineQueue({
               url: item.url,
               ...(savedId ? { id: savedId } : {}),
               is_new: isNew,
+              accountId: drainAccountId,
               at: now(),
             },
           });
@@ -589,7 +750,8 @@ export function createOfflineQueue({
             data,
           });
           await onItemSaved?.(item, data);
-        } catch (err) {
+        } else {
+          const err = saveErr;
           if (isAuthError(err)) {
             stoppedByAuth = true;
             clearTimer();
@@ -617,6 +779,7 @@ export function createOfflineQueue({
                 error: errMsg,
                 errorKind: err.kind,
                 ...(typeof err.code === "number" ? { code: err.code } : {}),
+                accountId: drainAccountId,
                 at: now(),
               },
             });
@@ -647,6 +810,7 @@ export function createOfflineQueue({
                 url: item.url,
                 error: errMsg,
                 ...(typeof err?.status === "number" ? { status: err.status } : {}),
+                accountId: drainAccountId,
                 at: now(),
               },
             });
@@ -690,7 +854,26 @@ export function createOfflineQueue({
         }
       }
 
-      const remainingItems = await list();
+      if (
+        aborted ||
+        generation !== drainGeneration ||
+        (!stoppedByAuth && (await resolveAccountId()) !== drainAccountId)
+      ) {
+        clearTimer();
+        return {
+          attempted,
+          saved,
+          failed,
+          stoppedByAuth,
+          stoppedByLimit,
+          aborted: true,
+          offline: !isOnline(),
+          remaining: 0,
+          results,
+        };
+      }
+
+      const remainingItems = await listForAccount(drainAccountId);
       await onQueueChange?.(remainingItems);
 
       if (
@@ -720,7 +903,9 @@ export function createOfflineQueue({
         results,
       };
     })().finally(() => {
-      activeDrain = null;
+      if (activeDrainGeneration === generation) {
+        activeDrain = null;
+      }
     });
 
     return activeDrain;
@@ -728,10 +913,12 @@ export function createOfflineQueue({
 
   return {
     list,
+    listForAccount,
     enqueue,
     enqueueMany,
     remove,
     clear,
+    invalidate,
     drain,
     clearTimer,
     resetWakeBudget: () => {

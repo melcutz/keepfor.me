@@ -4,6 +4,8 @@
 import {
   MSG_INSUFFICIENT_SCOPE,
   MSG_PLAN_LIMIT,
+  createAccountMismatchError,
+  isAccountMismatchError,
   resolveIsNew,
   storageGet,
   storageRemove,
@@ -15,10 +17,227 @@ export { resolveIsNew };
 export const DEFAULT_SERVER = "https://app.keepfor.me";
 export const STORAGE_KEY = "kfmOAuth";
 export const SIGNED_OUT_KEY = "kfmSignedOut";
+export const SIGNIN_RESULT_KEY = "kfmSignInResult";
+export const PENDING_SAVE_KEY = "kfmPendingSave";
 export const CLIENT_CACHE_KEY_PREFIX = "kfmClientId:";
 
 export function normBase(u) {
   return (u || "").trim().replace(/\/+$/, "");
+}
+
+function bytesToHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function sha256Hex(value) {
+  const data = new TextEncoder().encode(String(value ?? ""));
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(digest);
+}
+
+export function createOAuthSessionAccountId(server = DEFAULT_SERVER) {
+  const base = normBase(server || DEFAULT_SERVER);
+  let id = "";
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    id = globalThis.crypto.randomUUID();
+  } else {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    id = bytesToHex(bytes);
+  }
+  return `oauth-session:${base}:${id}`;
+}
+
+export function deriveOAuthAccountId(oauth) {
+  if (!oauth || typeof oauth !== "object") return null;
+  const base = normBase(oauth.server || DEFAULT_SERVER);
+  const user = typeof oauth.user === "string" ? oauth.user.trim().toLowerCase() : "";
+  if (base && user) {
+    return `oauth:${base}:${user}`;
+  }
+  const storedId = typeof oauth.accountId === "string" ? oauth.accountId.trim() : "";
+  return storedId || null;
+}
+
+function sameOAuthServerAndUser(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const serverA = normBase(a.server || DEFAULT_SERVER);
+  const serverB = normBase(b.server || DEFAULT_SERVER);
+  const userA = typeof a.user === "string" ? a.user.trim().toLowerCase() : "";
+  const userB = typeof b.user === "string" ? b.user.trim().toLowerCase() : "";
+  return serverA === serverB && userA === userB;
+}
+
+function oauthTokensMatch(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aAccess = typeof a.accessToken === "string" ? a.accessToken.trim() : "";
+  const bAccess = typeof b.accessToken === "string" ? b.accessToken.trim() : "";
+  const aRefresh = typeof a.refreshToken === "string" ? a.refreshToken.trim() : "";
+  const bRefresh = typeof b.refreshToken === "string" ? b.refreshToken.trim() : "";
+  return aAccess === bAccess && aRefresh === bRefresh;
+}
+
+function oauthTokensOverlap(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aAccess = typeof a.accessToken === "string" ? a.accessToken.trim() : "";
+  const bAccess = typeof b.accessToken === "string" ? b.accessToken.trim() : "";
+  const aRefresh = typeof a.refreshToken === "string" ? a.refreshToken.trim() : "";
+  const bRefresh = typeof b.refreshToken === "string" ? b.refreshToken.trim() : "";
+  return Boolean(
+    (aAccess && bAccess && aAccess === bAccess) ||
+      (aRefresh && bRefresh && aRefresh === bRefresh)
+  );
+}
+
+export async function deriveLegacyOAuthSessionAccountId(oauth) {
+  if (!oauth || typeof oauth !== "object") return null;
+  const existing = deriveOAuthAccountId(oauth);
+  if (existing) return existing;
+  const refresh =
+    typeof oauth.refreshToken === "string" ? oauth.refreshToken.trim() : "";
+  const access =
+    typeof oauth.accessToken === "string" ? oauth.accessToken.trim() : "";
+  const seedToken = refresh || access;
+  if (!seedToken) return null;
+  const base = normBase(oauth.server || DEFAULT_SERVER);
+  if (!base) return null;
+  const hex = await sha256Hex(seedToken);
+  return `oauth-session:${base}:${hex.slice(0, 24)}`;
+}
+
+const backfillQueues = new WeakMap();
+
+function enqueueBackfill(storage, fn) {
+  const prev = backfillQueues.get(storage) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  backfillQueues.set(storage, next);
+  next
+    .finally(() => {
+      if (backfillQueues.get(storage) === next) {
+        backfillQueues.delete(storage);
+      }
+    })
+    .catch(() => {});
+  return next;
+}
+
+export async function ensureOAuthAccountId(oauth, storageArea) {
+  if (!oauth || typeof oauth !== "object") return null;
+  const directId = deriveOAuthAccountId(oauth);
+  if (directId) return directId;
+
+  const derivedId = await deriveLegacyOAuthSessionAccountId(oauth);
+  if (!derivedId) return null;
+
+  const storage = getStorage(storageArea);
+  if (!storage) return derivedId;
+
+  return enqueueBackfill(storage, async () => {
+    const stored = await getStoredAuth(storage);
+    if (!stored) {
+      return null;
+    }
+    const storedDirectId = deriveOAuthAccountId(stored);
+    if (storedDirectId) {
+      if (sameOAuthServerAndUser(stored, oauth) && oauthTokensMatch(stored, oauth)) {
+        return storedDirectId;
+      }
+      return null;
+    }
+    if (!sameOAuthServerAndUser(stored, oauth) || !oauthTokensMatch(stored, oauth)) {
+      return null;
+    }
+    await storageSet(storage, {
+      [STORAGE_KEY]: {
+        ...stored,
+        accountId: derivedId,
+      },
+    });
+    return derivedId;
+  });
+}
+
+async function resolveOAuthAccountIdForRefresh(authObj, storageArea) {
+  if (!authObj || typeof authObj !== "object") return null;
+  const direct = deriveOAuthAccountId(authObj);
+  if (direct) return direct;
+
+  const storage = getStorage(storageArea);
+  if (storage) {
+    const stored = await getStoredAuth(storage);
+    if (stored && sameOAuthServerAndUser(stored, authObj) && oauthTokensOverlap(stored, authObj)) {
+      const storedDirect = deriveOAuthAccountId(stored);
+      if (storedDirect) return storedDirect;
+      return deriveLegacyOAuthSessionAccountId(stored);
+    }
+  }
+  return deriveLegacyOAuthSessionAccountId(authObj);
+}
+
+const patAccountIdCache = new Map();
+
+export async function computePatAccountId(workerUrl, patToken) {
+  const base = normBase(workerUrl);
+  const token = typeof patToken === "string" ? patToken.trim() : "";
+  if (!base || !token) return null;
+  const cacheKey = `${base}\0${token}`;
+  const cached = patAccountIdCache.get(cacheKey);
+  if (cached) return cached;
+  const hex = await sha256Hex(token);
+  const accountId = `pat:${base}:${hex.slice(0, 24)}`;
+  if (patAccountIdCache.size >= 32) {
+    patAccountIdCache.clear();
+  }
+  patAccountIdCache.set(cacheKey, accountId);
+  return accountId;
+}
+
+export async function computeAccountIdFromLocal(localData) {
+  if (!localData || typeof localData !== "object") return null;
+  if (localData[STORAGE_KEY]?.accessToken || localData[STORAGE_KEY]?.refreshToken) {
+    return deriveLegacyOAuthSessionAccountId(localData[STORAGE_KEY]);
+  }
+  if (localData.workerUrl && localData.patToken) {
+    return computePatAccountId(localData.workerUrl, localData.patToken);
+  }
+  return null;
+}
+
+export async function getCurrentAccountId(storageArea) {
+  const storage = getStorage(storageArea);
+  if (!storage) return null;
+  const data = await storageGet(storage, [STORAGE_KEY, "workerUrl", "patToken"]);
+  if (data?.[STORAGE_KEY]?.accessToken || data?.[STORAGE_KEY]?.refreshToken) {
+    const id = await ensureOAuthAccountId(data[STORAGE_KEY], storage);
+    if (id) return id;
+    const latest = await storageGet(storage, [STORAGE_KEY, "workerUrl", "patToken"]);
+    if (latest?.[STORAGE_KEY]?.accessToken || latest?.[STORAGE_KEY]?.refreshToken) {
+      return (
+        deriveOAuthAccountId(latest[STORAGE_KEY]) ||
+        deriveLegacyOAuthSessionAccountId(latest[STORAGE_KEY])
+      );
+    }
+    if (latest?.workerUrl && latest?.patToken) {
+      return computePatAccountId(latest.workerUrl, latest.patToken);
+    }
+    return null;
+  }
+  return computeAccountIdFromLocal(data);
+}
+
+export async function getPreviousAccountId(localData) {
+  const active = await computeAccountIdFromLocal(localData);
+  if (active) return active;
+  const signedOutId =
+    typeof localData?.[SIGNED_OUT_KEY]?.accountId === "string"
+      ? localData[SIGNED_OUT_KEY].accountId.trim()
+      : "";
+  return signedOutId || null;
 }
 
 export function toSafeServerUrl(server) {
@@ -481,27 +700,79 @@ async function callMcpSaveUrl(base, token, url, tags, fetchFn) {
   return parseMcpResult(text);
 }
 
-export async function saveViaMcp(
-  server,
+export async function verifyExpectedAccount(storageArea, expectedAccountId) {
+  if (expectedAccountId === undefined) return true;
+  const expected =
+    typeof expectedAccountId === "string" ? expectedAccountId.trim() : "";
+  if (!expected) {
+    throw createAccountMismatchError();
+  }
+  const storage = getStorage(storageArea);
+  if (!storage) {
+    throw createAccountMismatchError();
+  }
+  const currentAccountId = await getCurrentAccountId(storage);
+  if (!currentAccountId || currentAccountId !== expected) {
+    throw createAccountMismatchError();
+  }
+  return true;
+}
+
+async function callMcpWithRefresh({
+  base,
   tokenOrAuth,
-  url,
-  tags = [],
-  fetchFn = fetch,
-  storageArea = null,
-  syncStorageArea = undefined
-) {
-  const clearOpts = {
-    local: storageArea ?? undefined,
-    ...(syncStorageArea !== undefined ? { sync: syncStorageArea } : {}),
-    mode: "oauth",
-  };
-  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  fetchFn,
+  storageArea,
+  clearOpts,
+  expectedAccountId,
+  clearOnUnauthorized = true,
+  callFn,
+}) {
   let authObj =
     typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
   let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
 
+  let resolvedAccountId = authObj
+    ? deriveOAuthAccountId({ ...authObj, server: base })
+    : null;
+  if (authObj && resolvedAccountId && !authObj.accountId) {
+    authObj.accountId = resolvedAccountId;
+  }
+
+  const ensureResolvedAccountId = async () => {
+    if (!authObj) return null;
+    if (!resolvedAccountId) {
+      resolvedAccountId = await resolveOAuthAccountIdForRefresh(
+        { ...authObj, server: base },
+        storageArea
+      );
+      if (resolvedAccountId && !authObj.accountId) {
+        authObj.accountId = resolvedAccountId;
+      }
+    }
+    return resolvedAccountId;
+  };
+
+  const canModifyStoredAuth = async ({ allowWhenMissing = false } = {}) => {
+    if (expectedAccountId !== undefined) {
+      await verifyExpectedAccount(storageArea, expectedAccountId);
+      return true;
+    }
+    if (!storageArea) return true;
+    const stored = await getStoredAuth(storageArea);
+    if (!stored) return allowWhenMissing;
+    const storedAcct =
+      deriveOAuthAccountId(stored) ?? (await deriveLegacyOAuthSessionAccountId(stored));
+    const callAcct = resolvedAccountId ?? (await ensureResolvedAccountId());
+    if (storedAcct && callAcct && storedAcct !== callAcct) return false;
+    return true;
+  };
+
   if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
     try {
+      await verifyExpectedAccount(storageArea, expectedAccountId);
+      const hadStoredBeforeRefresh = Boolean(storageArea && (await getStoredAuth(storageArea)));
+      await ensureResolvedAccountId();
       const refreshed = await refreshToken({
         server: base,
         clientId: authObj.clientId || "",
@@ -512,17 +783,28 @@ export async function saveViaMcp(
       if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
       if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
       token = authObj.accessToken;
-      await setStoredAuth(authObj, storageArea);
-    } catch {
+      if (await canModifyStoredAuth({ allowWhenMissing: !hadStoredBeforeRefresh })) {
+        await setStoredAuth(authObj, storageArea);
+      }
+    } catch (preRefreshErr) {
+      if (isAccountMismatchError(preRefreshErr)) {
+        throw preRefreshErr;
+      }
       // Fall through and try with existing access token
     }
   }
 
   try {
-    return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+    await verifyExpectedAccount(storageArea, expectedAccountId);
+    return await callFn(token);
   } catch (err) {
+    if (isAccountMismatchError(err)) {
+      throw err;
+    }
     if (err.status === 401 && authObj?.refreshToken) {
       try {
+        await verifyExpectedAccount(storageArea, expectedAccountId);
+        await ensureResolvedAccountId();
         const refreshed = await refreshToken({
           server: base,
           clientId: authObj.clientId || "",
@@ -533,27 +815,66 @@ export async function saveViaMcp(
         if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
         if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
         token = authObj.accessToken;
-        await setStoredAuth(authObj, storageArea);
-      } catch {
-        await clearAuthOnUnauthorized(clearOpts);
+        if (await canModifyStoredAuth()) {
+          await setStoredAuth(authObj, storageArea);
+        }
+      } catch (refreshErr) {
+        if (isAccountMismatchError(refreshErr)) {
+          throw refreshErr;
+        }
+        if (clearOnUnauthorized && (await canModifyStoredAuth())) {
+          await clearAuthOnUnauthorized(clearOpts);
+        }
         const signinErr = new Error("Signed out, sign in again");
         signinErr.status = 401;
         throw signinErr;
       }
       try {
-        return await callMcpSaveUrl(base, token, url, tags, fetchFn);
+        await verifyExpectedAccount(storageArea, expectedAccountId);
+        return await callFn(token);
       } catch (retryErr) {
-        if (retryErr.status === 401) {
+        if (isAccountMismatchError(retryErr)) {
+          throw retryErr;
+        }
+        if (clearOnUnauthorized && retryErr.status === 401 && (await canModifyStoredAuth())) {
           await clearAuthOnUnauthorized(clearOpts);
         }
         throw retryErr;
       }
     }
-    if (err.status === 401) {
+    if (clearOnUnauthorized && err.status === 401 && (await canModifyStoredAuth())) {
       await clearAuthOnUnauthorized(clearOpts);
     }
     throw err;
   }
+}
+
+export async function saveViaMcp(
+  server,
+  tokenOrAuth,
+  url,
+  tags = [],
+  fetchFn = fetch,
+  storageArea = null,
+  syncStorageArea = undefined,
+  options = {}
+) {
+  const clearOpts = {
+    local: storageArea ?? undefined,
+    ...(syncStorageArea !== undefined ? { sync: syncStorageArea } : {}),
+    mode: "oauth",
+  };
+  const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
+  return callMcpWithRefresh({
+    base,
+    tokenOrAuth,
+    fetchFn,
+    storageArea,
+    clearOpts,
+    expectedAccountId: options?.expectedAccountId,
+    clearOnUnauthorized: options?.clearOnUnauthorized !== false,
+    callFn: (token) => callMcpSaveUrl(base, token, url, tags, fetchFn),
+  });
 }
 
 export async function callMcpSearch(base, token, query, limit = 20, fetchFn = fetch) {
@@ -626,67 +947,19 @@ export async function searchViaMcp(
   query,
   limit = 20,
   fetchFn = fetch,
-  storageArea = null
+  storageArea = null,
+  options = {}
 ) {
   const base = normBase(server || tokenOrAuth?.server || DEFAULT_SERVER);
-  let authObj =
-    typeof tokenOrAuth === "object" && tokenOrAuth !== null ? { ...tokenOrAuth } : null;
-  let token = authObj ? authObj.accessToken || authObj.token || "" : String(tokenOrAuth || "");
-
-  if (authObj?.refreshToken && authObj.expiresAt && Date.now() >= authObj.expiresAt - 60000) {
-    try {
-      const refreshed = await refreshToken({
-        server: base,
-        clientId: authObj.clientId || "",
-        refreshToken: authObj.refreshToken,
-        fetchFn,
-      });
-      authObj.accessToken = refreshed.access_token;
-      if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
-      if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
-      token = authObj.accessToken;
-      await setStoredAuth(authObj, storageArea);
-    } catch {
-      // Fall through and try with existing token
-    }
-  }
-
-  try {
-    return await callMcpSearch(base, token, query, limit, fetchFn);
-  } catch (err) {
-    if (err.status === 401 && authObj?.refreshToken) {
-      try {
-        const refreshed = await refreshToken({
-          server: base,
-          clientId: authObj.clientId || "",
-          refreshToken: authObj.refreshToken,
-          fetchFn,
-        });
-        authObj.accessToken = refreshed.access_token;
-        if (refreshed.refresh_token) authObj.refreshToken = refreshed.refresh_token;
-        if (refreshed.expires_in) authObj.expiresAt = Date.now() + refreshed.expires_in * 1000;
-        token = authObj.accessToken;
-        await setStoredAuth(authObj, storageArea);
-      } catch {
-        await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
-        const signinErr = new Error("Signed out, sign in again");
-        signinErr.status = 401;
-        throw signinErr;
-      }
-      try {
-        return await callMcpSearch(base, token, query, limit, fetchFn);
-      } catch (retryErr) {
-        if (retryErr.status === 401) {
-          await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
-        }
-        throw retryErr;
-      }
-    }
-    if (err.status === 401) {
-      await clearAuthOnUnauthorized({ local: storageArea ?? undefined, mode: "oauth" });
-    }
-    throw err;
-  }
+  return callMcpWithRefresh({
+    base,
+    tokenOrAuth,
+    fetchFn,
+    storageArea,
+    clearOpts: { local: storageArea ?? undefined, mode: "oauth" },
+    expectedAccountId: options?.expectedAccountId,
+    callFn: (token) => callMcpSearch(base, token, query, limit, fetchFn),
+  });
 }
 
 function getStorage(area) {
@@ -716,13 +989,40 @@ export async function setStoredAuth(data, storageArea) {
   const storage = getStorage(storageArea);
   if (!storage) return;
 
+  const server = normBase(data.server || DEFAULT_SERVER);
+  const user = data.user || "";
+  let accountId = deriveOAuthAccountId({
+    server,
+    user,
+    accountId: data.accountId,
+  });
+
+  if (!accountId) {
+    const existing = await getStoredAuth(storage);
+    if (existing && sameOAuthServerAndUser(existing, { server, user })) {
+      accountId =
+        deriveOAuthAccountId(existing) ||
+        (await deriveLegacyOAuthSessionAccountId(existing));
+    }
+  }
+
+  if (!accountId) {
+    accountId = await deriveLegacyOAuthSessionAccountId({
+      server,
+      user,
+      accessToken: data.accessToken,
+      refreshToken: data.refreshToken,
+    });
+  }
+
   const authRecord = {
-    server: normBase(data.server || DEFAULT_SERVER),
+    server,
     clientId: data.clientId || "",
     accessToken: data.accessToken || "",
     refreshToken: data.refreshToken || "",
     expiresAt: data.expiresAt || (data.expiresIn ? Date.now() + data.expiresIn * 1000 : 0),
-    user: data.user || "",
+    user,
+    ...(accountId ? { accountId } : {}),
   };
 
   await storageSet(storage, { [STORAGE_KEY]: authRecord });
@@ -753,14 +1053,37 @@ export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
   const syncStore = sync !== undefined ? sync : (extApi?.storage?.sync ?? null);
 
   let resolvedMode = mode === "oauth" || mode === "pat" ? mode : null;
-  if (!resolvedMode && localStore) {
-    const existing = await storageGet(localStore, [STORAGE_KEY, "patToken", SIGNED_OUT_KEY]);
-    if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
-      resolvedMode = "oauth";
-    } else if (existing?.patToken) {
-      resolvedMode = "pat";
-    } else if (existing?.[SIGNED_OUT_KEY]?.mode === "oauth" || existing?.[SIGNED_OUT_KEY]?.mode === "pat") {
-      resolvedMode = existing[SIGNED_OUT_KEY].mode;
+  let accountId = null;
+  if (localStore) {
+    const existing = await storageGet(localStore, [
+      STORAGE_KEY,
+      "workerUrl",
+      "patToken",
+      SIGNED_OUT_KEY,
+    ]);
+    if (!resolvedMode) {
+      if (existing?.[STORAGE_KEY]?.accessToken || existing?.[STORAGE_KEY]) {
+        resolvedMode = "oauth";
+      } else if (existing?.patToken) {
+        resolvedMode = "pat";
+      } else if (
+        existing?.[SIGNED_OUT_KEY]?.mode === "oauth" ||
+        existing?.[SIGNED_OUT_KEY]?.mode === "pat"
+      ) {
+        resolvedMode = existing[SIGNED_OUT_KEY].mode;
+      }
+    }
+    if (resolvedMode === "oauth" && existing?.[STORAGE_KEY]) {
+      accountId = await deriveLegacyOAuthSessionAccountId(existing[STORAGE_KEY]);
+    } else if (resolvedMode === "pat" && existing?.workerUrl && existing?.patToken) {
+      accountId = await computePatAccountId(existing.workerUrl, existing.patToken);
+    }
+    if (!accountId) {
+      accountId =
+        (await computeAccountIdFromLocal(existing)) ||
+        (typeof existing?.[SIGNED_OUT_KEY]?.accountId === "string"
+          ? existing[SIGNED_OUT_KEY].accountId.trim() || null
+          : null);
     }
   }
 
@@ -770,7 +1093,11 @@ export async function clearAuthOnUnauthorized({ local, sync, mode } = {}) {
     if (resolvedMode) {
       ops.push(
         storageSet(localStore, {
-          [SIGNED_OUT_KEY]: { mode: resolvedMode, at: Date.now() },
+          [SIGNED_OUT_KEY]: {
+            mode: resolvedMode,
+            at: Date.now(),
+            accountId: accountId || null,
+          },
         })
       );
     }

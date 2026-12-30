@@ -646,6 +646,7 @@ test("popup restores plan_limit and insufficient_scope from kfmLast and preserve
       title: "Auto Title",
       tags: "t1",
       autoSave: true,
+      accountId: "oauth:https://custom.keepfor.example:tester",
     },
   };
 
@@ -674,6 +675,7 @@ test("popup restores plan_limit and insufficient_scope from kfmLast and preserve
         error: EXACT_PLAN_LIMIT_MSG,
         errorKind: "plan_limit",
         code: -32001,
+        accountId: "oauth:https://custom.keepfor.example:tester",
         at: Date.now(),
       },
     },
@@ -697,6 +699,7 @@ test("offlineQueue.drain stops on -32001 without retrying forever, wiping auth, 
 
   const q = createOfflineQueue({
     storage: makeFakeStorage(backing),
+    getAccountId: () => "oauth:https://app.keepfor.me:tester",
     isOnline: () => true,
     now: () => clock.now(),
     setTimeoutFn: clock.setTimeout,
@@ -773,6 +776,7 @@ test("background drain and context-menu save on -32001 preserve auth and queue a
           tags: [],
           queuedAt: 9000,
           attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:tester",
         },
       ],
     },
@@ -1041,6 +1045,7 @@ test("popup reopen restores fresh draft url, title, and tags over tab defaults r
     title: "My Draft Title",
     tags: "research, important",
     autoSave: false,
+    accountId: "oauth:https://app.keepfor.me:tester",
   };
   const billingTab = [{ url: "https://app.keepfor.me/billing", title: "Billing Tab" }];
 
@@ -1244,6 +1249,7 @@ test("sidepanel batch save and queue drain show dismissible Upgrade link on plan
           tags: [],
           queuedAt: 1000,
           attempts: 0,
+          accountId: "oauth:https://custom.keepfor.example:tester",
         },
       ],
     },
@@ -1285,6 +1291,7 @@ test("sidepanel batch save and queue drain show dismissible Upgrade link on plan
           tags: [],
           queuedAt: 1000,
           attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:tester",
         },
       ],
     },

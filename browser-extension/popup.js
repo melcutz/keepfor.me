@@ -7,6 +7,11 @@ import {
   buildBillingUrl,
   clearAuthOnUnauthorized,
   clearSignedOutState,
+  computePatAccountId,
+  deriveOAuthAccountId,
+  ensureOAuthAccountId,
+  getCurrentAccountId,
+  getPreviousAccountId,
   normBase,
   saveViaMcp,
   toSafeServerUrl,
@@ -15,9 +20,11 @@ import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_INSUFFICIENT_SCOPE,
   MSG_PLAN_LIMIT,
+  createAccountMismatchError,
   createOfflineQueue,
   formatQueueWaitingText,
   getFriendlyErrorMessage,
+  isAccountMismatchError,
   isAuthError,
   isInsufficientScopeError,
   isNetworkError,
@@ -152,6 +159,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const openPanelBtn = document.getElementById("open-panel");
 
   let currentAuthMode = "none";
+  let currentAccountId = null;
+  let signedOutAccountId = null;
   let activeServer = DEFAULT_SERVER;
   let activeAttemptId = null;
   let signedOutBy401 = false;
@@ -279,7 +288,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function renderQueueBanner(items) {
     if (!queueStatusDiv) return;
-    const count = Array.isArray(items) ? items.length : 0;
+    const count = currentAccountId && Array.isArray(items) ? items.length : 0;
     if (count === 0) {
       queueNoticeDismissed = false;
       clearMessage(queueStatusDiv);
@@ -299,15 +308,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  async function sendSaveRequest({ url, title = "", tags = [] }) {
+  async function sendSaveRequest({ url, title = "", tags = [], expectedAccountId }) {
     if (!isOnline()) {
       const offlineErr = new Error("Offline");
       offlineErr.isNetworkError = true;
       throw offlineErr;
     }
 
-    const oauthRes = await storageGet(chrome.storage?.local, ["kfmOAuth"]);
-    const oauth = oauthRes?.kfmOAuth;
+    const storageArea = chrome.storage?.local ?? null;
+    const localAuth = await storageGet(storageArea, ["kfmOAuth", "workerUrl", "patToken"]);
+    const oauth = localAuth?.kfmOAuth;
     if (oauth?.accessToken) {
       return saveViaMcp(
         oauth.server,
@@ -315,16 +325,26 @@ document.addEventListener("DOMContentLoaded", () => {
         url,
         tags,
         fetch,
-        chrome.storage?.local ?? null,
-        chrome.storage?.sync ?? null
+        storageArea,
+        chrome.storage?.sync ?? null,
+        expectedAccountId !== undefined ? { expectedAccountId } : undefined
       );
     }
 
-    const patRes = await storageGet(chrome.storage?.local, ["workerUrl", "patToken"]);
-    if (!patRes?.workerUrl || !patRes?.patToken) {
+    if (!localAuth?.workerUrl || !localAuth?.patToken) {
+      if (expectedAccountId !== undefined) {
+        throw createAccountMismatchError();
+      }
       const cfgErr = new Error("Configure settings first!");
       cfgErr.unconfigured = true;
       throw cfgErr;
+    }
+
+    if (expectedAccountId !== undefined) {
+      const patAcctId = await computePatAccountId(localAuth.workerUrl, localAuth.patToken);
+      if (!patAcctId || patAcctId !== expectedAccountId) {
+        throw createAccountMismatchError();
+      }
     }
 
     const payload = {
@@ -332,13 +352,13 @@ document.addEventListener("DOMContentLoaded", () => {
       title: title || undefined,
       tags: tags,
     };
-    const base = patRes.workerUrl.trim().replace(/\/+$/, "");
+    const base = localAuth.workerUrl.trim().replace(/\/+$/, "");
     const response = await fetch(`${base}/api/save`, {
       method: "POST",
       credentials: "omit",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${patRes.patToken}`,
+        Authorization: `Bearer ${localAuth.patToken}`,
       },
       body: JSON.stringify(payload),
     });
@@ -356,16 +376,21 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
 
-  function makeSaveCacheKey({ url, title = "", tags = [] }) {
+  function makeSaveCacheKey({ url, title = "", tags = [], accountId = currentAccountId }) {
     const urlKey = normalizeQueueUrl(url) || String(url || "").trim();
     const normTags = normalizeTags(tags);
     const normTitle = String(title || "").trim();
-    return JSON.stringify([urlKey, normTags, normTitle]);
+    return JSON.stringify([accountId || "", urlKey, normTags, normTitle]);
   }
 
-  function performSaveRequest({ url, title = "", tags = [] }) {
+  function performSaveRequest({ url, title = "", tags = [], expectedAccountId }) {
     const urlKey = normalizeQueueUrl(url) || String(url || "").trim();
-    const saveKey = makeSaveCacheKey({ url, title, tags });
+    const saveKey = makeSaveCacheKey({
+      url,
+      title,
+      tags,
+      accountId: expectedAccountId !== undefined ? expectedAccountId : currentAccountId,
+    });
     if (completedSavesByKey.has(saveKey)) {
       return Promise.resolve(completedSavesByKey.get(saveKey));
     }
@@ -381,7 +406,7 @@ document.addEventListener("DOMContentLoaded", () => {
           return completedSavesByKey.get(saveKey);
         }
       }
-      const data = await sendSaveRequest({ url, title, tags });
+      const data = await sendSaveRequest({ url, title, tags, expectedAccountId });
       completedSavesByKey.set(saveKey, data);
       return data;
     };
@@ -399,6 +424,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const offlineQueue = createOfflineQueue({
     storage: () => chrome.storage?.local,
+    getAccountId: () => getCurrentAccountId(chrome.storage?.local),
     isOnline,
     now: () => Date.now(),
     setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
@@ -408,6 +434,7 @@ document.addEventListener("DOMContentLoaded", () => {
         url: item.url,
         title: item.title || "",
         tags: item.tags || [],
+        expectedAccountId: item.accountId,
       }),
     onQueueChange: (items) => {
       renderQueueBanner(items);
@@ -440,11 +467,27 @@ document.addEventListener("DOMContentLoaded", () => {
       .catch(() => {});
   }
 
+  function resetInMemorySessionState({ clearStatusBox = true } = {}) {
+    completedSavesByKey.clear();
+    inFlightSavesByUrl.clear();
+    hasSavedInSession = false;
+    appliedDraft = null;
+    activeAttemptId = null;
+    queueNoticeDismissed = false;
+    if (clearStatusBox) {
+      clearStatus();
+    }
+    renderQueueBanner([]);
+  }
+
   async function markSignedOut({ saveDraft = false, url = "", showStatus = true, mode } = {}) {
     const prevMode =
       mode ||
       (currentAuthMode === "oauth" || currentAuthMode === "pat" ? currentAuthMode : undefined);
+    const prevAccountId = currentAccountId || signedOutAccountId;
     currentAuthMode = "none";
+    currentAccountId = null;
+    signedOutAccountId = prevAccountId || null;
     signedOutBy401 = true;
     if (userDisplay) {
       userDisplay.textContent = "";
@@ -463,6 +506,7 @@ document.addEventListener("DOMContentLoaded", () => {
           title: titleInput ? titleInput.value : "",
           tags: tagsInput ? tagsInput.value : "",
           autoSave: true,
+          ...(prevAccountId ? { accountId: prevAccountId } : {}),
         },
       });
     }
@@ -575,20 +619,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
-    const draft = res?.kfmPendingSave;
-    if (draft && !applyFreshDraft(draft)) {
-      chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-    }
-  });
-
-  function applyAuthState(mode, user, server) {
+  function applyAuthState(mode, user, server, accountId = undefined) {
     const wasSignedOut = signedOutBy401;
     currentAuthMode = mode;
+    if (accountId !== undefined) {
+      currentAccountId = accountId;
+    } else if (mode === "none") {
+      currentAccountId = null;
+    }
     const rawServer = normBase(server);
     activeServer = rawServer ? toSafeServerUrl(rawServer) : DEFAULT_SERVER;
     if (mode === "oauth") {
       signedOutBy401 = false;
+      signedOutAccountId = null;
       hideAuthErrorBanner();
       if (wasSignedOut) {
         clearStatus();
@@ -602,6 +645,7 @@ document.addEventListener("DOMContentLoaded", () => {
       showMain();
     } else if (mode === "pat") {
       signedOutBy401 = false;
+      signedOutAccountId = null;
       hideAuthErrorBanner();
       if (wasSignedOut) {
         clearStatus();
@@ -620,6 +664,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (signoutBtn) signoutBtn.style.display = "none";
       hideStatusExtras();
+      renderQueueBanner([]);
       if (signinView) showSignin();
       else showConfig();
     }
@@ -630,6 +675,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!activeAttemptId) {
       activeAttemptId = generateAttemptId();
     }
+    const acctId = currentAccountId || signedOutAccountId;
     chrome.storage?.local?.set?.({
       kfmPendingSave: {
         attemptId: activeAttemptId,
@@ -638,6 +684,7 @@ document.addEventListener("DOMContentLoaded", () => {
         title: titleInput ? titleInput.value : "",
         tags: tagsInput ? tagsInput.value : "",
         autoSave: false,
+        ...(acctId ? { accountId: acctId } : {}),
       },
     });
   }
@@ -676,9 +723,17 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  function restoreLastStatus(last) {
+  function restoreLastStatus(last, accountId = currentAccountId) {
     if (hasSavedInSession) return;
-    if (last && Date.now() - last.at < 60000 && statusDiv) {
+    const lastAccountId =
+      typeof last?.accountId === "string" ? last.accountId.trim() : "";
+    if (!accountId || !last || !lastAccountId || lastAccountId !== accountId) {
+      if (last) {
+        chrome.storage?.local?.remove?.(["kfmLast"]);
+      }
+      return;
+    }
+    if (Date.now() - last.at < 60000 && statusDiv) {
       if (last.ok) {
         setStatus(last.is_new === false ? "Already in library" : "Saved", {
           className: "status success",
@@ -708,6 +763,16 @@ document.addEventListener("DOMContentLoaded", () => {
         if (retryActions) retryActions.classList.add("active");
       }
     }
+  }
+
+  function draftMatchesAccount(draft, accountId) {
+    return Boolean(
+      draft &&
+        accountId &&
+        typeof draft.accountId === "string" &&
+        draft.accountId.trim() === accountId &&
+        isDraftFresh(draft)
+    );
   }
 
   // Check storage synchronously via callback
@@ -740,21 +805,33 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const draft = localRes?.kfmPendingSave;
-      if (draft && !applyFreshDraft(draft)) {
-        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-      }
-
       const oauth = localRes?.kfmOAuth;
       if (oauth?.accessToken) {
         if (localRes?.[SIGNED_OUT_KEY]) {
           clearSignedOutState({ local: chrome.storage?.local });
         }
-        applyAuthState("oauth", oauth.user, oauth.server);
-        if (draft?.autoSave && isDraftFresh(draft)) {
-          executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
+        const finalizeOAuthLoad = (acctId) => {
+          if (currentAuthMode !== "oauth" || !acctId) return;
+          currentAccountId = acctId;
+          if (draft && (!draftMatchesAccount(draft, acctId) || !applyFreshDraft(draft))) {
+            chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          }
+          if (draft?.autoSave && draftMatchesAccount(draft, acctId)) {
+            executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
+          } else {
+            restoreLastStatus(localRes?.kfmLast, acctId);
+            refreshQueueAndDrain();
+          }
+        };
+        const syncAcctId = deriveOAuthAccountId(oauth);
+        if (syncAcctId) {
+          applyAuthState("oauth", oauth.user, oauth.server, syncAcctId);
+          finalizeOAuthLoad(syncAcctId);
         } else {
-          restoreLastStatus(localRes?.kfmLast);
-          refreshQueueAndDrain();
+          applyAuthState("oauth", oauth.user, oauth.server, null);
+          ensureOAuthAccountId(oauth, chrome.storage?.local)
+            .then(finalizeOAuthLoad)
+            .catch(() => {});
         }
         return;
       }
@@ -768,9 +845,21 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         if (workerUrlInput) workerUrlInput.value = workerUrl;
         if (patTokenInput) patTokenInput.value = patToken;
-        applyAuthState("pat", "PAT", workerUrl);
-        restoreLastStatus(localRes?.kfmLast);
-        refreshQueueAndDrain();
+        applyAuthState("pat", "PAT", workerUrl, null);
+        computePatAccountId(workerUrl, patToken)
+          .then((acctId) => {
+            currentAccountId = acctId;
+            if (draft && (!draftMatchesAccount(draft, acctId) || !applyFreshDraft(draft))) {
+              chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+            }
+            if (draft?.autoSave && draftMatchesAccount(draft, acctId)) {
+              executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
+            } else {
+              restoreLastStatus(localRes?.kfmLast, acctId);
+              refreshQueueAndDrain();
+            }
+          })
+          .catch(() => {});
         return;
       }
 
@@ -782,8 +871,23 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const signedOutInfo = localRes?.[SIGNED_OUT_KEY];
-      applyAuthState("none", null, workerUrl || DEFAULT_SERVER);
-      restoreLastStatus(localRes?.kfmLast);
+      signedOutAccountId =
+        typeof signedOutInfo?.accountId === "string" && signedOutInfo.accountId.trim()
+          ? signedOutInfo.accountId.trim()
+          : null;
+      if (signedOutInfo) {
+        if (draft && (!draftMatchesAccount(draft, signedOutAccountId) || !applyFreshDraft(draft))) {
+          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+        }
+      } else if (draft) {
+        chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+      }
+
+      if (localRes?.kfmLast) {
+        chrome.storage?.local?.remove?.(["kfmLast"]);
+      }
+
+      applyAuthState("none", null, workerUrl || DEFAULT_SERVER, null);
       if (signedOutInfo?.mode === "pat") {
         showConfig();
         setMessage(configStatus, "Signed out, sign in again", {
@@ -870,6 +974,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const currentAttemptId = activeAttemptId || generateAttemptId();
     activeAttemptId = currentAttemptId;
+    const prevStorage = await storageGet(chrome.storage?.local, [
+      "kfmOAuth",
+      "workerUrl",
+      "patToken",
+      SIGNED_OUT_KEY,
+    ]);
+    const prevAccountId =
+      currentAccountId ||
+      signedOutAccountId ||
+      (await getPreviousAccountId(prevStorage));
 
     chrome.storage?.local?.set?.({
       kfmPendingSave: {
@@ -879,24 +993,51 @@ document.addEventListener("DOMContentLoaded", () => {
         title: titleInput ? titleInput.value : "",
         tags: tagsInput ? tagsInput.value : "",
         autoSave: true,
+        ...(prevAccountId ? { accountId: prevAccountId } : {}),
       },
     });
 
     chrome.runtime?.sendMessage(
       { type: "kfm-signin", server: targetServer, attemptId: currentAttemptId },
-      (resp) => {
+      async (resp) => {
         signinBtn.disabled = false;
         if (resp?.ok) {
           clearMessage(signinStatus);
-          clearSignedOutState({ local: chrome.storage?.local });
-          applyAuthState("oauth", resp.user, targetServer);
-          // Only auto-save if attempt matches and draft is fresh
+          await clearSignedOutState({ local: chrome.storage?.local });
+          const newAccountId = await getCurrentAccountId(chrome.storage?.local);
+          const switchedAccount = Boolean(prevAccountId && prevAccountId !== newAccountId);
+          if (!prevAccountId || switchedAccount) {
+            resetInMemorySessionState({ clearStatusBox: true });
+          }
+          if (switchedAccount) {
+            await offlineQueue.clear();
+            await storageRemove(chrome.storage?.local, [
+              "kfmOfflineQueue",
+              "kfmLast",
+              "kfmPendingSave",
+            ]);
+          }
+          applyAuthState("oauth", resp.user, targetServer, newAccountId);
+          if (switchedAccount) {
+            refreshQueueAndDrain();
+            activeAttemptId = null;
+            return;
+          }
+          // Only auto-save if attempt matches, draft is fresh, and account matches
           chrome.storage?.local?.get?.(["kfmPendingSave"], (res) => {
             const currentDraft = res?.kfmPendingSave;
+            const draftAcct =
+              typeof currentDraft?.accountId === "string"
+                ? currentDraft.accountId.trim()
+                : "";
+            const accountMatches = draftAcct
+              ? Boolean(newAccountId && draftAcct === newAccountId)
+              : !prevAccountId;
             if (
               currentDraft &&
               currentDraft.attemptId === currentAttemptId &&
-              isDraftFresh(currentDraft)
+              isDraftFresh(currentDraft) &&
+              accountMatches
             ) {
               executeSave({ clearPendingFirst: true }).finally(() => refreshQueueAndDrain());
             } else {
@@ -919,22 +1060,48 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   });
 
-  signoutBtn?.addEventListener("click", (e) => {
+  signoutBtn?.addEventListener("click", async (e) => {
     e.preventDefault();
-    offlineQueue.clearTimer();
-    completedSavesByKey.clear();
-    hasSavedInSession = false;
-    clearSignedOutState({ local: chrome.storage?.local });
-    chrome.runtime?.sendMessage({ type: "kfm-signout" }, () => {
-      applyAuthState("none");
+    offlineQueue.invalidate();
+    resetInMemorySessionState({ clearStatusBox: true });
+    signedOutBy401 = false;
+    signedOutAccountId = null;
+    currentAccountId = null;
+    chrome.runtime?.sendMessage({ type: "kfm-signout" }, async () => {
+      await offlineQueue.clear();
+      await storageRemove(chrome.storage?.local, [
+        "kfmOAuth",
+        "kfmOfflineQueue",
+        "kfmLast",
+        "kfmPendingSave",
+        "kfmSignInResult",
+        SIGNED_OUT_KEY,
+      ]);
+      applyAuthState("none", null, activeServer, null);
     });
   });
 
-  configOauthLink?.addEventListener("click", (e) => {
+  configOauthLink?.addEventListener("click", async (e) => {
     e.preventDefault();
+    offlineQueue.invalidate();
+    resetInMemorySessionState({ clearStatusBox: true });
+    signedOutBy401 = false;
+    signedOutAccountId = null;
+    currentAccountId = null;
     if (patTokenInput) patTokenInput.value = "";
-    chrome.storage?.local?.remove?.(["patToken", SIGNED_OUT_KEY]);
-    chrome.storage?.sync?.remove?.(["patToken"]);
+    await offlineQueue.clear();
+    await storageRemove(chrome.storage?.local, [
+      "patToken",
+      "kfmOAuth",
+      "kfmOfflineQueue",
+      "kfmLast",
+      "kfmPendingSave",
+      "kfmSignInResult",
+      SIGNED_OUT_KEY,
+    ]);
+    await storageRemove(chrome.storage?.sync, ["patToken"]);
+    chrome.runtime?.sendMessage?.({ type: "kfm-signout", clearPat: true }, () => {});
+    applyAuthState("none", null, activeServer, null);
     showSignin();
   });
 
@@ -1036,10 +1203,36 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const prevLocal = await storageGet(chrome.storage?.local, [
+      "kfmOAuth",
+      "workerUrl",
+      "patToken",
+      SIGNED_OUT_KEY,
+    ]);
+    const prevAccountId =
+      currentAccountId ||
+      signedOutAccountId ||
+      (await getPreviousAccountId(prevLocal));
+    const newAccountId = await computePatAccountId(workerUrl, patToken);
+    if (!prevAccountId || prevAccountId !== newAccountId) {
+      await offlineQueue.clear();
+      await storageRemove(chrome.storage?.local, [
+        "kfmOfflineQueue",
+        "kfmLast",
+        "kfmPendingSave",
+      ]);
+      resetInMemorySessionState({ clearStatusBox: true });
+    }
+    if (prevLocal?.kfmOAuth) {
+      await storageRemove(chrome.storage?.local, ["kfmOAuth"]);
+    }
+
     chrome.storage?.local?.set({ workerUrl, patToken }, () => {
       chrome.storage?.local?.remove?.([SIGNED_OUT_KEY]);
       chrome.storage?.sync?.remove?.(["workerUrl", "patToken"]);
       hideAuthErrorBanner();
+      currentAccountId = newAccountId;
+      signedOutAccountId = null;
       if (isReadOnly) {
         setMessage(
           configStatus,
@@ -1129,16 +1322,37 @@ document.addEventListener("DOMContentLoaded", () => {
     if (saveBtn) saveBtn.disabled = true;
 
     const promise = (async () => {
+      const saveAccountId =
+        currentAccountId || (await getCurrentAccountId(chrome.storage?.local));
       try {
         if (clearPendingFirst) {
           await storageRemove(chrome.storage?.local, ["kfmPendingSave"]);
         }
-        const data = await performSaveRequest({ url: rawUrl, title, tags });
+        const data = await performSaveRequest({
+          url: rawUrl,
+          title,
+          tags,
+          ...(saveAccountId ? { expectedAccountId: saveAccountId } : {}),
+        });
+        const latestAccountId = await getCurrentAccountId(chrome.storage?.local);
+        if (saveAccountId && latestAccountId !== saveAccountId) {
+          return data;
+        }
         showSaveSuccess(resolveIsNew(data), data?.id || "");
         chrome.storage?.local?.remove?.(["kfmPendingSave"]);
-        await offlineQueue.remove(rawUrl);
+        await offlineQueue.remove(rawUrl, saveAccountId ? { accountId: saveAccountId } : {});
         return data;
       } catch (err) {
+        if (isAccountMismatchError(err)) {
+          return;
+        }
+        const latestAccountId = await getCurrentAccountId(chrome.storage?.local);
+        const switchedToOther = Boolean(
+          saveAccountId && latestAccountId && latestAccountId !== saveAccountId
+        );
+        if (switchedToOther) {
+          return;
+        }
         if (err.unconfigured) {
           setStatus("Configure settings first!", {
             className: "status error",
@@ -1160,8 +1374,13 @@ document.addEventListener("DOMContentLoaded", () => {
             className: "status",
             dismissible: true,
           });
-          await offlineQueue.enqueue({ url: rawUrl, title, tags });
-          chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          if (saveAccountId && latestAccountId === saveAccountId) {
+            await offlineQueue.enqueue(
+              { url: rawUrl, title, tags },
+              { accountId: saveAccountId }
+            );
+            chrome.storage?.local?.remove?.(["kfmPendingSave"]);
+          }
         } else {
           setStatus(err.message || "Save failed", {
             className: "status error",
@@ -1190,6 +1409,32 @@ document.addEventListener("DOMContentLoaded", () => {
     window.addEventListener("unload", () => offlineQueue.clearTimer());
     window.addEventListener("pagehide", () => offlineQueue.clearTimer());
   }
+
+  chrome.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName && areaName !== "local") return;
+    if (
+      !("kfmOfflineQueue" in changes) &&
+      !("kfmOAuth" in changes) &&
+      !("workerUrl" in changes) &&
+      !("patToken" in changes) &&
+      !(SIGNED_OUT_KEY in changes)
+    ) {
+      return;
+    }
+    getCurrentAccountId(chrome.storage?.local)
+      .then((nextAccountId) => {
+        if (nextAccountId !== currentAccountId) {
+          offlineQueue.invalidate();
+          resetInMemorySessionState({ clearStatusBox: true });
+          currentAccountId = nextAccountId;
+          if (!nextAccountId) {
+            renderQueueBanner([]);
+          }
+        }
+        return offlineQueue.list().then(renderQueueBanner);
+      })
+      .catch(() => {});
+  });
 
   saveBtn?.addEventListener("click", () => executeSave());
 

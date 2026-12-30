@@ -2,7 +2,7 @@
 
 **Status**: Proposal only. **Nothing was uploaded, submitted, or published to the Chrome Web Store or Mozilla Add-ons (AMO).** No store login or write API call was performed. Publishing waits for the repository owner's approval after review.
 
-`browser-extension/manifest.json` is intentionally unchanged (`"name": "Keepfor.me"`, `"version": "0.3.1"`). The proposed manifest fields below are recorded here for the next packaged release if the owner approves a package update.
+`browser-extension/manifest.json` keeps `"name": "Keepfor.me"` and `"description": "Save pages and articles to your Keepfor.me personal library"` unchanged (`"version": "0.3.2"`). The proposed manifest fields below are recorded here for a future store listing package update if the owner approves.
 
 ---
 

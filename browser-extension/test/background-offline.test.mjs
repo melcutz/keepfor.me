@@ -3,6 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { computePatAccountId } from "../lib/auth.js";
 import { createFakeClock, flushMicrotasks } from "./fake-dom.mjs";
 
 async function loadBackgroundHarness(
@@ -219,6 +220,7 @@ test("kfm-drain-queue message drains queued item once even under double trigger"
           tags: ["wake", "test"],
           queuedAt: 9000,
           attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:tester",
         },
       ],
     },
@@ -253,6 +255,7 @@ test("kfm-drain-queue message drains queued item once even under double trigger"
       tags: ["t1"],
       queuedAt: 9500,
       attempts: 0,
+      accountId: "oauth:https://app.keepfor.me:tester",
     },
   ];
 
@@ -309,6 +312,10 @@ test("context-menu save when online-but-unreachable queues without raw error in 
 });
 
 test("background 401 in PAT mode clears patToken and keeps workerUrl and offline queue", async (t) => {
+  const patAccountId = await computePatAccountId(
+    "https://app.keepfor.me",
+    "kfm_live_revoked"
+  );
   const h = await loadBackgroundHarness(t, {
     tag: "bg_401_pat",
     isOnline: true,
@@ -323,6 +330,7 @@ test("background 401 in PAT mode clears patToken and keeps workerUrl and offline
           tags: [],
           queuedAt: 9000,
           attempts: 0,
+          accountId: patAccountId,
         },
       ],
     },

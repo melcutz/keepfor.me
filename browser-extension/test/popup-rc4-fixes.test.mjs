@@ -131,6 +131,7 @@ test("Must-fix 2: real staging OAuth save_url fixture (new and dupe) sets /items
         title: "Page X",
         tags: "",
         autoSave: true,
+        accountId: "oauth:https://app.keepfor.me:qa",
       },
     },
     tabs: [{ url: PAGE_URL, title: "Page X" }],
@@ -171,6 +172,7 @@ test("Must-fix 1: auto-resume vs Save click race (in-flight, post-completion, an
         title: "Page X",
         tags: "",
         autoSave: true,
+        accountId: "oauth:https://app.keepfor.me:qa",
       },
     },
     tabs: [{ url: PAGE_URL, title: "Page X" }],
@@ -427,6 +429,7 @@ test("Must-fix 1 & 2: dismiss and re-save reuses cache, title edit in PAT allows
         title: "Page X",
         tags: "",
         autoSave: true,
+        accountId: "oauth:https://app.keepfor.me:qa",
       },
       kfmOfflineQueue: [
         {
@@ -436,6 +439,7 @@ test("Must-fix 1 & 2: dismiss and re-save reuses cache, title edit in PAT allows
           tags: [],
           queuedAt: 1000,
           attempts: 0,
+          accountId: "oauth:https://app.keepfor.me:qa",
         },
       ],
     },

@@ -120,7 +120,7 @@ def test_privacy_paragraph_unchanged_in_long_description():
 def test_manifest_name_and_version_unchanged():
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert manifest["name"] == "Keepfor.me"
-    assert manifest["version"] == "0.3.1"
+    assert manifest["version"] == "0.3.2"
     assert (
         manifest["description"]
         == "Save pages and articles to your Keepfor.me personal library"

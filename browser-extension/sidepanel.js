@@ -2,11 +2,25 @@
 // Copyright (C) 2026 Claudiu Branzan
 
 import { saveMany, saveOne, searchLib, dedupeByUrl, isSkippableUrl } from "./lib/api.js";
-import { buildBillingUrl, clearAuthOnUnauthorized, saveViaMcp, searchViaMcp } from "./lib/auth.js";
+import {
+  SIGNED_OUT_KEY,
+  buildBillingUrl,
+  clearAuthOnUnauthorized,
+  computePatAccountId,
+  ensureOAuthAccountId,
+  getCurrentAccountId,
+  saveViaMcp,
+  searchViaMcp,
+  verifyExpectedAccount,
+} from "./lib/auth.js";
 import { attachDismiss, clearMessage, setMessage } from "./lib/dismiss.js";
 import {
   MSG_OFFLINE_BATCH,
+  QUEUE_STORAGE_KEY,
+  createAccountMismatchError,
   createOfflineQueue,
+  formatQueueWaitingText,
+  isAccountMismatchError,
   isAuthError,
   isInsufficientScopeError,
   isNetworkError,
@@ -120,11 +134,18 @@ async function storageRemove(area, keys) {
 async function getAuth() {
   const local = await storageGet("local", ["kfmOAuth", "workerUrl", "patToken"]);
   if (local?.kfmOAuth?.accessToken) {
+    const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local;
+    const accountId = await ensureOAuthAccountId(local.kfmOAuth, storageArea);
+    const oauth =
+      accountId && !local.kfmOAuth.accountId
+        ? { ...local.kfmOAuth, accountId }
+        : local.kfmOAuth;
     return {
       mode: "oauth",
       server: (local.kfmOAuth.server || "https://app.keepfor.me").trim().replace(/\/+$/, ""),
       token: local.kfmOAuth.accessToken,
-      oauth: local.kfmOAuth,
+      oauth,
+      accountId,
     };
   }
   if (local?.workerUrl && local?.patToken) {
@@ -132,9 +153,10 @@ async function getAuth() {
       mode: "pat",
       server: local.workerUrl.trim().replace(/\/+$/, ""),
       token: local.patToken,
+      accountId: await computePatAccountId(local.workerUrl, local.patToken),
     };
   }
-  return { mode: "none" };
+  return { mode: "none", accountId: null };
 }
 
 async function hasTabsPermission() {
@@ -375,14 +397,37 @@ async function saveQueuedItem(item) {
     offlineErr.isNetworkError = true;
     throw offlineErr;
   }
+  const expectedAccountId =
+    typeof item?.accountId === "string" && item.accountId.trim()
+      ? item.accountId.trim()
+      : null;
   const auth = await getAuth();
   if (auth.mode === "none") {
+    if (expectedAccountId) {
+      throw createAccountMismatchError();
+    }
     const err = new Error("Sign in or configure settings in the extension popup first.");
     err.status = 401;
     throw err;
   }
+  if (expectedAccountId && auth.accountId !== expectedAccountId) {
+    throw createAccountMismatchError();
+  }
+  const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
   if (auth.mode === "oauth") {
-    return saveViaMcp(auth.server, auth.oauth || auth.token, item.url, item.tags || []);
+    return saveViaMcp(
+      auth.server,
+      auth.oauth || auth.token,
+      item.url,
+      item.tags || [],
+      fetch,
+      storageArea,
+      undefined,
+      expectedAccountId ? { expectedAccountId } : undefined
+    );
+  }
+  if (expectedAccountId) {
+    await verifyExpectedAccount(storageArea, expectedAccountId);
   }
   return saveOne(auth.server, auth.token, item.url, item.tags || []);
 }
@@ -469,13 +514,57 @@ function renderSidepanelError(errEl, text, { errorKind = "", server = "" } = {})
   }
 }
 
+let lastAccountId = null;
+let queueNoticeDismissed = false;
+
+function renderQueueStatus(items) {
+  const el = $("queue-status");
+  if (!el) return;
+  const count = lastAccountId && Array.isArray(items) ? items.length : 0;
+  if (count === 0) {
+    queueNoticeDismissed = false;
+    clearMessage(el);
+    return;
+  }
+  if (queueNoticeDismissed) return;
+  setMessage(el, formatQueueWaitingText(count), {
+    className: "prog queue-status",
+    dismissible: true,
+    onDismiss: () => {
+      queueNoticeDismissed = true;
+    },
+  });
+}
+
+function clearAccountUiState() {
+  clearMessage($("tabs-prog"));
+  clearSidepanelError($("tabs-err"));
+  clearMessage($("hist-prog"));
+  clearSidepanelError($("hist-err"));
+  const sList = $("s-list");
+  if (sList) sList.innerHTML = "";
+  const sQ = $("s-q");
+  if (sQ) sQ.value = "";
+  for (const listId of ["tabs-list", "hist-list"]) {
+    const listEl = $(listId);
+    if (listEl && typeof listEl.querySelectorAll === "function") {
+      listEl.querySelectorAll(".saved-tick").forEach((el) => el.remove?.());
+    }
+  }
+  renderQueueStatus([]);
+}
+
 const offlineQueue = createOfflineQueue({
   storage: () => globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local,
+  getAccountId: () => getCurrentAccountId(),
   isOnline: () => isOnlineStatus(),
   now: () => Date.now(),
   setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
   clearTimeoutFn: (id) => clearTimeout(id),
   save: saveQueuedItem,
+  onQueueChange: (items) => {
+    renderQueueStatus(items);
+  },
   onItemSaved: (item) => {
     markSaved("tabs-list", [item.url]);
     markSaved("hist-list", [item.url]);
@@ -521,12 +610,13 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     return;
   }
 
+  const batchAccountId = auth.accountId;
   const tagsInput = $(tagsId);
   const tags = tagsInput ? tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean) : [];
   const items = checked.map((r) => ({ url: r.url, title: r.title || "", tags }));
 
   if (!isOnlineStatus()) {
-    await offlineQueue.enqueueMany(items);
+    await offlineQueue.enqueueMany(items, batchAccountId ? { accountId: batchAccountId } : {});
     clearSidepanelError(errEl);
     if (progEl) {
       progEl.style.color = "";
@@ -539,7 +629,26 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
   clearSidepanelError(errEl);
   setMessage(progEl, `Saving 0/${items.length}...`, { className: "prog", dismissible: false });
 
-  const saveFn = auth.mode === "oauth" ? (srv, tok, u, tg) => saveViaMcp(srv, auth.oauth || tok, u, tg) : undefined;
+  const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local ?? null;
+  const saveFn =
+    auth.mode === "oauth"
+      ? (srv, tok, u, tg) =>
+          saveViaMcp(
+            srv,
+            auth.oauth || tok,
+            u,
+            tg,
+            fetch,
+            storageArea,
+            undefined,
+            batchAccountId ? { expectedAccountId: batchAccountId } : undefined
+          )
+      : async (srv, tok, u, tg) => {
+          if (batchAccountId) {
+            await verifyExpectedAccount(storageArea, batchAccountId);
+          }
+          return saveOne(srv, tok, u, tg);
+        };
   const res = await saveMany(auth.server, auth.token, items, {
     saveFn,
     onProgress: (d, t) => {
@@ -547,14 +656,32 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     },
   });
 
+  const anyMismatch = res.some((r) => isAccountMismatchError(r.err));
+  const latestAccountId = await getCurrentAccountId();
+  const hasAuthFailure = res.some((r) => !r.ok && !r.network && isAuthError(r.err || r));
+  const switchedToOther = Boolean(
+    batchAccountId && latestAccountId && latestAccountId !== batchAccountId
+  );
+  const signedOutMidBatch = Boolean(
+    batchAccountId && !latestAccountId && !hasAuthFailure
+  );
+  if (anyMismatch || switchedToOther || signedOutMidBatch) {
+    updateSaveLabels();
+    if (saveBtn) saveBtn.disabled = false;
+    return;
+  }
+
   const savedUrls = res.filter((r) => r.ok).map((r) => r.url);
   const networkFails = res.filter((r) => !r.ok && r.network);
   const httpFails = res.filter((r) => !r.ok && !r.network);
 
   if (networkFails.length > 0) {
-    await offlineQueue.enqueueMany(
-      networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags }))
-    );
+    if (batchAccountId && latestAccountId === batchAccountId) {
+      await offlineQueue.enqueueMany(
+        networkFails.map((f) => ({ url: f.url, title: f.title || "", tags: f.tags || tags })),
+        { accountId: batchAccountId }
+      );
+    }
     if (progEl) {
       progEl.style.color = "";
       setMessage(progEl, MSG_OFFLINE_BATCH, { className: "prog", dismissible: true });
@@ -566,7 +693,7 @@ async function runBatchSave({ listId, progId, errId, saveBtnId, tagsId, emptyMsg
     setMessage(progEl, msg, { className: "prog", dismissible: true });
   }
   if (httpFails.length) {
-    if (httpFails.some((f) => isAuthError(f.err || f))) {
+    if (hasAuthFailure && !switchedToOther) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }
     const limitFail = httpFails.find((f) => isPlanLimitError(f.err));
@@ -684,12 +811,25 @@ async function runSearch() {
   try {
     let arr = [];
     if (auth.mode === "oauth") {
-      const storageArea = globalThis.chrome?.storage?.local ?? globalThis.browser?.storage?.local;
-      const res = await searchViaMcp(auth.server, auth.oauth, q, 20, fetch, storageArea);
+      const storageArea = globalThis.browser?.storage?.local ?? globalThis.chrome?.storage?.local;
+      const res = await searchViaMcp(
+        auth.server,
+        auth.oauth,
+        q,
+        20,
+        fetch,
+        storageArea,
+        auth.accountId ? { expectedAccountId: auth.accountId } : undefined
+      );
       arr = Array.isArray(res) ? res : res?.items || [];
     } else {
       const items = await searchLib(auth.server, auth.token, q, 20);
       arr = Array.isArray(items) ? items : items?.items || [];
+    }
+
+    const latestAccountId = await getCurrentAccountId();
+    if (auth.accountId && latestAccountId !== auth.accountId) {
+      return;
     }
 
     if (listEl) {
@@ -704,6 +844,16 @@ async function runSearch() {
         : `<div class="item">0 results (search may have degraded).</div>`;
     }
   } catch (e) {
+    if (isAccountMismatchError(e)) {
+      return;
+    }
+    const latestAccountId = await getCurrentAccountId();
+    const switchedToOther = Boolean(
+      auth.accountId && latestAccountId && latestAccountId !== auth.accountId
+    );
+    if (switchedToOther) {
+      return;
+    }
     if (isAuthError(e)) {
       await clearAuthOnUnauthorized({ mode: auth.mode });
     }
@@ -732,9 +882,54 @@ if (typeof panelEventHost?.addEventListener === "function") {
   panelEventHost.addEventListener("unload", () => offlineQueue.clearTimer());
   panelEventHost.addEventListener("pagehide", () => offlineQueue.clearTimer());
 }
-if (isOnlineStatus()) {
-  offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+
+if (typeof chrome !== "undefined") {
+  chrome.storage?.onChanged?.addListener?.((changes, areaName) => {
+    if (areaName && areaName !== "local") return;
+    if (
+      !(QUEUE_STORAGE_KEY in changes) &&
+      !("kfmOAuth" in changes) &&
+      !("workerUrl" in changes) &&
+      !("patToken" in changes) &&
+      !(SIGNED_OUT_KEY in changes)
+    ) {
+      return;
+    }
+    getCurrentAccountId()
+      .then(async (nextAccountId) => {
+        if (nextAccountId !== lastAccountId) {
+          lastAccountId = nextAccountId;
+          offlineQueue.invalidate();
+          clearAccountUiState();
+          if (nextAccountId && isOnlineStatus()) {
+            offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+          }
+        }
+        const items = await offlineQueue.list();
+        renderQueueStatus(items);
+      })
+      .catch(() => {});
+  });
+
+  chrome.runtime?.onMessage?.addListener?.((msg) => {
+    if (msg?.type === "kfm-signout") {
+      lastAccountId = null;
+      offlineQueue.invalidate();
+      clearAccountUiState();
+    }
+  });
 }
+
+getCurrentAccountId()
+  .then(async (acctId) => {
+    lastAccountId = acctId;
+    const items = await offlineQueue.list();
+    renderQueueStatus(items);
+    if (isOnlineStatus()) {
+      offlineQueue.drain({ respectBackoff: true }).catch(() => {});
+    }
+  })
+  .catch(() => {});
 
 $("s-go")?.addEventListener("click", runSearch);
 $("s-q")?.addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
