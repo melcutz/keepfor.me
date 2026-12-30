@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Browser extension store listing keyword proposal** (GitHub issue #208): added a reviewed keyword-optimization proposal in `browser-extension/store/listing-proposal.md` (with updated store copy in `description-short.txt` and `description-long.txt`, store metadata ownership notes for Chrome Web Store and Firefox AMO, offline validation tests, and no store publish or manifest version bump).
+- **Browser extension version bump (`0.3.2`)** (GitHub issue #215): bumped `browser-extension/manifest.json` version from `0.3.1` to `0.3.2`.
+
+### Fixed
+- **Browser extension account scoping and sign-out / account-switch cache isolation** (GitHub issue #215): scoped `kfmOfflineQueue`, `kfmLast`, `kfmPendingSave`, and `kfmSignedOut` by `accountId` across OAuth, no-`sub`/no-`email` OAuth sessions (`oauth-session:...`), upgraded `0.3.1` OAuth records, and PAT sessions; cleared cached state and in-memory UI state on explicit sign-out or account switch; kept and tagged matching first-run `kfmPendingSave` drafts when `/oauth/token` omits `sub` and `email`; enforced `expectedAccountId` before every queued save and 401 refresh retry; and dropped in-flight context-menu, popup, or sidepanel saves that fail after sign-out or account switch instead of queueing under the new account (while preserving `-32001` plan-limit drafts and auth).
 
 ## [0.3.1] - 2026-12-15
 
